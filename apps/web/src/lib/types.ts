@@ -242,7 +242,7 @@ export type E2eePayload =
       monitor_id: number;
       width: number;
       height: number;
-      codec: 'jpeg' | 'png_lossless' | 'webp' | 'h264' | 'av1';
+      codec: 'jpeg' | 'png_lossless' | 'webp' | 'h264' | 'av1' | 'tile_delta';
       is_keyframe: boolean;
       is_lossless_sharpen?: boolean;
       data_b64?: string;

@@ -234,11 +234,93 @@ fn map_dom_key(code: &str, key: &str) -> Option<Key> {
         "F11" => Some(Key::F11),
         "F12" => Some(Key::F12),
         _ => {
+            #[cfg(target_os = "windows")]
+            if let Some(vk) = dom_code_to_windows_vk(code) {
+                return Some(Key::Other(vk));
+            }
             if key.chars().count() == 1 {
                 key.chars().next().map(Key::Unicode)
             } else {
                 None
             }
+        }
+    }
+}
+
+/// Map physical DOM `KeyboardEvent.code` to Win32 Virtual-Key codes (`VK_*`) so that
+/// `Shift+C`, `Ctrl+C`, `Ctrl+V`, `Alt+...`, punctuation, and numpad keys work natively
+/// in every Windows app instead of getting eaten by `KEYEVENTF_UNICODE` while Shift/Ctrl is held.
+#[cfg(target_os = "windows")]
+fn dom_code_to_windows_vk(code: &str) -> Option<u32> {
+    if let Some(rest) = code.strip_prefix("Key") {
+        if rest.len() == 1 {
+            let b = rest.as_bytes()[0];
+            if b.is_ascii_uppercase() {
+                return Some(b as u32); // VK_A (0x41) .. VK_Z (0x5A)
+            }
+        }
+    }
+    if let Some(rest) = code.strip_prefix("Digit") {
+        if rest.len() == 1 {
+            let b = rest.as_bytes()[0];
+            if b.is_ascii_digit() {
+                return Some(b as u32); // VK_0 (0x30) .. VK_9 (0x39)
+            }
+        }
+    }
+    if let Some(rest) = code.strip_prefix("Numpad") {
+        if rest.len() == 1 {
+            let b = rest.as_bytes()[0];
+            if b.is_ascii_digit() {
+                return Some(0x60 + (b - b'0') as u32); // VK_NUMPAD0..9
+            }
+        }
+    }
+    match code {
+        "Insert" => Some(0x2D),
+        "PrintScreen" => Some(0x2C),
+        "NumLock" => Some(0x90),
+        "ScrollLock" => Some(0x91),
+        "Semicolon" => Some(0xBA),     // VK_OEM_1 (;:)
+        "Equal" => Some(0xBB),         // VK_OEM_PLUS (=+)
+        "Comma" => Some(0xBC),         // VK_OEM_COMMA (,<)
+        "Minus" => Some(0xBD),         // VK_OEM_MINUS (-_)
+        "Period" => Some(0xBE),        // VK_OEM_PERIOD (.>)
+        "Slash" => Some(0xBF),         // VK_OEM_2 (/?)
+        "Backquote" => Some(0xC0),     // VK_OEM_3 (`~)
+        "BracketLeft" => Some(0xDB),   // VK_OEM_4 ([{)
+        "Backslash" => Some(0xDC),     // VK_OEM_5 (\|)
+        "BracketRight" => Some(0xDD),  // VK_OEM_6 (]})
+        "Quote" => Some(0xDE),         // VK_OEM_7 ('")
+        "NumpadMultiply" => Some(0x6A),
+        "NumpadAdd" => Some(0x6B),
+        "NumpadSubtract" => Some(0x6D),
+        "NumpadDecimal" => Some(0x6E),
+        "NumpadDivide" => Some(0x6F),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_shifted_letters_and_shortcuts_consistently() {
+        let upper_c = map_dom_key("KeyC", "C");
+        let lower_c = map_dom_key("KeyC", "c");
+        assert!(upper_c.is_some());
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(upper_c, Some(Key::Other(b'C' as u32)));
+            assert_eq!(lower_c, Some(Key::Other(b'C' as u32)));
+            assert_eq!(map_dom_key("Digit5", "%"), Some(Key::Other(b'5' as u32)));
+            assert_eq!(map_dom_key("Slash", "?"), Some(Key::Other(0xBF)));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(upper_c, Some(Key::Unicode('C')));
+            assert_eq!(lower_c, Some(Key::Unicode('c')));
         }
     }
 }

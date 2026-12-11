@@ -916,6 +916,7 @@ fn send_encrypted_payload(
 }
 
 /// Encrypt and transmit a raw binary E2EE video frame (ZERO Base64, ZERO JSON overhead).
+/// Increments `pending_video` ONLY when the binary packet is actually queued on `out_tx`.
 #[allow(clippy::too_many_arguments)]
 fn send_binary_video_frame(
     session_id: &str,
@@ -929,8 +930,9 @@ fn send_binary_video_frame(
     is_lossless_sharpen: bool,
     capture_ms: u16,
     cipher: &Arc<Mutex<SessionCipher>>,
+    pending_video: &Arc<AtomicUsize>,
     out_tx: &mpsc::UnboundedSender<AgentOutbound>,
-) {
+) -> bool {
     let mut pt = Vec::with_capacity(24 + bytes.len());
     pt.extend_from_slice(&frame_id.to_be_bytes());
     pt.extend_from_slice(&monitor_id.to_be_bytes());
@@ -948,12 +950,12 @@ fn send_binary_video_frame(
         .unwrap()
         .encrypt(ChannelId::Video as u8, &pt)
     else {
-        return;
+        return false;
     };
 
     let sid_bytes = session_id.as_bytes();
     if sid_bytes.len() > 255 {
-        return;
+        return false;
     }
     let mut pkt = Vec::with_capacity(2 + sid_bytes.len() + 1 + 8 + ct.len());
     pkt.push(0x4B); // 'K' binary frame magic
@@ -963,7 +965,12 @@ fn send_binary_video_frame(
     pkt.extend_from_slice(&seq.to_be_bytes());
     pkt.extend_from_slice(&ct);
 
-    let _ = out_tx.send(AgentOutbound::Binary(pkt));
+    pending_video.fetch_add(1, Ordering::SeqCst);
+    if out_tx.send(AgentOutbound::Binary(pkt)).is_err() {
+        pending_video.fetch_sub(1, Ordering::SeqCst);
+        return false;
+    }
+    true
 }
 
 /// Lightweight host-to-client clipboard watcher (runs only during an active session).
@@ -1032,18 +1039,16 @@ fn spawn_video_streamer(
 ) {
     std::thread::spawn(move || {
         let mut frame_id = 0u64;
-        let mut last_hash: Option<u64> = None;
+        let mut prev_frame: Option<(u32, u32, Vec<u8>)> = None;
+        let mut pending_sharpen_rect: Option<capture::DirtyRect> = None;
         let mut last_change_at = Instant::now();
         let mut sharpened_current = false;
         let mut motion_streak: u32 = 0;
-        let hw_candidates = video_hw::detect_hw_encoders();
+        // Lazily probe H.264 hardware encoders ONLY when an H.264 preset is requested (zero startup delay on Tile-Delta!)
+        let mut hw_candidates: Option<Vec<video_hw::HwEncoderKind>> = None;
         let mut hw_candidate_idx: usize = 0;
         let mut hw_enc: Option<video_hw::H264StreamEncoder> = None;
         let mut hw_empty_streak: u32 = 0;
-
-        if let Some(kind) = hw_candidates.first() {
-            info!(encoder = %kind.label(), candidates = hw_candidates.len(), "hardware/zero-latency H.264 encoder available");
-        }
 
         while !*stop_rx.borrow() {
             let eff = granted_caps
@@ -1060,8 +1065,8 @@ fn spawn_video_streamer(
             }
 
             // Real-time backpressure: never pile up stale frames when TCP/relay is busy!
-            if pending_video.load(Ordering::Relaxed) >= 2 {
-                std::thread::sleep(Duration::from_millis(8));
+            if pending_video.load(Ordering::Relaxed) >= 3 {
+                std::thread::sleep(Duration::from_millis(6));
                 continue;
             }
 
@@ -1069,7 +1074,6 @@ fn spawn_video_streamer(
             let t0 = Instant::now();
             match capture::capture_monitor_raw(cfg.monitor_id, cfg.scale, max_w) {
                 Ok(raw) => {
-                    let changed = last_hash.map(|h| h != raw.hash).unwrap_or(true);
                     let force = {
                         let mut lock = stream_cfg.lock().unwrap();
                         let f = lock.force_keyframe;
@@ -1077,15 +1081,45 @@ fn spawn_video_streamer(
                         f
                     };
 
+                    if force {
+                        // Force a fresh full keyframe (both for Tile-Delta AND for H.264 IDR!)
+                        prev_frame = None;
+                        hw_enc = None;
+                    }
+
+                    // Determine exact changed 64x64 tiles against previous frame (<0.5ms SIMD memcmp!)
+                    let total_pixels = (raw.width as u64) * (raw.height as u64);
+                    let (dirty_rects, dirty_pixels) = match prev_frame {
+                        Some((pw, ph, ref prev_rgb)) if pw == raw.width && ph == raw.height => {
+                            capture::find_dirty_rects(prev_rgb, raw.rgb.as_raw(), raw.width, raw.height)
+                        }
+                        _ => (
+                            vec![capture::DirtyRect {
+                                x: 0,
+                                y: 0,
+                                w: raw.width,
+                                h: raw.height,
+                            }],
+                            total_pixels,
+                        ),
+                    };
+                    let changed = dirty_pixels > 0;
+
                     if changed || force {
-                        last_hash = Some(raw.hash);
                         last_change_at = Instant::now();
                         sharpened_current = false;
                         motion_streak = motion_streak.saturating_add(1);
 
                         let mut sent_h264 = false;
                         if cfg.prefer_hw_h264 {
-                            if let Some(&kind) = hw_candidates.get(hw_candidate_idx) {
+                            let candidates = hw_candidates.get_or_insert_with(|| {
+                                let found = video_hw::detect_hw_encoders();
+                                if let Some(kind) = found.first() {
+                                    info!(encoder = %kind.label(), candidates = found.len(), "verified hardware/zero-latency H.264 encoder ready");
+                                }
+                                found
+                            });
+                            if let Some(&kind) = candidates.get(hw_candidate_idx) {
                                 let even_w = (raw.width & !1).max(32);
                                 let even_h = (raw.height & !1).max(32);
                                 if raw.width == even_w && raw.height == even_h {
@@ -1095,7 +1129,7 @@ fn spawn_video_streamer(
                                     };
                                     if need_spawn {
                                         hw_empty_streak = 0;
-                                        let kbps = if cfg.quality >= 85 { 18_000 } else { 10_000 };
+                                        let kbps = if cfg.quality >= 85 { 14_000 } else { 8_000 };
                                         match video_hw::H264StreamEncoder::spawn(
                                             even_w, even_h, cfg.fps, kbps, kind,
                                         ) {
@@ -1113,7 +1147,7 @@ fn spawn_video_streamer(
                                                 if units.is_empty() {
                                                     hw_empty_streak += 1;
                                                     if hw_empty_streak > 15 {
-                                                        warn!(encoder = %kind.label(), "H.264 encoder produced no output; trying next fallback");
+                                                        warn!(encoder = %kind.label(), "H.264 encoder produced no output; advancing fallback");
                                                         hw_enc = None;
                                                         hw_candidate_idx += 1;
                                                     }
@@ -1124,7 +1158,6 @@ fn spawn_video_streamer(
                                                     frame_id += 1;
                                                     let capture_ms =
                                                         t0.elapsed().as_millis().min(65535) as u16;
-                                                    pending_video.fetch_add(1, Ordering::SeqCst);
                                                     send_binary_video_frame(
                                                         &session_id,
                                                         frame_id,
@@ -1137,13 +1170,14 @@ fn spawn_video_streamer(
                                                         false,
                                                         capture_ms,
                                                         &cipher,
+                                                        &pending_video,
                                                         &out_tx,
                                                     );
                                                     sent_h264 = true;
                                                 }
                                             }
                                             Err(e) => {
-                                                warn!(encoder = %kind.label(), error = %e, "H.264 encoder exited; advancing to next fallback");
+                                                warn!(encoder = %kind.label(), error = %e, "H.264 encoder exited; advancing fallback");
                                                 hw_enc = None;
                                                 hw_candidate_idx += 1;
                                             }
@@ -1156,17 +1190,28 @@ fn spawn_video_streamer(
                         }
 
                         if !sent_h264 {
-                            // Adaptive motion quality: step JPEG quality down slightly while dragging/scrolling
-                            // for 2x smaller/faster packets, then snap back full-crisp when motion settles.
-                            let effective_q = if motion_streak >= 3 && cfg.quality > 62 {
-                                (cfg.quality - 12).max(58)
+                            // Use ultra-fast 64x64 Dirty-Tile Delta when <= 55% of screen changed
+                            // (typical desktop/office/photo editing: 3-30 KB & 1-4ms encode vs 500 KB!)
+                            let use_tile_delta = prev_frame.is_some()
+                                && !force
+                                && !dirty_rects.is_empty()
+                                && dirty_pixels * 100 <= total_pixels * 55;
+
+                            let effective_q = if !use_tile_delta && motion_streak >= 3 && cfg.quality > 62 {
+                                (cfg.quality - 14).max(56)
                             } else {
                                 cfg.quality
                             };
-                            if let Ok(encoded) = capture::encode_jpeg(&raw, effective_q) {
+
+                            let encoded_res = if use_tile_delta {
+                                capture::encode_tile_delta(&raw, &dirty_rects, effective_q, false)
+                            } else {
+                                capture::encode_jpeg(&raw, effective_q)
+                            };
+
+                            if let Ok(encoded) = encoded_res {
                                 frame_id += 1;
                                 let capture_ms = t0.elapsed().as_millis().min(65535) as u16;
-                                pending_video.fetch_add(1, Ordering::SeqCst);
                                 send_binary_video_frame(
                                     &session_id,
                                     frame_id,
@@ -1175,23 +1220,37 @@ fn spawn_video_streamer(
                                     encoded.height,
                                     encoded.codec_byte,
                                     &encoded.bytes,
-                                    true,
+                                    !use_tile_delta,
                                     false,
                                     capture_ms,
                                     &cipher,
+                                    &pending_video,
                                     &out_tx,
                                 );
                             }
+
+                            // Accumulate dirty bounding box for tiny lossless 4:4:4 sharpen patch on idle
+                            if let Some(frame_dirty_box) =
+                                dirty_rects.iter().copied().reduce(capture::DirtyRect::union)
+                            {
+                                pending_sharpen_rect = Some(match pending_sharpen_rect {
+                                    Some(acc) => acc.union(frame_dirty_box),
+                                    None => frame_dirty_box,
+                                });
+                            }
                         }
+
+                        // Save reference RGB frame for next tick's 64x64 dirty-tile comparison
+                        prev_frame = Some((raw.width, raw.height, raw.rgb.into_raw()));
                     } else if motion_streak > 0 {
                         // Motion just paused -> reset streak and send crisp full-quality frame if we stepped down
-                        let was_fast_motion = motion_streak >= 3 && cfg.quality > 62 && !cfg.prefer_hw_h264;
+                        let was_fast_motion =
+                            motion_streak >= 3 && cfg.quality > 62 && !cfg.prefer_hw_h264;
                         motion_streak = 0;
                         if was_fast_motion && pending_video.load(Ordering::Relaxed) == 0 {
                             if let Ok(encoded) = capture::encode_jpeg(&raw, cfg.quality) {
                                 frame_id += 1;
                                 let capture_ms = t0.elapsed().as_millis().min(65535) as u16;
-                                pending_video.fetch_add(1, Ordering::SeqCst);
                                 send_binary_video_frame(
                                     &session_id,
                                     frame_id,
@@ -1204,21 +1263,31 @@ fn spawn_video_streamer(
                                     false,
                                     capture_ms,
                                     &cipher,
+                                    &pending_video,
                                     &out_tx,
                                 );
                             }
                         }
                     } else if cfg.lossless_sharpen
+                        && !cfg.prefer_hw_h264
                         && !sharpened_current
                         && last_change_at.elapsed() >= Duration::from_millis(650)
                         && pending_video.load(Ordering::Relaxed) == 0
                     {
-                        // Motion settled -> send ONE pixel-exact lossless 4:4:4 PNG frame for photo/video grading
+                        // Motion settled -> send pixel-exact lossless 4:4:4 PNG ONLY for the changed region!
                         sharpened_current = true;
-                        if let Ok(encoded) = capture::encode_png_lossless(&raw) {
+                        let sharpen_box = pending_sharpen_rect.take();
+                        let encoded_res = match sharpen_box {
+                            Some(rect)
+                                if (rect.w as u64) * (rect.h as u64) * 100 <= total_pixels * 60 =>
+                            {
+                                capture::encode_tile_delta(&raw, &[rect], 96, true)
+                            }
+                            _ => capture::encode_png_lossless(&raw),
+                        };
+                        if let Ok(encoded) = encoded_res {
                             frame_id += 1;
                             let capture_ms = t0.elapsed().as_millis().min(65535) as u16;
-                            pending_video.fetch_add(1, Ordering::SeqCst);
                             send_binary_video_frame(
                                 &session_id,
                                 frame_id,
@@ -1227,10 +1296,11 @@ fn spawn_video_streamer(
                                 encoded.height,
                                 encoded.codec_byte,
                                 &encoded.bytes,
-                                true,
+                                encoded.codec_byte == 1,
                                 true,
                                 capture_ms,
                                 &cipher,
+                                &pending_video,
                                 &out_tx,
                             );
                         }

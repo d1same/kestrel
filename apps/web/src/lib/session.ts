@@ -114,7 +114,9 @@ export class E2eeRemoteSession {
                         ? 'h264'
                         : codecByte === 4
                           ? 'av1'
-                          : 'jpeg';
+                          : codecByte === 5
+                            ? 'tile_delta'
+                            : 'jpeg';
                 this.callbacks.onPayload(channel, {
                   kind: 'video_frame',
                   frame_id: frameId,

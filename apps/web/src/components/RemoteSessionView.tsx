@@ -80,10 +80,19 @@ const QUALITY_PRESETS = {
   smooth: {
     label: 'Smooth Auto (Recommended)',
     fps: 30,
-    quality: 74,
+    quality: 76,
     scale: 1.0,
     lossless_sharpen: true,
     native_res: false,
+    prefer_hw_h264: false, // Uses freeze-proof 64x64 Dirty-Tile Delta + Dirty-Region 4:4:4 Sharpen!
+  },
+  video_60: {
+    label: '60 FPS Video Edit (H.264 HW)',
+    fps: 60,
+    quality: 80,
+    scale: 1.0,
+    lossless_sharpen: false,
+    native_res: true,
     prefer_hw_h264: true,
   },
   studio_lossless: {
@@ -94,15 +103,6 @@ const QUALITY_PRESETS = {
     lossless_sharpen: true,
     native_res: true,
     prefer_hw_h264: false,
-  },
-  video_60: {
-    label: '60 FPS Video Edit',
-    fps: 60,
-    quality: 80,
-    scale: 1.0,
-    lossless_sharpen: true,
-    native_res: true,
-    prefer_hw_h264: true,
   },
   crisp_4k: {
     label: 'Crisp Native',
@@ -116,17 +116,17 @@ const QUALITY_PRESETS = {
   balanced: {
     label: 'Balanced',
     fps: 24,
-    quality: 70,
+    quality: 68,
     scale: 0.85,
     lossless_sharpen: false,
     native_res: false,
-    prefer_hw_h264: true,
+    prefer_hw_h264: false,
   },
   low: {
     label: 'Low Bandwidth',
-    fps: 12,
+    fps: 15,
     quality: 48,
-    scale: 0.55,
+    scale: 0.6,
     lossless_sharpen: false,
     native_res: false,
     prefer_hw_h264: false,
@@ -244,6 +244,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const pendingImageFrameRef = useRef<{ bytes: Uint8Array<ArrayBuffer>; mime: string } | null>(
     null
   );
+  const paintChainRef = useRef<Promise<void>>(Promise.resolve());
   const pendingMouseRef = useRef<{ x: number; y: number } | null>(null);
   const lastMouseSendRef = useRef<number>(0);
   const mouseTimerRef = useRef<number | null>(null);
@@ -349,23 +350,29 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   // Connect E2EE session + initialize WebCodecs H.264 & Audio engines
   useEffect(() => {
-    const h264Player = new WebCodecsH264Player((vframe) => {
-      const canvas = canvasRef.current;
-      if (canvas) {
-        if (canvas.width !== vframe.displayWidth || canvas.height !== vframe.displayHeight) {
-          canvas.width = vframe.displayWidth;
-          canvas.height = vframe.displayHeight;
+    const h264Player = new WebCodecsH264Player(
+      (vframe) => {
+        const canvas = canvasRef.current;
+        if (canvas) {
+          if (canvas.width !== vframe.displayWidth || canvas.height !== vframe.displayHeight) {
+            canvas.width = vframe.displayWidth;
+            canvas.height = vframe.displayHeight;
+            canvasCtxRef.current = null;
+          }
+          const ctx =
+            canvasCtxRef.current ||
+            (canvasCtxRef.current = canvas.getContext('2d', {
+              alpha: false,
+              desynchronized: true,
+            }));
+          ctx?.drawImage(vframe, 0, 0);
         }
-        const ctx =
-          canvasCtxRef.current ||
-          (canvasCtxRef.current = canvas.getContext('2d', {
-            alpha: false,
-            desynchronized: true,
-          }));
-        ctx?.drawImage(vframe, 0, 0);
+        vframe.close();
+      },
+      () => {
+        sessionRef.current?.requestKeyframe();
       }
-      vframe.close();
-    });
+    );
     const audioPlayer = new LowLatencyAudioPlayer();
     h264PlayerRef.current = h264Player;
     audioPlayerRef.current = audioPlayer;
@@ -495,6 +502,73 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
   }, [drawerOpen, drawerTab, status, grantedCaps.shell]);
 
+  const applyTileDelta = (
+    frameW: number,
+    frameH: number,
+    bytes: Uint8Array<ArrayBuffer>
+  ) => {
+    if (bytes.byteLength < 2) return;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const rectCount = view.getUint16(0, false);
+    if (rectCount === 0) return;
+
+    const rects: Array<{ x: number; y: number; mime: string; slice: Uint8Array<ArrayBuffer> }> = [];
+    let off = 2;
+    for (let i = 0; i < rectCount && off + 13 <= bytes.byteLength; i++) {
+      const x = view.getUint16(off, false);
+      const y = view.getUint16(off + 2, false);
+      const fmt = bytes[off + 8];
+      const len = view.getUint32(off + 9, false);
+      off += 13;
+      if (off + len > bytes.byteLength) break;
+      rects.push({
+        x,
+        y,
+        mime: fmt === 1 ? 'image/png' : 'image/jpeg',
+        slice: bytes.subarray(off, off + len),
+      });
+      off += len;
+    }
+    if (rects.length === 0) return;
+
+    // Decode all dirty rects in parallel, then paint onto the canvas in strict arrival order
+    const decodedPromise = Promise.all(
+      rects.map(async (r) => ({
+        x: r.x,
+        y: r.y,
+        bmp: await createImageBitmap(new Blob([r.slice], { type: r.mime })),
+      }))
+    );
+
+    paintChainRef.current = paintChainRef.current
+      .then(async () => {
+        const items = await decodedPromise;
+        const canvas = canvasRef.current;
+        if (canvas) {
+          if (canvas.width !== frameW || canvas.height !== frameH) {
+            canvas.width = frameW;
+            canvas.height = frameH;
+            canvasCtxRef.current = null;
+          }
+          const ctx =
+            canvasCtxRef.current ||
+            (canvasCtxRef.current = canvas.getContext('2d', {
+              alpha: false,
+              desynchronized: true,
+            }));
+          if (ctx) {
+            for (const item of items) {
+              ctx.drawImage(item.bmp, item.x, item.y);
+            }
+          }
+        }
+        for (const item of items) {
+          item.bmp.close();
+        }
+      })
+      .catch(() => {});
+  };
+
   const drainImageDecoder = () => {
     if (decodingRef.current) return;
     const next = pendingImageFrameRef.current;
@@ -503,8 +577,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     decodingRef.current = true;
 
     const blob = new Blob([next.bytes], { type: next.mime });
-    createImageBitmap(blob)
-      .then((bmp) => {
+    const bmpPromise = createImageBitmap(blob);
+    paintChainRef.current = paintChainRef.current
+      .then(async () => {
+        const bmp = await bmpPromise;
         const canvas = canvasRef.current;
         if (canvas) {
           if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
@@ -563,13 +639,23 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           break;
         }
 
+        if (payload.codec === 'tile_delta') {
+          const nextLabel = nextLossless ? '4:4:4 LOSSLESS' : 'TILE DELTA';
+          if (activeCodecRef.current !== nextLabel) {
+            activeCodecRef.current = nextLabel;
+            setActiveCodecLabel(nextLabel);
+          }
+          applyTileDelta(payload.width, payload.height, bytes);
+          break;
+        }
+
         const nextLabel = payload.codec === 'png_lossless' ? '4:4:4 LOSSLESS' : 'BIN-E2EE';
         if (activeCodecRef.current !== nextLabel) {
           activeCodecRef.current = nextLabel;
           setActiveCodecLabel(nextLabel);
         }
         const mime = payload.codec === 'png_lossless' ? 'image/png' : 'image/jpeg';
-        // Latest-frame-only slot: drops intermediate frames if decoder is busy (zero queue lag!)
+        // Latest-frame-only slot: drops intermediate full frames if decoder is busy (zero queue lag!)
         pendingImageFrameRef.current = { bytes, mime };
         drainImageDecoder();
         break;
@@ -1486,7 +1572,13 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               <div>
                 <div className="text-[10px] text-slate-500">Mode</div>
                 <div className="text-emerald-400 font-semibold">
-                  {isLosslessFrame ? '4:4:4' : activeCodecLabel === 'H264 HW' ? 'H.264' : 'LIVE'}
+                  {isLosslessFrame
+                    ? '4:4:4'
+                    : activeCodecLabel === 'H264 HW'
+                      ? 'H.264'
+                      : activeCodecLabel === 'TILE DELTA'
+                        ? 'DELTA'
+                        : 'LIVE'}
                 </div>
               </div>
             </div>

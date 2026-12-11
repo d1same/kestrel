@@ -39,8 +39,20 @@ export class WebCodecsH264Player {
   private configured = false;
   private configuredCodec = '';
   private timestampUs = 0;
+  private lastKeyframeReqAt = 0;
 
-  constructor(private readonly onFrame: (frame: VideoFrame) => void) {}
+  constructor(
+    private readonly onFrame: (frame: VideoFrame) => void,
+    private readonly onNeedKeyframe?: () => void
+  ) {}
+
+  private requestKeyframeThrottled(): void {
+    const now = performance.now();
+    if (now - this.lastKeyframeReqAt >= 1200) {
+      this.lastKeyframeReqAt = now;
+      this.onNeedKeyframe?.();
+    }
+  }
 
   decodeAnnexB(bytes: Uint8Array<ArrayBuffer>, isKeyframe: boolean): boolean {
     if (!isWebCodecsH264Supported()) return false;
@@ -53,6 +65,7 @@ export class WebCodecsH264Player {
         error: () => {
           this.configured = false;
           this.configuredCodec = '';
+          this.requestKeyframeThrottled();
         },
       });
     }
@@ -78,17 +91,23 @@ export class WebCodecsH264Player {
             this.configured = true;
             this.configuredCodec = codec;
           } catch {
+            this.requestKeyframeThrottled();
             return false;
           }
         }
       }
     } else if (!this.configured) {
-      return false; // Wait for IDR + SPS/PPS
+      // Wait for an IDR keyframe and actively ask host to emit one right away
+      this.requestKeyframeThrottled();
+      return false;
     }
 
-    // Drop stale delta frames if decoder backlog builds up so latency stays interactive
-    if (!isKeyframe && this.decoder.decodeQueueSize > 3) {
-      return true;
+    // Never drop individual H.264 P-frames (breaks reference pictures and freezes WebCodecs!).
+    // If decoder backlog genuinely builds up (>10 frames), reset and request a fresh IDR keyframe.
+    if (!isKeyframe && this.decoder.decodeQueueSize > 10) {
+      this.configured = false;
+      this.requestKeyframeThrottled();
+      return false;
     }
 
     try {
@@ -102,6 +121,7 @@ export class WebCodecsH264Player {
       return true;
     } catch {
       this.configured = false;
+      this.requestKeyframeThrottled();
       return false;
     }
   }

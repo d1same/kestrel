@@ -3,10 +3,12 @@ use std::io::{Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static VERIFIED_ENCODERS: OnceLock<Vec<HwEncoderKind>> = OnceLock::new();
 
 fn hidden_command(program: &str) -> Command {
     let mut cmd = Command::new(program);
@@ -22,6 +24,7 @@ pub enum HwEncoderKind {
     VideoToolbox,
     Qsv,
     Amf,
+    Mf,
     Vaapi,
     Libx264,
 }
@@ -33,6 +36,7 @@ impl HwEncoderKind {
             Self::VideoToolbox => "h264_videotoolbox",
             Self::Qsv => "h264_qsv",
             Self::Amf => "h264_amf",
+            Self::Mf => "h264_mf",
             Self::Vaapi => "h264_vaapi",
             Self::Libx264 => "libx264",
         }
@@ -44,58 +48,107 @@ impl HwEncoderKind {
             Self::VideoToolbox => "H264 VideoToolbox",
             Self::Qsv => "H264 QuickSync",
             Self::Amf => "H264 AMF",
+            Self::Mf => "H264 MediaFoundation",
             Self::Vaapi => "H264 VAAPI",
             Self::Libx264 => "H264 Zero-Latency",
         }
     }
 }
 
-/// Return ordered list of available H.264 encoder candidates (fastest HW first, libx264 fallback last).
-pub fn detect_hw_encoders() -> Vec<HwEncoderKind> {
-    let Ok(out) = hidden_command("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
+/// Probe a candidate encoder with a tiny 128x128 1-frame encode so we never waste seconds trying
+/// unavailable GPU encoders (e.g. NVENC/QSV on an AMD Radeon host) during live sessions.
+fn probe_encoder_works(kind: HwEncoderKind) -> bool {
+    let Ok(status) = hidden_command("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "quiet",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=128x128:r=30:d=0.05",
+            "-frames:v",
+            "1",
+            "-c:v",
+            kind.ffmpeg_codec(),
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "null",
+            "-",
+        ])
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .output()
+        .status()
     else {
-        return Vec::new();
+        return false;
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut list = Vec::new();
-    #[cfg(target_os = "macos")]
-    {
-        if text.contains("h264_videotoolbox") {
-            list.push(HwEncoderKind::VideoToolbox);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if text.contains("h264_nvenc") {
-            list.push(HwEncoderKind::Nvenc);
-        }
-        if text.contains("h264_qsv") {
-            list.push(HwEncoderKind::Qsv);
-        }
-        if text.contains("h264_amf") {
-            list.push(HwEncoderKind::Amf);
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if text.contains("h264_nvenc") {
-            list.push(HwEncoderKind::Nvenc);
-        }
-        if text.contains("h264_vaapi") {
-            list.push(HwEncoderKind::Vaapi);
-        }
-    }
-    if text.contains("libx264") {
-        list.push(HwEncoderKind::Libx264);
-    }
-    list
+    status.success()
+}
+
+/// Return cached, hardware-verified ordered list of working H.264 encoders (fastest HW first,
+/// libx264 fallback last).
+pub fn detect_hw_encoders() -> Vec<HwEncoderKind> {
+    VERIFIED_ENCODERS
+        .get_or_init(|| {
+            let Ok(out) = hidden_command("ffmpeg")
+                .args(["-hide_banner", "-encoders"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            else {
+                return Vec::new();
+            };
+            if !out.status.success() {
+                return Vec::new();
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut listed = Vec::new();
+            #[cfg(target_os = "macos")]
+            {
+                if text.contains("h264_videotoolbox") {
+                    listed.push(HwEncoderKind::VideoToolbox);
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if text.contains("h264_nvenc") {
+                    listed.push(HwEncoderKind::Nvenc);
+                }
+                if text.contains("h264_qsv") {
+                    listed.push(HwEncoderKind::Qsv);
+                }
+                if text.contains("h264_amf") {
+                    listed.push(HwEncoderKind::Amf);
+                }
+                if text.contains("h264_mf") {
+                    listed.push(HwEncoderKind::Mf);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if text.contains("h264_nvenc") {
+                    listed.push(HwEncoderKind::Nvenc);
+                }
+                if text.contains("h264_vaapi") {
+                    listed.push(HwEncoderKind::Vaapi);
+                }
+            }
+            if text.contains("libx264") {
+                listed.push(HwEncoderKind::Libx264);
+            }
+
+            // Keep only encoders that actually initialize on this machine's GPU/CPU
+            let mut verified = Vec::new();
+            for kind in listed {
+                if kind == HwEncoderKind::Libx264 || probe_encoder_works(kind) {
+                    verified.push(kind);
+                }
+            }
+            verified
+        })
+        .clone()
 }
 
 /// Detect the fastest available H.264 encoder via `ffmpeg -encoders`.
@@ -163,18 +216,66 @@ impl H264StreamEncoder {
 
         match kind {
             HwEncoderKind::Nvenc => {
-                cmd.args(["-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-repeat-headers", "1"]);
+                cmd.args([
+                    "-preset",
+                    "p1",
+                    "-tune",
+                    "ull",
+                    "-zerolatency",
+                    "1",
+                    "-forced-idr",
+                    "1",
+                    "-repeat-headers",
+                    "1",
+                ]);
+            }
+            HwEncoderKind::Amf => {
+                cmd.args([
+                    "-usage",
+                    "ultralowlatency",
+                    "-profile",
+                    "constrained_baseline",
+                    "-rc",
+                    "cbr",
+                    "-forced_idr",
+                    "1",
+                    "-preanalysis",
+                    "0",
+                ]);
+            }
+            HwEncoderKind::Qsv => {
+                cmd.args([
+                    "-preset",
+                    "veryfast",
+                    "-low_delay_brc",
+                    "1",
+                    "-forced_idr",
+                    "1",
+                ]);
+            }
+            HwEncoderKind::Mf => {
+                cmd.args(["-rate_control", "cbr", "-scenario", "live_streaming"]);
             }
             HwEncoderKind::Libx264 => {
-                cmd.args(["-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-x264-params", "repeat-headers=1"]);
+                cmd.args([
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-profile:v",
+                    "baseline",
+                    "-x264-params",
+                    "repeat-headers=1:sliced-threads=0",
+                ]);
             }
             HwEncoderKind::VideoToolbox => {
                 cmd.args(["-realtime", "true", "-allow_sw", "1"]);
             }
-            _ => {}
+            HwEncoderKind::Vaapi => {}
         }
 
-        cmd.args(["-f", "h264", "pipe:1"])
+        // Universal bitstream filter: guarantees SPS/PPS are prepended to EVERY keyframe for WebCodecs
+        cmd.args(["-bsf:v", "dump_extra=freq=keyframe", "-f", "h264", "pipe:1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -187,7 +288,8 @@ impl H264StreamEncoder {
         std::thread::spawn(move || {
             let mut buf = [0u8; 65536];
             let mut acc: Vec<u8> = Vec::with_capacity(128 * 1024);
-            let mut pending_sps_pps: Vec<u8> = Vec::new();
+            let mut last_sps: Vec<u8> = Vec::new();
+            let mut last_pps: Vec<u8> = Vec::new();
 
             loop {
                 match stdout.read(&mut buf) {
@@ -197,16 +299,19 @@ impl H264StreamEncoder {
                         for nal in drain_annex_b_nals(&mut acc) {
                             let nal_type = annex_b_nal_type(&nal);
                             match nal_type {
-                                7 | 8 => {
-                                    // Buffer SPS / PPS to prepend cleanly to the next IDR keyframe for WebCodecs
-                                    pending_sps_pps.extend_from_slice(&nal);
+                                7 => {
+                                    last_sps = nal;
+                                }
+                                8 => {
+                                    last_pps = nal;
                                 }
                                 5 => {
-                                    // IDR keyframe
-                                    let mut unit = Vec::with_capacity(pending_sps_pps.len() + nal.len());
-                                    unit.extend_from_slice(&pending_sps_pps);
+                                    // IDR keyframe: ALWAYS prepend cached SPS + PPS for instant WebCodecs recovery
+                                    let mut unit =
+                                        Vec::with_capacity(last_sps.len() + last_pps.len() + nal.len());
+                                    unit.extend_from_slice(&last_sps);
+                                    unit.extend_from_slice(&last_pps);
                                     unit.extend_from_slice(&nal);
-                                    pending_sps_pps.clear();
                                     let _ = au_tx.send(EncodedH264Unit {
                                         bytes: unit,
                                         is_keyframe: true,
