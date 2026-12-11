@@ -32,9 +32,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a &Desktop shortcut for Kestrel Desktop"; GroupDescription: "Shortcuts:"
 
 [Components]
-Name: "desktop"; Description: "Kestrel Desktop Controller (Native WebView2 Client)"; Types: full compact custom; Flags: fixed
-Name: "agent"; Description: "Kestrel Host Agent (Unattended Remote Access Daemon)"; Types: full custom
-Name: "quicksupport"; Description: "Kestrel Quick Support (Friends & Family Helper)"; Types: full custom
+Name: "desktop"; Description: "Console App — Control your remote computers from this PC (Viewer)"; Types: full compact custom; Flags: fixed
+Name: "agent"; Description: "Host Agent — Allow unattended 24/7 remote access TO this PC"; Types: full custom
+Name: "quicksupport"; Description: "Quick Support — One-time helper with 6-digit code & Panic Disconnect"; Types: full custom
 
 [Files]
 Source: "..\..\target\release\kestrel-desktop.exe"; DestDir: "{app}"; Components: desktop; Flags: ignoreversion

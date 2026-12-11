@@ -313,7 +313,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             [
               { id: 'devices', label: 'Devices', icon: Monitor },
               { id: 'quick_support', label: 'Quick Support', icon: Wrench },
-              { id: 'downloads', label: 'Apps & Agents', icon: Download },
+              { id: 'downloads', label: 'Apps & Installers', icon: Download },
               { id: 'audit', label: 'Audit Logs', icon: FileText },
               { id: 'plugins', label: 'Capabilities', icon: Puzzle },
               { id: 'settings', label: 'Settings', icon: Settings },
