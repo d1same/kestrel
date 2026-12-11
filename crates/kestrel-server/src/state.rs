@@ -53,6 +53,7 @@ pub struct AppState {
     pub bin_dir: std::path::PathBuf,
     pub bundled_bin_dir: std::path::PathBuf,
     pub argon2_sem: Arc<tokio::sync::Semaphore>,
+    pub download_tickets: DashMap<String, chrono::DateTime<chrono::Utc>>,
 }
 
 pub fn is_private_lan_ip(raw: &str) -> bool {

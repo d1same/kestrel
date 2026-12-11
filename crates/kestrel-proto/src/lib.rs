@@ -472,3 +472,144 @@ pub struct AuditLogEntry {
     pub remote_ip: Option<String>,
     pub details: String,
 }
+
+/// Portal bootstrap configuration embedded into a downloaded installer or executable filename
+/// (`<base>__ksl_<base64url>.exe`) without modifying a single byte of the binary, preserving
+/// Authenticode / SHA-256 integrity across all platforms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapConfig {
+    pub server: String,
+    pub token: Option<String>,
+}
+
+const B64URL_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64url_encode_nopad(input: &[u8]) -> String {
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(B64URL_ALPHA[(b0 >> 2) as usize] as char);
+        out.push(B64URL_ALPHA[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(B64URL_ALPHA[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if i + 2 < input.len() {
+            out.push(B64URL_ALPHA[(b2 & 0x3F) as usize] as char);
+        }
+        i += 3;
+    }
+    out
+}
+
+fn b64url_decode_nopad(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i < vals.len() {
+        let v0 = vals[i];
+        let v1 = *vals.get(i + 1)?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if let Some(&v2) = vals.get(i + 2) {
+            out.push((v1 << 4) | (v2 >> 2));
+            if let Some(&v3) = vals.get(i + 3) {
+                out.push((v2 << 6) | v3);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+/// Encode server URL + optional enrollment/support token into a filename-safe `__ksl_<b64url>` tag.
+pub fn encode_bootstrap_tag(server: &str, token: Option<&str>) -> String {
+    let payload = match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tok) => format!("{}|{}", server.trim(), tok),
+        None => server.trim().to_string(),
+    };
+    format!("__ksl_{}", b64url_encode_nopad(payload.as_bytes()))
+}
+
+/// Extract a pre-configured `BootstrapConfig` from a filename such as
+/// `Kestrel-HostAgent-Setup__ksl_aHR0cHM6Ly9... (1).exe`.
+pub fn decode_bootstrap_from_filename(filename: &str) -> Option<BootstrapConfig> {
+    let idx = filename.find("__ksl_")?;
+    let rest = &filename[idx + 6..];
+    let encoded: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if encoded.len() < 8 || encoded.len() > 220 {
+        return None;
+    }
+    let bytes = b64url_decode_nopad(&encoded)?;
+    let decoded = String::from_utf8(bytes).ok()?;
+    if decoded.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return None;
+    }
+    let (server_raw, token_raw) = match decoded.split_once('|') {
+        Some((s, t)) => (s, Some(t)),
+        None => (decoded.as_str(), None),
+    };
+    if !(server_raw.starts_with("https://")
+        || server_raw.starts_with("http://")
+        || server_raw.starts_with("wss://")
+        || server_raw.starts_with("ws://"))
+    {
+        return None;
+    }
+    let token = token_raw
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.len() <= 160)
+        .map(|t| t.to_string());
+    Some(BootstrapConfig {
+        server: server_raw.to_string(),
+        token,
+    })
+}
+
+pub fn decode_bootstrap_from_path(path: &std::path::Path) -> Option<BootstrapConfig> {
+    let name = path.file_name()?.to_str()?;
+    decode_bootstrap_from_filename(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_filename_roundtrip_and_duplicate_suffix() {
+        let tag = encode_bootstrap_tag("https://remote.example.com", Some("ksl_enroll_abcdef123456"));
+        let fname = format!("Kestrel-HostAgent-Setup{} (1).exe", tag);
+        let parsed = decode_bootstrap_from_filename(&fname).expect("decode with (1) suffix");
+        assert_eq!(parsed.server, "https://remote.example.com");
+        assert_eq!(parsed.token.as_deref(), Some("ksl_enroll_abcdef123456"));
+
+        let console_tag = encode_bootstrap_tag("https://remote.example.com", None);
+        let console_fname = format!("Kestrel-Console-Setup{}.exe", console_tag);
+        let parsed_console = decode_bootstrap_from_filename(&console_fname).expect("decode console");
+        assert_eq!(parsed_console.server, "https://remote.example.com");
+        assert_eq!(parsed_console.token, None);
+
+        // Reject dangerous schemes
+        let bad = format!("Evil{}.exe", encode_bootstrap_tag("javascript:alert(1)", None));
+        assert!(decode_bootstrap_from_filename(&bad).is_none());
+    }
+}

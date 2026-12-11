@@ -178,6 +178,8 @@ export const api = {
       };
     }>(`/api/public/support/${encodeURIComponent(token)}`),
   listDownloads: () => req<DownloadArtifact[]>('/api/downloads'),
+  createDownloadTicket: () =>
+    req<{ ticket: string }>('/api/downloads/ticket', { method: 'POST' }),
   syncBundledDownloads: (force = true) =>
     req<{
       installed: number;

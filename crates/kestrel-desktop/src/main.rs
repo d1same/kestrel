@@ -263,7 +263,21 @@ fn main() -> anyhow::Result<()> {
         }
         norm
     } else {
-        load_config().server_url
+        let saved = load_config().server_url;
+        if saved.is_some() {
+            saved
+        } else if let Some(boot) = std::env::current_exe()
+            .ok()
+            .and_then(|p| kestrel_proto::decode_bootstrap_from_path(&p))
+        {
+            let norm = normalize_url(&boot.server);
+            if let Some(ref u) = norm {
+                save_server_url(u);
+            }
+            norm
+        } else {
+            None
+        }
     };
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();

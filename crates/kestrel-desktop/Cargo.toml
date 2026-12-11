@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+kestrel-proto = { path = "../kestrel-proto" }
 tao = "0.33"
 wry = "0.51"
 clap = { version = "4", features = ["derive", "env"] }

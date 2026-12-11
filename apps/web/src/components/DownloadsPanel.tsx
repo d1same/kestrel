@@ -194,10 +194,34 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
 
   const baseUrl = buildPublicBaseUrl(publicUrl);
   const wsUrl = buildAgentWsUrl(publicUrl);
-  const tok = getAuthToken() || '';
-  const winInstallUrl = `/api/downloads/kestrel-install-windows.ps1?token=${encodeURIComponent(tok)}`;
-  const winOneLiner = `irm "${baseUrl}/api/downloads/kestrel-install-windows.ps1?token=${tok}" | iex`;
   const unixCmd = `kestrel-agent --server "${wsUrl}" --token "${enrollToken || '<ENROLL_TOKEN>'}"`;
+
+  const triggerDownload = async (url: string, withTicket = false) => {
+    let target = url;
+    if (withTicket) {
+      try {
+        const { ticket } = await api.createDownloadTicket();
+        target = `${url}${url.includes('?') ? '&' : '?'}ticket=${encodeURIComponent(ticket)}`;
+      } catch {
+        // Fall back to direct download if ticket endpoint unavailable
+      }
+    }
+    const a = document.createElement('a');
+    a.href = target;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const handleCopyPs1 = async () => {
+    try {
+      const { ticket } = await api.createDownloadTicket();
+      const cmd = `irm "${baseUrl}/api/downloads/kestrel-install-windows.ps1?ticket=${ticket}" | iex`;
+      await doCopy('win1', cmd, 'PowerShell one-liner (valid 90s)');
+    } catch {
+      onToast('Could not generate one-time download ticket');
+    }
+  };
 
   const doCopy = async (id: string, text: string, label: string) => {
     if (await copyText(text)) {
@@ -237,13 +261,19 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
 
         <div className="flex gap-1.5">
           {a.available ? (
-            <a
-              href={a.download_url}
+            <button
+              type="button"
+              onClick={() =>
+                void triggerDownload(
+                  a.download_url,
+                  a.id === 'agent-win-setup' || a.id === 'agent-win-portable'
+                )
+              }
               className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center justify-center gap-1.5 transition"
             >
               <Download className="w-3.5 h-3.5" />
               Download
-            </a>
+            </button>
           ) : (
             <div className="flex-1 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs text-[var(--k-text-subtle)] text-center">
               Not available yet
@@ -309,11 +339,13 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
           <span className="text-xs text-[var(--k-text-muted)]">— install on computers you connect TO (24/7)</span>
         </div>
 
-        {/* Clean Copy Credentials Bar */}
+        {/* Auto-Configured Notice + Optional Copy Credentials */}
         <div className="p-3 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-2 text-xs text-[var(--k-text-muted)]">
-            <KeyRound className="w-3.5 h-3.5 shrink-0" />
-            <span>Setup credentials for the Windows wizard:</span>
+            <KeyRound className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+            <span>
+              <strong className="text-[var(--k-text)]">Auto-configured:</strong> Windows downloads automatically include your server URL &amp; token.
+            </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -321,7 +353,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
               className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1.5"
             >
               {copiedId === 'srv-url' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-              Copy Server URL
+              Copy URL
             </button>
             <button
               onClick={() => doCopy('enr-tok', enrollToken || '', 'Enrollment Token')}
@@ -345,35 +377,40 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
             One-click install scripts:
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
-            <a
-              href={`/api/downloads/kestrel-install-macos.sh?token=${encodeURIComponent(tok)}`}
+            <button
+              type="button"
+              onClick={() => void triggerDownload('/api/downloads/kestrel-install-macos.sh', true)}
               className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1"
             >
               <Download className="w-3 h-3" />
               macOS
-            </a>
-            <a
-              href={`/api/downloads/kestrel-install-linux.sh?token=${encodeURIComponent(tok)}`}
+            </button>
+            <button
+              type="button"
+              onClick={() => void triggerDownload('/api/downloads/kestrel-install-linux.sh', true)}
               className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1"
             >
               <Download className="w-3 h-3" />
               Linux
-            </a>
-            <a
-              href={winInstallUrl}
+            </button>
+            <button
+              type="button"
+              onClick={() => void triggerDownload('/api/downloads/kestrel-install-windows.ps1', true)}
               className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1"
             >
               <Download className="w-3 h-3" />
               PowerShell
-            </a>
+            </button>
             <button
-              onClick={() => doCopy('win1', winOneLiner, 'PowerShell command')}
+              type="button"
+              onClick={() => void handleCopyPs1()}
               className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1"
             >
               {copiedId === 'win1' ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
               Copy PS1
             </button>
             <button
+              type="button"
               onClick={() => doCopy('unix', unixCmd, 'CLI command')}
               className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1"
             >

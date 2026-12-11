@@ -93,6 +93,7 @@ struct QrPollQuery {
 #[derive(Deserialize)]
 struct WsTokenQuery {
     token: Option<String>,
+    ticket: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1442,6 +1443,47 @@ async fn api_sync_bundled_bins(
     Json(report).into_response()
 }
 
+async fn api_create_download_ticket(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if resolve_auth(&state, &headers, None).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let now = Utc::now();
+    state.download_tickets.retain(|_, exp| *exp > now);
+    if state.download_tickets.len() >= 256 {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "Too many pending download tickets" })),
+        )
+            .into_response();
+    }
+    let ticket = AuthManager::random_token(16);
+    state
+        .download_tickets
+        .insert(ticket.clone(), now + chrono::Duration::seconds(90));
+    Json(serde_json::json!({ "ticket": ticket })).into_response()
+}
+
+fn consume_download_ticket(state: &AppState, ticket: Option<&str>) -> bool {
+    let Some(t) = ticket.filter(|s| is_valid_hex_token(s)) else {
+        return false;
+    };
+    if let Some((_, exp)) = state.download_tickets.remove(t) {
+        return exp > Utc::now();
+    }
+    false
+}
+
+fn tagged_download_filename(actual_name: &str, tag: &str) -> String {
+    if let Some((stem, ext)) = actual_name.rsplit_once('.') {
+        format!("{}{}.{}", stem, tag, ext)
+    } else {
+        format!("{}{}", actual_name, tag)
+    }
+}
+
 async fn api_download_helper(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1495,6 +1537,10 @@ async fn api_download_helper(
         "kestrel-agent-linux",
     ];
 
+    let is_ticket_authed = consume_download_ticket(&state, q.ticket.as_deref());
+    let is_admin_authed =
+        is_ticket_authed || resolve_auth(&state, &headers, q.token.as_deref()).is_some();
+
     if allowed_bins.contains(&filename.as_str()) {
         let actual_name = match filename.as_str() {
             "kestrel-quicksupport-windows.exe" => "kestrel-quicksupport.exe",
@@ -1512,7 +1558,35 @@ async fn api_download_helper(
             } else {
                 "application/octet-stream"
             };
-            let disp = format!("attachment; filename=\"{}\"", actual_name);
+            // Pre-configure downloaded installers/executables via signature-preserving filename tag
+            let download_name = match actual_name {
+                "Kestrel-Console-Setup.exe" | "kestrel-desktop.exe" => {
+                    let tag = kestrel_proto::encode_bootstrap_tag(&base_url, None);
+                    tagged_download_filename(actual_name, &tag)
+                }
+                "Kestrel-HostAgent-Setup.exe" | "kestrel-agent.exe" if is_admin_authed => {
+                    let enroll = state.current_enroll_token();
+                    let tag = kestrel_proto::encode_bootstrap_tag(&base_url, Some(&enroll));
+                    tagged_download_filename(actual_name, &tag)
+                }
+                "kestrel-quicksupport.exe" => {
+                    let valid_support = q.token.as_deref().filter(|t| {
+                        is_valid_hex_token(t)
+                            && state
+                                .db
+                                .get_support_link(t)
+                                .ok()
+                                .flatten()
+                                .and_then(|l| chrono::DateTime::parse_from_rfc3339(&l.expires_at).ok())
+                                .map(|dt| dt.with_timezone(&Utc) > Utc::now())
+                                .unwrap_or(false)
+                    });
+                    let tag = kestrel_proto::encode_bootstrap_tag(&ws_url, valid_support);
+                    tagged_download_filename(actual_name, &tag)
+                }
+                _ => actual_name.to_string(),
+            };
+            let disp = format!("attachment; filename=\"{}\"", download_name);
             return (
                 StatusCode::OK,
                 [
@@ -1535,7 +1609,7 @@ async fn api_download_helper(
     let token = q.token.unwrap_or_default();
 
     if filename == "kestrel-install-linux.sh" || filename == "kestrel-install-macos.sh" {
-        let enroll_tok = if resolve_auth(&state, &headers, Some(&token)).is_some() {
+        let enroll_tok = if is_admin_authed {
             state.current_enroll_token()
         } else {
             "<PASTE_ENROLL_TOKEN>".to_string()
@@ -1566,8 +1640,8 @@ async fn api_download_helper(
     }
 
     if filename == "kestrel-install-windows.ps1" {
-        // Requires valid auth token in query or header to embed enrollment token
-        let enroll_tok = if resolve_auth(&state, &headers, Some(&token)).is_some() {
+        // Requires valid single-use download ticket or auth token to embed enrollment token
+        let enroll_tok = if is_admin_authed {
             state.current_enroll_token()
         } else {
             "<PASTE_ENROLL_TOKEN>".to_string()
@@ -1827,6 +1901,7 @@ async fn main() -> anyhow::Result<()> {
         bin_dir,
         bundled_bin_dir,
         argon2_sem: Arc::new(tokio::sync::Semaphore::new(3)),
+        download_tickets: dashmap::DashMap::new(),
     });
 
     let api_router = Router::new()
@@ -1858,6 +1933,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/support-links/{token}", delete(api_delete_support_link))
         .route("/api/public/support/{token}", get(api_public_support_info))
         .route("/api/downloads", get(api_list_downloads))
+        .route("/api/downloads/ticket", post(api_create_download_ticket))
         .route("/api/downloads/sync", post(api_sync_bundled_bins))
         .route("/api/downloads/{filename}", get(api_download_helper))
         .route(

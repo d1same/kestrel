@@ -43,9 +43,24 @@ struct QuickSupportApp {
 impl QuickSupportApp {
     fn new(cli: Cli) -> Self {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let exe_boot = std::env::current_exe()
+            .ok()
+            .and_then(|p| kestrel_proto::decode_bootstrap_from_path(&p));
+        let server_url = if cli.server != "ws://127.0.0.1:8443/ws/agent" {
+            cli.server.clone()
+        } else if let Some(ref b) = exe_boot {
+            kestrel_agent::normalize_ws_url(&b.server)
+        } else {
+            cli.server.clone()
+        };
+        let token_input = cli
+            .token
+            .clone()
+            .or_else(|| exe_boot.and_then(|b| b.token))
+            .unwrap_or_default();
         let mut app = Self {
-            server_url: cli.server.clone(),
-            token_input: cli.token.clone().unwrap_or_default(),
+            server_url,
+            token_input,
             cli,
             mode: AccessMode::QuickOneTime,
             pairing_code: kestrel_crypto::generate_pairing_code(),

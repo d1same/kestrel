@@ -115,17 +115,22 @@ async fn main() -> anyhow::Result<()> {
 
     let config_path = resolve_config_path();
     let saved = load_saved_config(&config_path);
+    let exe_boot = std::env::current_exe()
+        .ok()
+        .and_then(|p| kestrel_proto::decode_bootstrap_from_path(&p));
     let raw_server = cli
         .server
         .filter(|s| !s.trim().is_empty())
         .or_else(|| saved.server.filter(|s| !s.trim().is_empty()))
+        .or_else(|| exe_boot.as_ref().map(|b| b.server.clone()))
         .unwrap_or_else(|| "ws://127.0.0.1:8443/ws/agent".to_string());
     let server_ws_url = normalize_ws_url(&raw_server);
 
     let enroll_token = cli
         .token
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| saved.token.filter(|s| !s.trim().is_empty()));
+        .or_else(|| saved.token.filter(|s| !s.trim().is_empty()))
+        .or_else(|| exe_boot.as_ref().and_then(|b| b.token.clone()));
 
     let device_name = cli
         .name
