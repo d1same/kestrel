@@ -1,12 +1,21 @@
-//! Self-contained, zero-third-party auto-updater for `kestrel-agent`.
-//! Polls `{server_base}/api/downloads/manifest.json` on your own Kestrel Server,
-//! verifies SHA-256 + native executable magic bytes, and atomically swaps + restarts
-//! only when no remote session is active.
+//! Hardened self-updater for `kestrel-agent`.
+//! Security controls:
+//! - Requires HTTPS by default (opt-in `KESTREL_ALLOW_HTTP_UPDATE=1` for local dev only)
+//! - Enforces exact same-origin (`scheme + host + port`) on `download_url`
+//! - Disables HTTP redirects (`redirect::Policy::none()`) to block cross-origin/scheme downgrade
+//! - Prevents semver downgrade (`remote_version >= current_version`)
+//! - Optional pinned Ed25519 signature verification (`KESTREL_UPDATE_PUBKEY`)
+//! - Verifies exact SHA-256 + native executable magic bytes (`MZ`/ELF/Mach-O)
+//! - Exclusive `create_new(true)` staging file + atomic swap (only while zero sessions active)
 
 use crate::{ws_url_to_display_http, AgentControl};
+use kestrel_crypto::verify_ed25519_b64;
+use reqwest::Url;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{info, warn};
@@ -20,8 +29,12 @@ struct DownloadManifest {
 #[derive(Debug, Deserialize)]
 struct ManifestEntry {
     filename: String,
+    #[serde(default)]
+    version: Option<String>,
     sha256: Option<String>,
     size_bytes: Option<u64>,
+    #[serde(default)]
+    signature_b64: Option<String>,
     download_url: String,
 }
 
@@ -54,7 +67,7 @@ pub fn has_valid_executable_magic(bytes: &[u8]) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        bytes[0] == 0x4D && bytes[1] == 0x5A // PE "MZ"
+        bytes[0] == 0x4D && bytes[1] == 0x5A
     }
     #[cfg(target_os = "macos")]
     {
@@ -68,6 +81,38 @@ pub fn has_valid_executable_magic(bytes: &[u8]) -> bool {
     {
         bytes[0] == 0x7F && bytes[1] == b'E' && bytes[2] == b'L' && bytes[3] == b'F'
     }
+}
+
+pub fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    let clean = v.trim().trim_start_matches('v').split('-').next()?;
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn validate_same_origin_download_url(
+    base_url: &str,
+    download_url: &str,
+    allow_http: bool,
+) -> anyhow::Result<Url> {
+    let base = Url::parse(base_url)?;
+    if base.scheme() != "https" && !(allow_http && base.scheme() == "http") {
+        anyhow::bail!("refusing non-HTTPS auto-update from {}", base.scheme());
+    }
+    let resolved = if download_url.starts_with("http://") || download_url.starts_with("https://") {
+        Url::parse(download_url)?
+    } else {
+        base.join(download_url)?
+    };
+    if resolved.scheme() != base.scheme()
+        || resolved.host_str() != base.host_str()
+        || resolved.port_or_known_default() != base.port_or_known_default()
+    {
+        anyhow::bail!("refusing cross-origin update URL {}", resolved);
+    }
+    Ok(resolved)
 }
 
 pub fn sha256_bytes(bytes: &[u8]) -> String {
@@ -92,7 +137,7 @@ pub fn cleanup_old_binary() {
     }
 }
 
-/// Atomically verifies and swaps `current_exe` with `new_bytes` (keeping `.old` backup for rollback).
+/// Atomically verifies and swaps `current_exe` with `new_bytes`.
 pub fn apply_verified_binary_swap(
     current_exe: &Path,
     new_bytes: &[u8],
@@ -116,27 +161,50 @@ pub fn apply_verified_binary_swap(
     let parent = current_exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("executable has no parent directory"))?;
-    let staging = parent.join(format!(".kestrel-agent.{}.new", std::process::id()));
-    let backup = old_backup_path(current_exe);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = parent.join(format!(".kestrel-agent.{}.{}.new", std::process::id(), nonce));
 
-    std::fs::write(&staging, new_bytes)?;
+    // Exclusive create prevents symlink overwrite attacks
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o700);
+    }
+    {
+        let mut f = opts.open(&staging)?;
+        f.write_all(new_bytes)?;
+        f.sync_all()?;
+    }
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755));
+        // POSIX atomic rename directly replaces destination without unlinking window
+        if let Err(e) = std::fs::rename(&staging, current_exe) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(anyhow::anyhow!("failed atomic binary rename: {}", e));
+        }
     }
 
-    let _ = std::fs::remove_file(&backup);
-    if let Err(e) = std::fs::rename(current_exe, &backup) {
-        let _ = std::fs::remove_file(&staging);
-        return Err(anyhow::anyhow!("failed moving running binary to backup: {}", e));
+    #[cfg(windows)]
+    {
+        let backup = old_backup_path(current_exe);
+        let _ = std::fs::remove_file(&backup);
+        if let Err(e) = std::fs::rename(current_exe, &backup) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(anyhow::anyhow!("failed moving running binary to backup: {}", e));
+        }
+        if let Err(e) = std::fs::rename(&staging, current_exe) {
+            let _ = std::fs::rename(&backup, current_exe);
+            let _ = std::fs::remove_file(&staging);
+            return Err(anyhow::anyhow!("failed moving staged binary into place: {}", e));
+        }
     }
-    if let Err(e) = std::fs::rename(&staging, current_exe) {
-        let _ = std::fs::rename(&backup, current_exe);
-        let _ = std::fs::remove_file(&staging);
-        return Err(anyhow::anyhow!("failed moving staged binary into place: {}", e));
-    }
+
     Ok(())
 }
 
@@ -165,10 +233,20 @@ pub async fn check_and_apply_update(
         let cfg = control.live_config.lock().unwrap();
         ws_url_to_display_http(&cfg.server_ws_url)
     };
-    let manifest_url = format!("{}/api/downloads/manifest.json", base_http.trim_end_matches('/'));
+    let allow_http = std::env::var("KESTREL_ALLOW_HTTP_UPDATE").is_ok();
+    let manifest_url = match validate_same_origin_download_url(
+        &base_http,
+        "/api/downloads/manifest.json",
+        allow_http,
+    ) {
+        Ok(u) => u,
+        Err(e) => return UpdateOutcome::Skipped(e.to_string()),
+    };
 
+    // Disable redirects so an attacker/proxy cannot redirect HTTPS -> HTTP or to an external host
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("kestrel-agent/{}", env!("CARGO_PKG_VERSION")))
         .build()
     {
@@ -176,7 +254,7 @@ pub async fn check_and_apply_update(
         Err(e) => return UpdateOutcome::Skipped(format!("http client init failed: {}", e)),
     };
 
-    let resp = match client.get(&manifest_url).send().await {
+    let resp = match client.get(manifest_url).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => return UpdateOutcome::Skipped(format!("manifest HTTP {}", r.status())),
         Err(e) => return UpdateOutcome::Skipped(format!("manifest unreachable: {}", e)),
@@ -197,8 +275,35 @@ pub async fn check_and_apply_update(
     if remote_sha.eq_ignore_ascii_case(&current_sha) {
         return UpdateOutcome::UpToDate;
     }
-    if skip_if_sha.map(|s| s.eq_ignore_ascii_case(remote_sha)).unwrap_or(false) {
+    if skip_if_sha
+        .map(|s| s.eq_ignore_ascii_case(remote_sha))
+        .unwrap_or(false)
+    {
         return UpdateOutcome::Skipped("previously failed update hash".into());
+    }
+    // Reject semver downgrades
+    if let (Some(cur_v), Some(rem_v)) = (
+        parse_semver_tuple(env!("CARGO_PKG_VERSION")),
+        entry.version.as_deref().and_then(parse_semver_tuple),
+    ) {
+        if rem_v < cur_v {
+            return UpdateOutcome::Skipped("refusing downgrade to older version".into());
+        }
+    }
+    // Optional pinned Ed25519 release signature verification when KESTREL_UPDATE_PUBKEY is configured
+    if let Ok(pinned_pub) = std::env::var("KESTREL_UPDATE_PUBKEY") {
+        if !pinned_pub.trim().is_empty() {
+            let sig = entry.signature_b64.as_deref().unwrap_or("");
+            let msg = format!(
+                "kestrel-update-v1|{}|{}|{}",
+                entry.version.as_deref().unwrap_or("0.0.0"),
+                entry.filename,
+                remote_sha
+            );
+            if verify_ed25519_b64(pinned_pub.trim(), msg.as_bytes(), sig).is_err() {
+                return UpdateOutcome::Skipped("Ed25519 update signature verification failed".into());
+            }
+        }
     }
     if let Some(sz) = entry.size_bytes {
         if sz < 100_000 {
@@ -206,26 +311,20 @@ pub async fn check_and_apply_update(
         }
     }
 
+    let bin_url = match validate_same_origin_download_url(&base_http, &entry.download_url, allow_http)
+    {
+        Ok(u) => u,
+        Err(e) => return UpdateOutcome::Skipped(e.to_string()),
+    };
+
     info!(
         file = %entry.filename,
         current = %&current_sha[..12.min(current_sha.len())],
         remote = %&remote_sha[..12.min(remote_sha.len())],
-        "New Kestrel Host Agent build available on server; downloading..."
+        "New Kestrel Host Agent build available on server; downloading over verified same-origin HTTPS..."
     );
 
-    let bin_url = if entry.download_url.starts_with("http://")
-        || entry.download_url.starts_with("https://")
-    {
-        entry.download_url.clone()
-    } else {
-        format!(
-            "{}/{}",
-            base_http.trim_end_matches('/'),
-            entry.download_url.trim_start_matches('/')
-        )
-    };
-
-    let bin_resp = match client.get(&bin_url).send().await {
+    let bin_resp = match client.get(bin_url).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => return UpdateOutcome::Skipped(format!("binary download HTTP {}", r.status())),
         Err(e) => return UpdateOutcome::Skipped(format!("binary download failed: {}", e)),
@@ -235,7 +334,6 @@ pub async fn check_and_apply_update(
         Err(e) => return UpdateOutcome::Skipped(format!("binary read failed: {}", e)),
     };
 
-    // Re-verify no session started while downloading
     {
         let st = control.status.lock().unwrap();
         if st.active_controller.is_some() {
@@ -252,9 +350,12 @@ pub async fn check_and_apply_update(
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Err(e) = std::process::Command::new(&current_exe).args(&args).spawn() {
         warn!(error = %e, "failed to spawn updated agent; rolling back");
-        let backup = old_backup_path(&current_exe);
-        let _ = std::fs::remove_file(&current_exe);
-        let _ = std::fs::rename(&backup, &current_exe);
+        #[cfg(windows)]
+        {
+            let backup = old_backup_path(&current_exe);
+            let _ = std::fs::remove_file(&current_exe);
+            let _ = std::fs::rename(&backup, &current_exe);
+        }
         return UpdateOutcome::Skipped(format!("relaunch failed: {}", e));
     }
 
@@ -270,7 +371,6 @@ pub fn spawn_auto_updater(control: AgentControl) {
         let mut disconnect_rx = control.disconnect_tx.subscribe();
         let mut last_failed_sha: Option<String> = None;
 
-        // Let initial startup and connection settle for 30s before first automatic check
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(30)) => {}
             _ = trigger_rx.changed() => {}
@@ -293,7 +393,6 @@ pub fn spawn_auto_updater(control: AgentControl) {
             let outcome = check_and_apply_update(&control, last_failed_sha.as_deref()).await;
             match outcome {
                 UpdateOutcome::AppliedAndRestarting { .. } => {
-                    // Graceful exit after spawning the updated binary
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     std::process::exit(0);
                 }
@@ -349,6 +448,38 @@ mod tests {
     }
 
     #[test]
+    fn enforces_https_and_same_origin_download_urls() {
+        // Plaintext HTTP rejected by default
+        assert!(validate_same_origin_download_url(
+            "http://192.0.2.10:8443",
+            "/api/downloads/kestrel-agent.exe",
+            false
+        )
+        .is_err());
+        // Cross-origin external URL rejected even over HTTPS
+        assert!(validate_same_origin_download_url(
+            "https://remote.example.com",
+            "https://evil.example.net/agent.exe",
+            false
+        )
+        .is_err());
+        // Scheme downgrade rejected
+        assert!(validate_same_origin_download_url(
+            "https://remote.example.com",
+            "http://remote.example.com/api/downloads/kestrel-agent.exe",
+            true
+        )
+        .is_err());
+        // Exact same-origin HTTPS allowed
+        assert!(validate_same_origin_download_url(
+            "https://remote.example.com",
+            "/api/downloads/kestrel-agent.exe",
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn rejects_html_and_mismatched_sha256_and_swaps_atomically() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -366,22 +497,17 @@ mod tests {
         let v2 = fake_valid_binary(0x22);
         std::fs::write(&exe, &v1).unwrap();
 
-        // 1. Rejects HTML login page even if SHA matches
         let html = vec![b'<'; 2048];
         let html_sha = sha256_bytes(&html);
         assert!(apply_verified_binary_swap(&exe, &html, &html_sha).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), v1);
 
-        // 2. Rejects mismatched SHA-256
         assert!(apply_verified_binary_swap(&exe, &v2, "0000deadbeef").is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), v1);
 
-        // 3. Valid binary + exact SHA-256 swaps cleanly and preserves .old backup
         let v2_sha = sha256_bytes(&v2);
         apply_verified_binary_swap(&exe, &v2, &v2_sha).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), v2);
-        let backup = old_backup_path(&exe);
-        assert_eq!(std::fs::read(&backup).unwrap(), v1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4,6 +4,10 @@ use clap::Parser;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
@@ -64,14 +68,33 @@ fn save_server_url(url: &str) {
 
 fn normalize_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return None;
     }
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
         Some(trimmed.to_string())
+    } else if trimmed.contains("://") {
+        // Reject non-HTTP(S) schemes such as javascript:, file:, data:
+        None
     } else {
         Some(format!("https://{}", trimmed))
     }
+}
+
+fn origin_key(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .map(|r| ("https", r))
+        .or_else(|| url.strip_prefix("http://").map(|r| ("http", r)))?;
+    let host_port = rest.1.split(['/', '?', '#']).next()?;
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{}", rest.0, host_port.to_ascii_lowercase()))
 }
 
 const LAUNCHER_HTML: &str = r#"<!doctype html>
@@ -169,19 +192,50 @@ fn main() -> anyhow::Result<()> {
         .with_min_inner_size(LogicalSize::new(900.0, 600.0))
         .build(&event_loop)?;
 
+    let launcher_active = Arc::new(AtomicBool::new(initial_url.is_none()));
+    let allowed_origin = Arc::new(Mutex::new(
+        initial_url.as_deref().and_then(origin_key),
+    ));
+
     let ipc_proxy = proxy.clone();
+    let ipc_launcher_active = Arc::clone(&launcher_active);
+    let ipc_allowed_origin = Arc::clone(&allowed_origin);
+    let nav_launcher_active = Arc::clone(&launcher_active);
+    let nav_allowed_origin = Arc::clone(&allowed_origin);
+
     let mut builder = WebViewBuilder::new()
         .with_initialization_script(DESKTOP_INIT_SCRIPT)
+        .with_navigation_handler(move |target_url| {
+            // Allow launcher internal pages
+            if nav_launcher_active.load(Ordering::SeqCst)
+                && (target_url == "about:blank" || target_url.starts_with("data:"))
+            {
+                return true;
+            }
+            // Pin all remote navigation strictly to the user's configured server origin
+            let allowed = nav_allowed_origin.lock().unwrap().clone();
+            match (allowed, origin_key(&target_url)) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            }
+        })
         .with_ipc_handler(move |req| {
             let body = req.body();
             if let Some(raw_url) = body.strip_prefix("connect:") {
+                // Only accept `connect:` from the trusted built-in launcher page!
+                if !ipc_launcher_active.load(Ordering::SeqCst) {
+                    return;
+                }
                 if let Some(url) = normalize_url(raw_url) {
+                    *ipc_allowed_origin.lock().unwrap() = origin_key(&url);
+                    ipc_launcher_active.store(false, Ordering::SeqCst);
                     save_server_url(&url);
                     let _ = ipc_proxy.send_event(UserEvent::Navigate(url));
                 }
             } else if body == "toggle_fullscreen" {
                 let _ = ipc_proxy.send_event(UserEvent::ToggleFullscreen);
             } else if body == "show_launcher" {
+                ipc_launcher_active.store(true, Ordering::SeqCst);
                 let _ = ipc_proxy.send_event(UserEvent::ShowLauncher);
             }
         });

@@ -47,6 +47,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   // TOTP 2FA
   const [totpSetup, setTotpSetup] = useState<{ secret: string; qrUrl: string } | null>(null);
   const [totpVerifyCode, setTotpVerifyCode] = useState('');
+  const [totpEnablePw, setTotpEnablePw] = useState('');
   const [totpDisablePw, setTotpDisablePw] = useState('');
   const [totpMsg, setTotpMsg] = useState<string | null>(null);
 
@@ -123,13 +124,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     if (!totpSetup) return;
     setTotpMsg(null);
     try {
-      await api.totpEnable(totpSetup.secret, totpVerifyCode);
+      await api.totpEnable(totpSetup.secret, totpVerifyCode, totpEnablePw);
       setTotpSetup(null);
       setTotpVerifyCode('');
+      setTotpEnablePw('');
       onTotpChange(true);
       onToast('TOTP 2FA enabled');
     } catch (err) {
-      setTotpMsg(err instanceof Error ? err.message : 'Invalid 6-digit code');
+      setTotpMsg(err instanceof Error ? err.message : 'Invalid password or 6-digit code');
     }
   };
 
@@ -325,14 +327,22 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     </div>
                   </div>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="password"
+                    value={totpEnablePw}
+                    onChange={(e) => setTotpEnablePw(e.target.value)}
+                    placeholder="Confirm vault password"
+                    required
+                    className="flex-1 min-w-[160px] px-3 py-1.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
+                  />
                   <input
                     value={totpVerifyCode}
                     onChange={(e) => setTotpVerifyCode(e.target.value)}
-                    placeholder="Enter 6-digit code"
+                    placeholder="6-digit code"
                     maxLength={6}
                     required
-                    className="flex-1 px-3 py-1.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-xs"
+                    className="w-32 px-3 py-1.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-xs"
                   />
                   <button
                     type="submit"
@@ -342,7 +352,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setTotpSetup(null)}
+                    onClick={() => {
+                      setTotpSetup(null);
+                      setTotpEnablePw('');
+                    }}
                     className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface-2)] text-xs"
                   >
                     Cancel

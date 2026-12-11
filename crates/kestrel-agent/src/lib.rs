@@ -13,7 +13,8 @@ use chrono::Utc;
 use directories::ProjectDirs;
 use futures_util::{SinkExt, StreamExt};
 use kestrel_crypto::{
-    generate_pairing_code, handshake_transcript, DeviceIdentity, EphemeralKeyPair, SessionCipher,
+    constant_time_str_eq, generate_pairing_code, handshake_transcript, DeviceIdentity,
+    EphemeralKeyPair, SessionCipher,
 };
 use kestrel_proto::{
     AccessMode, Capabilities, ChannelId, DeviceOs, DeviceTelemetry, E2eePayload, SignalMessage,
@@ -190,13 +191,34 @@ pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Resul
     let id = DeviceIdentity::generate();
     if let Some(parent) = file_path.parent() {
         std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let payload = serde_json::json!({
         "device_id": id.device_id(),
         "public_key_b64": id.public_key_b64(),
         "secret_b64": id.secret_b64(),
     });
-    std::fs::write(&file_path, serde_json::to_string_pretty(&payload)?)?;
+    let json_bytes = serde_json::to_string_pretty(&payload)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&file_path)?;
+        f.write_all(json_bytes.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&file_path, json_bytes)?;
+    }
     Ok(id)
 }
 
@@ -488,6 +510,10 @@ async fn run_connection_once(
     let file_mgr = Arc::new(Mutex::new(files::FileManager::new()));
     let shell_mgr = Arc::new(Mutex::new(shell::ShellManager::new()));
 
+    let mut local_pairing_code = config.pairing_code.clone();
+    let local_pairing_expires_at = Instant::now() + Duration::from_secs(10 * 60);
+    let mut local_pairing_attempts: u8 = 0;
+
     let mut should_exit = false;
 
     loop {
@@ -544,9 +570,12 @@ async fn run_connection_once(
 
             _ = heartbeat_tick.tick() => {
                 heartbeat_count += 1;
-                let include_preview = heartbeat_count == 1 || heartbeat_count % 3 == 0;
-                let telemetry = collect_telemetry(&mut sys, include_preview);
                 let live_caps = *control.capabilities.lock().unwrap();
+                // Never leak unencrypted desktop previews when QuickOneTime or view_screen is revoked
+                let include_preview = live_caps.view_screen
+                    && config.access_mode == AccessMode::Permanent
+                    && (heartbeat_count == 1 || heartbeat_count % 3 == 0);
+                let telemetry = collect_telemetry(&mut sys, include_preview);
                 let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
                     device_id: device_id.clone(),
                     telemetry,
@@ -573,8 +602,10 @@ async fn run_connection_once(
                             st.connected = true;
                             st.status_text = "Encrypted & Ready (0 open ports)".into();
                         }
-                        let telemetry = collect_telemetry(&mut sys, true);
                         let live_caps = *control.capabilities.lock().unwrap();
+                        let include_preview =
+                            live_caps.view_screen && config.access_mode == AccessMode::Permanent;
+                        let telemetry = collect_telemetry(&mut sys, include_preview);
                         let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
                             device_id: device_id.clone(),
                             telemetry,
@@ -592,8 +623,48 @@ async fn run_connection_once(
                         controller_name,
                         client_eph_pub_b64,
                         requested_caps,
+                        pairing_code: req_pairing_code,
                         ..
                     } => {
+                        // Local host-side enforcement of Quick-Support 6-digit pairing code (defends against compromised relay!)
+                        if config.access_mode == AccessMode::QuickOneTime {
+                            if Instant::now() > local_pairing_expires_at {
+                                local_pairing_code = None;
+                            }
+                            let Some(ref expected) = local_pairing_code else {
+                                let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::SessionReject {
+                                    session_id,
+                                    reason: "host pairing code expired or already used".into(),
+                                }));
+                                continue;
+                            };
+                            let provided = req_pairing_code
+                                .as_deref()
+                                .unwrap_or("")
+                                .replace([' ', '-'], "");
+                            if !constant_time_str_eq(&provided, expected) {
+                                local_pairing_attempts = local_pairing_attempts.saturating_add(1);
+                                if local_pairing_attempts >= 5 {
+                                    local_pairing_code = None;
+                                }
+                                let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::SessionReject {
+                                    session_id,
+                                    reason: "invalid 6-digit host pairing code".into(),
+                                }));
+                                continue;
+                            }
+                            // Consume single-use pairing code locally
+                            local_pairing_code = None;
+                        }
+
+                        if sessions.contains_key(&session_id) {
+                            let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::SessionReject {
+                                session_id,
+                                reason: "duplicate session_id rejected".into(),
+                            }));
+                            continue;
+                        }
+
                         let allowed_caps = *control.capabilities.lock().unwrap();
                         let granted_caps = requested_caps.intersect(allowed_caps);
 
@@ -635,6 +706,8 @@ async fn run_connection_once(
                                 session_id.clone(),
                                 Arc::clone(&cipher),
                                 Arc::clone(&stream_cfg),
+                                Arc::clone(&granted_arc),
+                                Arc::clone(&control.capabilities),
                                 out_tx.clone(),
                                 stop_rx,
                             );
@@ -805,6 +878,8 @@ fn spawn_video_streamer(
     session_id: String,
     cipher: Arc<Mutex<SessionCipher>>,
     stream_cfg: Arc<Mutex<StreamSettings>>,
+    granted_caps: Arc<Mutex<Capabilities>>,
+    live_host_caps: Arc<Mutex<Capabilities>>,
     out_tx: mpsc::UnboundedSender<AgentOutbound>,
     stop_rx: watch::Receiver<bool>,
 ) {
@@ -821,10 +896,15 @@ fn spawn_video_streamer(
         }
 
         while !*stop_rx.borrow() {
+            let eff = granted_caps
+                .lock()
+                .unwrap()
+                .intersect(*live_host_caps.lock().unwrap());
             let cfg = stream_cfg.lock().unwrap().clone();
             let interval_ms = (1000u64 / cfg.fps.clamp(2, 60) as u64).max(16);
 
-            if cfg.paused {
+            // Live consent revocation: immediately stop capturing/streaming if view_screen is unchecked!
+            if cfg.paused || !eff.view_screen {
                 std::thread::sleep(Duration::from_millis(120));
                 continue;
             }
@@ -1046,10 +1126,12 @@ fn handle_e2ee_payload(
             }
         }
         E2eePayload::FileListReq { req_id, path } if caps.file_transfer => {
-            let resp = file_mgr.lock().unwrap().list_dir(req_id, &path);
+            let confined = !caps.shell;
+            let resp = file_mgr.lock().unwrap().list_dir(req_id, &path, confined);
             send_encrypted_payload(session_id, ChannelId::Files, &resp, &sess.cipher, out_tx);
         }
         E2eePayload::FileDownloadReq { transfer_id, path } if caps.file_transfer => {
+            let confined = !caps.shell;
             let mgr = Arc::clone(file_mgr);
             let cipher = Arc::clone(&sess.cipher);
             let tx = out_tx.clone();
@@ -1058,7 +1140,7 @@ fn handle_e2ee_payload(
                 match mgr
                     .lock()
                     .unwrap()
-                    .read_file_chunks(transfer_id.clone(), &path)
+                    .read_file_chunks(transfer_id.clone(), &path, confined)
                 {
                     Ok(chunks) => {
                         for chunk in chunks {
@@ -1082,10 +1164,11 @@ fn handle_e2ee_payload(
             filename,
             ..
         } if caps.file_transfer => {
+            let confined = !caps.shell;
             let ack = file_mgr
                 .lock()
                 .unwrap()
-                .start_upload(transfer_id, &dest_dir, &filename);
+                .start_upload(transfer_id, &dest_dir, &filename, confined);
             send_encrypted_payload(session_id, ChannelId::Files, &ack, &sess.cipher, out_tx);
         }
         E2eePayload::FileChunk {
@@ -1154,7 +1237,7 @@ fn handle_e2ee_payload(
         } => {
             if plugin_id == "system-inspector" {
                 match action.as_str() {
-                    "summary" | "full_report" => {
+                    "summary" | "full_report" if caps.view_screen || caps.shell => {
                         let sid = session_id.to_string();
                         let cipher = Arc::clone(&sess.cipher);
                         let tx = out_tx.clone();
@@ -1170,7 +1253,7 @@ fn handle_e2ee_payload(
                             }
                         });
                     }
-                    "kill_process" if caps.shell || caps.input_control => {
+                    "kill_process" if caps.shell => {
                         let pid = serde_json::from_str::<serde_json::Value>(&payload_json)
                             .ok()
                             .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
@@ -1184,7 +1267,7 @@ fn handle_e2ee_payload(
                         };
                         send_encrypted_payload(session_id, ChannelId::Plugin, &resp, &sess.cipher, out_tx);
                     }
-                    "maintenance" if caps.input_control => {
+                    "maintenance" if caps.shell => {
                         let cmd = serde_json::from_str::<serde_json::Value>(&payload_json)
                             .ok()
                             .and_then(|v| v.get("cmd").and_then(|c| c.as_str()).map(|s| s.to_string()))

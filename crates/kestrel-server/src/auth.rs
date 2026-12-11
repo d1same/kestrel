@@ -4,8 +4,12 @@ use argon2::{
 };
 use chrono::{DateTime, Duration, Utc};
 use dashmap::DashMap;
+use kestrel_crypto::constant_time_str_eq;
 use rand::Rng;
 use serde::Serialize;
+
+const MAX_QR_CHALLENGES: usize = 256;
+const MAX_RATE_ENTRIES: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct AuthSession {
@@ -42,17 +46,35 @@ pub struct QrLoginChallenge {
     pub approved_by: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct RateBucket {
+    count: u32,
+    window_start: DateTime<Utc>,
+}
+
 pub struct AuthManager {
     sessions: DashMap<String, AuthSession>,
     qr_challenges: DashMap<String, QrLoginChallenge>,
+    pending_totp: DashMap<String, (String, DateTime<Utc>)>,
+    rate_limits: DashMap<String, RateBucket>,
+    dummy_hash: String,
 }
 
 impl AuthManager {
     pub fn new() -> Self {
+        let dummy_hash = Self::hash_password("kestrel_dummy_timing_guard_secret_v1")
+            .unwrap_or_else(|_| "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
         Self {
             sessions: DashMap::new(),
             qr_challenges: DashMap::new(),
+            pending_totp: DashMap::new(),
+            rate_limits: DashMap::new(),
+            dummy_hash,
         }
+    }
+
+    pub fn dummy_hash(&self) -> &str {
+        &self.dummy_hash
     }
 
     pub fn hash_password(password: &str) -> Result<String, String> {
@@ -76,6 +98,54 @@ impl AuthManager {
         let mut buf = vec![0u8; bytes_len];
         rand::thread_rng().fill(&mut buf[..]);
         hex::encode(buf)
+    }
+
+    /// Sliding-window rate limiter keyed by bucket (e.g. `login:<ip>` or `qr:<ip>`).
+    /// Returns `true` if allowed, `false` if rate limit exceeded.
+    pub fn check_rate_limit(&self, key: &str, max_hits: u32, window_secs: i64) -> bool {
+        let now = Utc::now();
+        let window = Duration::seconds(window_secs);
+        if self.rate_limits.len() >= MAX_RATE_ENTRIES {
+            let stale: Vec<String> = self
+                .rate_limits
+                .iter()
+                .filter(|e| now - e.value().window_start > window)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in stale {
+                self.rate_limits.remove(&k);
+            }
+        }
+        let mut entry = self.rate_limits.entry(key.to_string()).or_insert(RateBucket {
+            count: 0,
+            window_start: now,
+        });
+        if now - entry.window_start > window {
+            entry.count = 1;
+            entry.window_start = now;
+            true
+        } else if entry.count >= max_hits {
+            false
+        } else {
+            entry.count += 1;
+            true
+        }
+    }
+
+    pub fn store_pending_totp(&self, username: &str, secret: String) {
+        self.pending_totp.insert(
+            username.to_string(),
+            (secret, Utc::now() + Duration::minutes(10)),
+        );
+    }
+
+    pub fn take_pending_totp(&self, username: &str) -> Option<String> {
+        let (_, (sec, exp)) = self.pending_totp.remove(username)?;
+        if exp > Utc::now() {
+            Some(sec)
+        } else {
+            None
+        }
     }
 
     pub fn create_session(
@@ -148,7 +218,11 @@ impl AuthManager {
         for k in expired_keys {
             self.sessions.remove(&k);
         }
-        views.sort_by(|a, b| b.is_current.cmp(&a.is_current).then_with(|| b.created_at.cmp(&a.created_at)));
+        views.sort_by(|a, b| {
+            b.is_current
+                .cmp(&a.is_current)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
         views
     }
 
@@ -183,11 +257,24 @@ impl AuthManager {
         count
     }
 
-    /// Create a QR-Code login challenge for a public/untrusted computer.
-    pub fn create_qr_challenge(&self, ip: String, user_agent: String) -> QrLoginChallenge {
+    /// Create a bounded QR-Code login challenge for a public/untrusted computer.
+    pub fn create_qr_challenge(&self, ip: String, user_agent: String) -> Option<QrLoginChallenge> {
+        let now = Utc::now();
+        // Prune expired challenges first to prevent unbounded memory growth
+        let expired: Vec<String> = self
+            .qr_challenges
+            .iter()
+            .filter(|e| e.value().expires_at < now)
+            .map(|e| e.key().clone())
+            .collect();
+        for k in expired {
+            self.qr_challenges.remove(&k);
+        }
+        if self.qr_challenges.len() >= MAX_QR_CHALLENGES {
+            return None;
+        }
         let challenge_id = format!("qr_{}", Self::random_token(12));
         let poll_secret = Self::random_token(16);
-        let now = Utc::now();
         let ch = QrLoginChallenge {
             challenge_id: challenge_id.clone(),
             poll_secret,
@@ -198,7 +285,7 @@ impl AuthManager {
             approved_by: None,
         };
         self.qr_challenges.insert(challenge_id, ch.clone());
-        ch
+        Some(ch)
     }
 
     /// Approve a QR challenge from an already-authenticated trusted device (e.g. Android phone).
@@ -233,7 +320,7 @@ impl AuthManager {
             .qr_challenges
             .get(challenge_id)
             .ok_or_else(|| "expired".to_string())?;
-        if entry.poll_secret != poll_secret {
+        if !constant_time_str_eq(&entry.poll_secret, poll_secret) {
             return Err("forbidden".into());
         }
         if entry.expires_at < Utc::now() {

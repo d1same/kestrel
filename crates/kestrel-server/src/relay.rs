@@ -1,9 +1,11 @@
 use crate::state::{ActiveSession, AppState, ConnectedAgent, OutgoingWs};
 use axum::extract::ws::{Message, WebSocket};
-use chrono::Utc;
+use chrono::{Duration, Utc};
+use dashmap::mapref::entry::Entry;
 use futures_util::{SinkExt, StreamExt};
-use kestrel_crypto::verify_ed25519_b64;
+use kestrel_crypto::{constant_time_str_eq, derive_device_id_from_pub_b64, verify_ed25519_b64};
 use kestrel_proto::{AccessMode, SignalMessage};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -15,10 +17,18 @@ fn extract_binary_session_id(data: &[u8]) -> Option<&str> {
         return None;
     }
     let sid_len = data[1] as usize;
-    if data.len() < 2 + sid_len + 9 {
+    if sid_len == 0 || sid_len > 64 || data.len() < 2 + sid_len + 9 {
         return None;
     }
     std::str::from_utf8(&data[2..2 + sid_len]).ok()
+}
+
+fn is_valid_session_id(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= 64
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Handle outbound WebSocket connection from a Host Agent (`kestrel-agent` or `kestrel-quicksupport`).
@@ -45,13 +55,18 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
 
     while let Some(Ok(frame)) = ws_rx.next().await {
         match frame {
-            // Fast-path: relay opaque binary E2EE video frames directly without JSON/Base64 parsing.
+            // Fast-path: relay opaque binary E2EE frames ONLY from authenticated, session-owning agents.
             Message::Binary(bytes) => {
+                let Some(ref my_dev_id) = registered_device_id else {
+                    break;
+                };
                 let raw = bytes.to_vec();
                 if let Some(sid) = extract_binary_session_id(&raw) {
                     if let Some(sess) = state.sessions.get(sid) {
-                        sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
-                        let _ = sess.client_tx.send(OutgoingWs::Binary(raw));
+                        if sess.device_id == *my_dev_id {
+                            sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
+                            let _ = sess.client_tx.send(OutgoingWs::Binary(raw));
+                        }
                     }
                 }
                 continue;
@@ -82,6 +97,13 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         timestamp,
                         signature_b64,
                     } => {
+                        if registered_device_id.is_some() {
+                            let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                                message: "duplicate AgentHello rejected".into(),
+                            }));
+                            break;
+                        }
+
                         let now = Utc::now().timestamp();
                         if (now - timestamp).abs() > 300 {
                             let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
@@ -89,6 +111,19 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             }));
                             break;
                         }
+
+                        // Cryptographically bind device_id == ksl_<blake3(pubkey)[..16]>
+                        match derive_device_id_from_pub_b64(&public_key_b64) {
+                            Ok(expected_id) if expected_id == device_id => {}
+                            _ => {
+                                warn!(device_id = %device_id, "agent device_id does not match Ed25519 pubkey");
+                                let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                                    message: "device_id does not match Ed25519 public key".into(),
+                                }));
+                                break;
+                            }
+                        }
+
                         let sign_msg = format!("{}|{}", device_id, timestamp);
                         if verify_ed25519_b64(&public_key_b64, sign_msg.as_bytes(), &signature_b64)
                             .is_err()
@@ -98,6 +133,16 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                                 message: "invalid Ed25519 identity signature".into(),
                             }));
                             break;
+                        }
+
+                        // Protect existing live QuickOneTime or Permanent device slots from key spoofing
+                        if let Some(live_existing) = state.agents.get(&device_id) {
+                            if live_existing.public_key_b64 != public_key_b64 {
+                                let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                                    message: "active device_id public key mismatch".into(),
+                                }));
+                                break;
+                            }
                         }
 
                         let mut authorized = false;
@@ -115,7 +160,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         if !authorized {
                             let current_enroll = state.current_enroll_token();
                             if let Some(ref tok) = enroll_token {
-                                if tok == &current_enroll {
+                                if constant_time_str_eq(tok, &current_enroll) {
                                     authorized = true;
                                 } else if let Ok(Some(link)) = state.db.get_support_link(tok) {
                                     if let Ok(exp) =
@@ -132,8 +177,21 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                                                 ));
                                                 break;
                                             }
-                                            let _ = state.db.increment_support_link_use(tok);
-                                            authorized = true;
+                                            let one_time = !link.allow_permanent;
+                                            if state
+                                                .db
+                                                .consume_support_link_use(tok, one_time)
+                                                .unwrap_or(false)
+                                            {
+                                                authorized = true;
+                                            } else {
+                                                let _ = tx.send(OutgoingWs::Signal(
+                                                    SignalMessage::Error {
+                                                        message: "one-time support link already used".into(),
+                                                    },
+                                                ));
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -148,6 +206,14 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             break;
                         }
 
+                        let clean_code = pairing_code.and_then(|c| {
+                            let d: String = c.chars().filter(|ch| ch.is_ascii_digit()).collect();
+                            if d.len() == 6 { Some(d) } else { None }
+                        });
+                        let pairing_expires_at = clean_code
+                            .as_ref()
+                            .map(|_| Utc::now() + Duration::minutes(10));
+
                         let agent = ConnectedAgent {
                             device_id: device_id.clone(),
                             name: name.clone(),
@@ -157,7 +223,9 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             public_key_b64,
                             access_mode,
                             capabilities,
-                            pairing_code,
+                            pairing_code: clean_code,
+                            pairing_attempts: 0,
+                            pairing_expires_at,
                             telemetry: None,
                             latency_ms: Some(6),
                             remote_ip: remote_ip.clone(),
@@ -187,7 +255,14 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         telemetry,
                         capabilities,
                     } => {
-                        if let Some(mut entry) = state.agents.get_mut(&device_id) {
+                        let Some(ref my_dev_id) = registered_device_id else {
+                            break;
+                        };
+                        if device_id != *my_dev_id {
+                            warn!(claimed = %device_id, owner = %my_dev_id, "blocked cross-device heartbeat spoof");
+                            break;
+                        }
+                        if let Some(mut entry) = state.agents.get_mut(my_dev_id) {
                             entry.telemetry = Some(telemetry);
                             entry.capabilities = capabilities;
                             let snapshot = entry.clone();
@@ -200,17 +275,32 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                     | SignalMessage::SessionReject { ref session_id, .. }
                     | SignalMessage::RelayCiphertext { ref session_id, .. }
                     | SignalMessage::SessionClose { ref session_id, .. } => {
+                        let Some(ref my_dev_id) = registered_device_id else {
+                            break;
+                        };
                         let sid = session_id.clone();
-                        if let Some(sess) = state.sessions.get(&sid) {
-                            if matches!(msg, SignalMessage::RelayCiphertext { .. }) {
-                                sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let _ = sess.client_tx.send(OutgoingWs::Signal(msg.clone()));
-                        }
-                        if matches!(
-                            msg,
-                            SignalMessage::SessionReject { .. } | SignalMessage::SessionClose { .. }
-                        ) {
+                        let owns_session = state
+                            .sessions
+                            .get(&sid)
+                            .map(|sess| {
+                                if sess.device_id != *my_dev_id {
+                                    return false;
+                                }
+                                if matches!(msg, SignalMessage::RelayCiphertext { .. }) {
+                                    sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let _ = sess.client_tx.send(OutgoingWs::Signal(msg.clone()));
+                                true
+                            })
+                            .unwrap_or(false);
+
+                        if owns_session
+                            && matches!(
+                                msg,
+                                SignalMessage::SessionReject { .. }
+                                    | SignalMessage::SessionClose { .. }
+                            )
+                        {
                             state.sessions.remove(&sid);
                         }
                     }
@@ -280,16 +370,18 @@ pub async fn handle_client_ws(
         }
     });
 
-    let mut owned_sessions: Vec<String> = Vec::new();
+    let mut owned_sessions: HashSet<String> = HashSet::new();
 
     while let Some(Ok(frame)) = ws_rx.next().await {
         match frame {
             Message::Binary(bytes) => {
                 let raw = bytes.to_vec();
                 if let Some(sid) = extract_binary_session_id(&raw) {
-                    if let Some(sess) = state.sessions.get(sid) {
-                        sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
-                        let _ = sess.agent_tx.send(OutgoingWs::Binary(raw));
+                    if owned_sessions.contains(sid) {
+                        if let Some(sess) = state.sessions.get(sid) {
+                            sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
+                            let _ = sess.agent_tx.send(OutgoingWs::Binary(raw));
+                        }
                     }
                 }
                 continue;
@@ -313,37 +405,90 @@ pub async fn handle_client_ws(
                         requested_caps,
                         pairing_code,
                     } => {
-                        let Some(agent) = state.agents.get(&target_device_id).map(|a| a.clone())
-                        else {
+                        if !is_valid_session_id(&session_id) {
                             let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
                                 session_id,
-                                reason: "target device is offline".into(),
+                                reason: "invalid session_id format".into(),
                             }));
                             continue;
-                        };
+                        }
 
-                        if let Some(ref expected_code) = agent.pairing_code {
-                            let provided = pairing_code
-                                .as_deref()
-                                .unwrap_or("")
-                                .replace([' ', '-'], "");
-                            if provided != *expected_code {
+                        // Atomically verify online status + pairing code (constant-time, 5-attempt lockout, 10m TTL, single-use)
+                        let agent_tx = {
+                            let Some(mut agent) = state.agents.get_mut(&target_device_id) else {
                                 let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
                                     session_id,
-                                    reason: "invalid 6-digit Quick Support pairing code".into(),
+                                    reason: "target device is offline".into(),
+                                }));
+                                continue;
+                            };
+
+                            if agent.access_mode == AccessMode::QuickOneTime
+                                && agent.pairing_code.is_none()
+                            {
+                                let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                    session_id,
+                                    reason: "Quick Support pairing code expired or already used".into(),
                                 }));
                                 continue;
                             }
-                        }
+
+                            if let Some(ref expected_code) = agent.pairing_code.clone() {
+                                if agent
+                                    .pairing_expires_at
+                                    .map(|e| Utc::now() > e)
+                                    .unwrap_or(false)
+                                {
+                                    agent.pairing_code = None;
+                                    let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                        session_id,
+                                        reason: "Quick Support 6-digit pairing code has expired".into(),
+                                    }));
+                                    continue;
+                                }
+                                let provided = pairing_code
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .replace([' ', '-'], "");
+                                if !constant_time_str_eq(&provided, expected_code) {
+                                    agent.pairing_attempts = agent.pairing_attempts.saturating_add(1);
+                                    let reason = if agent.pairing_attempts >= 5 {
+                                        agent.pairing_code = None;
+                                        "too many invalid pairing attempts; code locked"
+                                    } else {
+                                        "invalid 6-digit Quick Support pairing code"
+                                    };
+                                    let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                        session_id,
+                                        reason: reason.into(),
+                                    }));
+                                    continue;
+                                }
+                                // Single-use: consume pairing code on match
+                                agent.pairing_code = None;
+                            }
+                            agent.tx.clone()
+                        };
 
                         let active = ActiveSession {
                             device_id: target_device_id.clone(),
-                            agent_tx: agent.tx.clone(),
+                            agent_tx: agent_tx.clone(),
                             client_tx: tx.clone(),
                             frames_relayed: Arc::new(AtomicU64::new(0)),
                         };
-                        state.sessions.insert(session_id.clone(), active);
-                        owned_sessions.push(session_id.clone());
+                        match state.sessions.entry(session_id.clone()) {
+                            Entry::Occupied(_) => {
+                                let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                    session_id,
+                                    reason: "session_id already in use".into(),
+                                }));
+                                continue;
+                            }
+                            Entry::Vacant(v) => {
+                                v.insert(active);
+                            }
+                        }
+                        owned_sessions.insert(session_id.clone());
 
                         let _ = state.db.append_audit(
                             &username,
@@ -353,7 +498,7 @@ pub async fn handle_client_ws(
                             &format!("session_id={} (blind E2EE)", session_id),
                         );
 
-                        let _ = agent.tx.send(OutgoingWs::Signal(SignalMessage::SessionRequest {
+                        let _ = agent_tx.send(OutgoingWs::Signal(SignalMessage::SessionRequest {
                             session_id,
                             target_device_id,
                             controller_name: if controller_name.is_empty() {
@@ -368,9 +513,11 @@ pub async fn handle_client_ws(
                     }
 
                     SignalMessage::RelayCiphertext { ref session_id, .. } => {
-                        if let Some(sess) = state.sessions.get(session_id) {
-                            sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
-                            let _ = sess.agent_tx.send(OutgoingWs::Signal(msg));
+                        if owned_sessions.contains(session_id) {
+                            if let Some(sess) = state.sessions.get(session_id) {
+                                sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
+                                let _ = sess.agent_tx.send(OutgoingWs::Signal(msg));
+                            }
                         }
                     }
 
@@ -378,25 +525,27 @@ pub async fn handle_client_ws(
                         ref session_id,
                         ref reason,
                     } => {
-                        if let Some((_, sess)) = state.sessions.remove(session_id) {
-                            let _ = sess.agent_tx.send(OutgoingWs::Signal(
-                                SignalMessage::SessionClose {
-                                    session_id: session_id.clone(),
-                                    reason: reason.clone(),
-                                },
-                            ));
-                            let _ = state.db.append_audit(
-                                &username,
-                                "session_closed",
-                                Some(&sess.device_id),
-                                Some(&remote_ip),
-                                &format!(
-                                    "session_id={} frames={} reason={}",
-                                    session_id,
-                                    sess.frames_relayed.load(Ordering::Relaxed),
-                                    reason
-                                ),
-                            );
+                        if owned_sessions.remove(session_id) {
+                            if let Some((_, sess)) = state.sessions.remove(session_id) {
+                                let _ = sess.agent_tx.send(OutgoingWs::Signal(
+                                    SignalMessage::SessionClose {
+                                        session_id: session_id.clone(),
+                                        reason: reason.clone(),
+                                    },
+                                ));
+                                let _ = state.db.append_audit(
+                                    &username,
+                                    "session_closed",
+                                    Some(&sess.device_id),
+                                    Some(&remote_ip),
+                                    &format!(
+                                        "session_id={} frames={} reason={}",
+                                        session_id,
+                                        sess.frames_relayed.load(Ordering::Relaxed),
+                                        reason
+                                    ),
+                                );
+                            }
                         }
                     }
 

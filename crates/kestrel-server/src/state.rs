@@ -24,6 +24,8 @@ pub struct ConnectedAgent {
     pub access_mode: AccessMode,
     pub capabilities: Capabilities,
     pub pairing_code: Option<String>,
+    pub pairing_attempts: u8,
+    pub pairing_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub telemetry: Option<DeviceTelemetry>,
     pub latency_ms: Option<u32>,
     pub remote_ip: String,
@@ -45,9 +47,25 @@ pub struct AppState {
     pub sessions: DashMap<String, ActiveSession>,
     pub enroll_token: std::sync::RwLock<String>,
     pub trust_proxy_header: Option<String>,
+    pub trusted_proxies: Vec<std::net::IpAddr>,
     pub public_base_url: Option<String>,
     pub bin_dir: std::path::PathBuf,
     pub bundled_bin_dir: std::path::PathBuf,
+    pub argon2_sem: Arc<tokio::sync::Semaphore>,
+}
+
+pub fn is_private_lan_ip(raw: &str) -> bool {
+    let Ok(ip) = raw.trim().parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+        }
+    }
 }
 
 impl AppState {
@@ -87,11 +105,7 @@ impl AppState {
 
         for entry in self.agents.iter() {
             let a = entry.value();
-            let path = if a.remote_ip.starts_with("127.")
-                || a.remote_ip.starts_with("192.168.")
-                || a.remote_ip.starts_with("10.")
-                || a.remote_ip.starts_with("172.")
-            {
+            let path = if is_private_lan_ip(&a.remote_ip) {
                 "LAN Direct".to_string()
             } else {
                 "Pangolin WSS Relay".to_string()

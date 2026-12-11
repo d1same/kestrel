@@ -100,15 +100,6 @@ impl Database {
         Ok(count > 0)
     }
 
-    pub fn create_admin(&self, username: &str, password_hash: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO users (username, password_hash, created_at) VALUES (?1, ?2, ?3)",
-            params![username, password_hash, Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
-    }
-
     pub fn get_user_hash(&self, username: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
         let hash = conn
@@ -399,13 +390,35 @@ impl Database {
         Ok(changed > 0)
     }
 
-    pub fn increment_support_link_use(&self, token: &str) -> Result<()> {
+    pub fn consume_support_link_use(&self, token: &str, one_time_only: bool) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE support_links SET used_count = used_count + 1 WHERE token = ?1",
-            params![token],
+        let changed = if one_time_only {
+            conn.execute(
+                "UPDATE support_links SET used_count = used_count + 1 WHERE token = ?1 AND used_count = 0",
+                params![token],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE support_links SET used_count = used_count + 1 WHERE token = ?1",
+                params![token],
+            )?
+        };
+        Ok(changed == 1)
+    }
+
+    pub fn create_admin_if_empty(&self, username: &str, password_hash: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        if count > 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO users (username, password_hash, created_at) VALUES (?1, ?2, ?3)",
+            params![username, password_hash, Utc::now().to_rfc3339()],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn append_audit(

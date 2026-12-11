@@ -304,14 +304,29 @@ impl eframe::App for QuickSupportApp {
                                     .expires_at
                                     .saturating_duration_since(Instant::now())
                                     .as_secs();
+                                let has_active_session = self
+                                    .control
+                                    .as_ref()
+                                    .and_then(|c| c.status.lock().unwrap().active_controller.clone())
+                                    .is_some();
+                                if rem == 0 && !has_active_session && self.control.is_some() {
+                                    if let Some(ctrl) = self.control.take() {
+                                        ctrl.trigger_panic_disconnect();
+                                    }
+                                    self.revoked = true;
+                                }
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Expires in {:02}:{:02}",
-                                        rem / 60,
-                                        rem % 60
-                                    ))
+                                    RichText::new(if rem == 0 && !has_active_session {
+                                        "Pairing code expired — restart for a fresh code".to_string()
+                                    } else {
+                                        format!("Expires in {:02}:{:02}", rem / 60, rem % 60)
+                                    })
                                     .size(12.0)
-                                    .color(muted),
+                                    .color(if rem == 0 && !has_active_session {
+                                        danger
+                                    } else {
+                                        muted
+                                    }),
                                 );
                             });
                         } else {

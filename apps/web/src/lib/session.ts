@@ -1,7 +1,9 @@
 import { getAuthToken } from './api';
 import {
+  blake3Hex,
   BrowserSessionCipher,
   ClientEphemeralKeyPair,
+  fromBase64,
   handshakeTranscript,
   verifyHostSignature,
 } from './crypto';
@@ -139,11 +141,39 @@ export class E2eeRemoteSession {
         switch (msg.type) {
           case 'session_accept': {
             if (!this.eph) return;
-            // Verify pinned Ed25519 identity key matches device record (prevents compromised-relay MITM!)
-            if (msg.host_identity_pub_b64 !== this.device.public_key_b64) {
-              this.callbacks.onError('SECURITY ALERT: Host Ed25519 identity mismatch! Aborting session.');
+            // 1. Verify Ed25519 identity key cryptographically derives this exact device_id
+            const derivedId =
+              'ksl_' + blake3Hex(fromBase64(msg.host_identity_pub_b64)).slice(0, 16);
+            if (
+              msg.host_identity_pub_b64 !== this.device.public_key_b64 ||
+              derivedId !== this.device.device_id
+            ) {
+              this.callbacks.onError(
+                'SECURITY ALERT: Host Ed25519 identity key does not match device_id! Aborting session.'
+              );
               this.close('identity_mismatch');
               return;
+            }
+            // 2. Client-side TOFU key pinning for permanent devices (prevents compromised-relay MITM)
+            if (this.device.access_mode === 'permanent') {
+              try {
+                const raw = localStorage.getItem('kestrel_pinned_host_keys');
+                const pinned: Record<string, string> = raw ? JSON.parse(raw) : {};
+                const prev = pinned[this.device.device_id];
+                if (prev && prev !== msg.host_identity_pub_b64) {
+                  this.callbacks.onError(
+                    'SECURITY ALERT: Host Ed25519 key CHANGED since last verified session (possible relay MITM)! Aborting.'
+                  );
+                  this.close('tofu_key_mismatch');
+                  return;
+                }
+                if (!prev) {
+                  pinned[this.device.device_id] = msg.host_identity_pub_b64;
+                  localStorage.setItem('kestrel_pinned_host_keys', JSON.stringify(pinned));
+                }
+              } catch {
+                // Storage disabled (e.g., strict private mode); device_id BLAKE3 binding still verified above
+              }
             }
             const transcript = handshakeTranscript(
               this.sessionId,

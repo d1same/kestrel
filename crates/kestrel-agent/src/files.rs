@@ -10,7 +10,8 @@ use std::time::UNIX_EPOCH;
 pub const FILE_CHUNK_SIZE: usize = 192 * 1024; // 192 KB chunks
 
 pub struct IncomingUpload {
-    pub path: PathBuf,
+    pub staging_path: PathBuf,
+    pub final_path: PathBuf,
     pub file: File,
     pub hasher: blake3::Hasher,
 }
@@ -32,11 +33,51 @@ impl FileManager {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    pub fn list_dir(&self, req_id: String, raw_path: &str) -> E2eePayload {
-        let target = if raw_path.trim().is_empty() || raw_path == "~" {
-            Self::default_root()
+    /// Safe confined directory used when `caps.shell == false` (e.g. Quick Support or restricted policy).
+    pub fn confined_root() -> PathBuf {
+        let base = directories::UserDirs::new()
+            .and_then(|u| u.download_dir().map(|d| d.to_path_buf()))
+            .unwrap_or_else(Self::default_root);
+        let dir = base.join("Kestrel Transfers");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::canonicalize(&dir).unwrap_or(dir)
+    }
+
+    fn resolve_path(raw_path: &str, confined: bool) -> Result<PathBuf> {
+        if confined {
+            let root = Self::confined_root();
+            let candidate = if raw_path.trim().is_empty() || raw_path == "~" {
+                root.clone()
+            } else {
+                let p = PathBuf::from(raw_path);
+                if p.is_absolute() { p } else { root.join(p) }
+            };
+            let canon = std::fs::canonicalize(&candidate)?;
+            if !canon.starts_with(&root) {
+                anyhow::bail!("access outside confined transfer folder denied (requires shell permission)");
+            }
+            if std::fs::symlink_metadata(&candidate)?.file_type().is_symlink() {
+                anyhow::bail!("symlinks are blocked in confined transfer mode");
+            }
+            Ok(canon)
+        } else if raw_path.trim().is_empty() || raw_path == "~" {
+            Ok(Self::default_root())
         } else {
-            PathBuf::from(raw_path)
+            Ok(PathBuf::from(raw_path))
+        }
+    }
+
+    pub fn list_dir(&self, req_id: String, raw_path: &str, confined: bool) -> E2eePayload {
+        let target = match Self::resolve_path(raw_path, confined) {
+            Ok(p) => p,
+            Err(e) => {
+                return E2eePayload::FileListResp {
+                    req_id,
+                    path: raw_path.to_string(),
+                    entries: Vec::new(),
+                    error: Some(e.to_string()),
+                };
+            }
         };
 
         let resolved = target.to_string_lossy().to_string();
@@ -44,6 +85,13 @@ impl FileManager {
             Ok(rd) => {
                 let mut entries = Vec::new();
                 for item in rd.flatten().take(300) {
+                    if confined {
+                        if let Ok(sm) = std::fs::symlink_metadata(item.path()) {
+                            if sm.file_type().is_symlink() {
+                                continue;
+                            }
+                        }
+                    }
                     let meta = item.metadata().ok();
                     let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
                     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -59,7 +107,11 @@ impl FileManager {
                         modified,
                     });
                 }
-                entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+                entries.sort_by(|a, b| {
+                    b.is_dir
+                        .cmp(&a.is_dir)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
                 E2eePayload::FileListResp {
                     req_id,
                     path: resolved,
@@ -76,9 +128,14 @@ impl FileManager {
         }
     }
 
-    pub fn read_file_chunks(&self, transfer_id: String, raw_path: &str) -> Result<Vec<E2eePayload>> {
-        let path = Path::new(raw_path);
-        let mut f = File::open(path)?;
+    pub fn read_file_chunks(
+        &self,
+        transfer_id: String,
+        raw_path: &str,
+        confined: bool,
+    ) -> Result<Vec<E2eePayload>> {
+        let path = Self::resolve_path(raw_path, confined)?;
+        let mut f = File::open(&path)?;
         let total_size = f.metadata()?.len();
         let filename = path
             .file_name()
@@ -131,24 +188,59 @@ impl FileManager {
         Ok(chunks)
     }
 
-    pub fn start_upload(&mut self, transfer_id: String, dest_dir: &str, filename: &str) -> E2eePayload {
-        // Prevent path traversal in uploaded filename.
+    pub fn start_upload(
+        &mut self,
+        transfer_id: String,
+        dest_dir: &str,
+        filename: &str,
+        confined: bool,
+    ) -> E2eePayload {
         let safe_name = Path::new(filename)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty() && n != "." && n != "..")
             .unwrap_or_else(|| "uploaded.bin".into());
-        let dir = if dest_dir.trim().is_empty() || dest_dir == "~" {
-            Self::default_root()
-        } else {
-            PathBuf::from(dest_dir)
+
+        let dir = match Self::resolve_path(dest_dir, confined) {
+            Ok(d) => d,
+            Err(e) => {
+                return E2eePayload::FileTransferAck {
+                    transfer_id,
+                    ok: false,
+                    message: e.to_string(),
+                };
+            }
         };
-        let dest = dir.join(safe_name);
-        match OpenOptions::new().create(true).write(true).truncate(true).open(&dest) {
+
+        let final_path = dir.join(&safe_name);
+        if let Ok(sm) = std::fs::symlink_metadata(&final_path) {
+            if sm.file_type().is_symlink() {
+                return E2eePayload::FileTransferAck {
+                    transfer_id,
+                    ok: false,
+                    message: "refusing to overwrite symlink".into(),
+                };
+            }
+        }
+
+        // Write into an exclusive staging file first so pre-existing files are never truncated/deleted on BLAKE3 failure
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging_path = dir.join(format!(".{}.{}.kestrel.part", safe_name, nonce));
+
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&staging_path)
+        {
             Ok(file) => {
                 self.uploads.insert(
                     transfer_id.clone(),
                     IncomingUpload {
-                        path: dest.clone(),
+                        staging_path,
+                        final_path: final_path.clone(),
                         file,
                         hasher: blake3::Hasher::new(),
                     },
@@ -156,7 +248,7 @@ impl FileManager {
                 E2eePayload::FileTransferAck {
                     transfer_id,
                     ok: true,
-                    message: format!("receiving to {}", dest.display()),
+                    message: format!("receiving to {}", final_path.display()),
                 }
             }
             Err(e) => E2eePayload::FileTransferAck {
@@ -177,7 +269,10 @@ impl FileManager {
         let data = match B64.decode(data_b64) {
             Ok(d) => d,
             Err(e) => {
-                self.uploads.remove(&transfer_id);
+                if let Some(aborted) = self.uploads.remove(&transfer_id) {
+                    drop(aborted.file);
+                    let _ = std::fs::remove_file(&aborted.staging_path);
+                }
                 return Some(E2eePayload::FileTransferAck {
                     transfer_id,
                     ok: false,
@@ -193,7 +288,10 @@ impl FileManager {
             });
         };
         if let Err(e) = up.file.write_all(&data) {
-            self.uploads.remove(&transfer_id);
+            if let Some(aborted) = self.uploads.remove(&transfer_id) {
+                drop(aborted.file);
+                let _ = std::fs::remove_file(&aborted.staging_path);
+            }
             return Some(E2eePayload::FileTransferAck {
                 transfer_id,
                 ok: false,
@@ -203,23 +301,70 @@ impl FileManager {
         up.hasher.update(&data);
         if is_last {
             let finished = self.uploads.remove(&transfer_id).unwrap();
+            let _ = finished.file.sync_all();
+            drop(finished.file);
+
             let actual = finished.hasher.finalize().to_hex().to_string();
             if let Some(expected) = blake3_hex {
                 if !expected.is_empty() && expected != actual {
-                    let _ = std::fs::remove_file(&finished.path);
+                    let _ = std::fs::remove_file(&finished.staging_path);
                     return Some(E2eePayload::FileTransferAck {
                         transfer_id,
                         ok: false,
-                        message: "BLAKE3 integrity check failed".into(),
+                        message: "BLAKE3 integrity check failed (existing file untouched)".into(),
+                    });
+                }
+            }
+            if let Err(e) = std::fs::rename(&finished.staging_path, &finished.final_path) {
+                // On Windows rename cannot overwrite existing file; replace safely after verification
+                let _ = std::fs::remove_file(&finished.final_path);
+                if let Err(e2) = std::fs::rename(&finished.staging_path, &finished.final_path) {
+                    let _ = std::fs::remove_file(&finished.staging_path);
+                    return Some(E2eePayload::FileTransferAck {
+                        transfer_id,
+                        ok: false,
+                        message: format!("commit failed: {} / {}", e, e2),
                     });
                 }
             }
             return Some(E2eePayload::FileTransferAck {
                 transfer_id,
                 ok: true,
-                message: format!("saved cleanly to {}", finished.path.display()),
+                message: format!("saved cleanly to {}", finished.final_path.display()),
             });
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confined_mode_blocks_escape_and_preserves_existing_file_on_bad_hash() {
+        let mut fm = FileManager::new();
+        // Path escape outside confined transfer root must be denied
+        let resp = fm.start_upload("t1".into(), "..", "evil.bat", true);
+        match resp {
+            E2eePayload::FileTransferAck { ok, .. } => assert!(!ok),
+            _ => panic!("expected ack"),
+        }
+
+        // Pre-existing file must survive a corrupted upload (staging-file isolation)
+        let dir = std::env::temp_dir().join(format!("kestrel_fm_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("important.txt");
+        std::fs::write(&target, b"ORIGINAL").unwrap();
+
+        let ack1 = fm.start_upload("t2".into(), &dir.to_string_lossy(), "important.txt", false);
+        assert!(matches!(ack1, E2eePayload::FileTransferAck { ok: true, .. }));
+        let ack2 = fm
+            .write_upload_chunk("t2".into(), &B64.encode(b"TAMPERED"), Some("deadbeef"), true)
+            .unwrap();
+        assert!(matches!(ack2, E2eePayload::FileTransferAck { ok: false, .. }));
+        assert_eq!(std::fs::read(&target).unwrap(), b"ORIGINAL");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

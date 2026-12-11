@@ -1,4 +1,5 @@
 use hmac::{Hmac, Mac};
+use kestrel_crypto::constant_time_str_eq;
 use rand::Rng;
 use sha1::Sha1;
 
@@ -46,6 +47,9 @@ pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
             out.push(((value >> bits) & 0xFF) as u8);
         }
     }
+    if out.len() < 16 {
+        return None;
+    }
     Some(out)
 }
 
@@ -65,20 +69,21 @@ pub fn totp_code_at(secret_b32: &str, unix_secs: u64) -> Option<String> {
 }
 
 /// Verify a 6-digit TOTP code with +/- 1 step (30s) clock drift tolerance.
-pub fn verify_totp(secret_b32: &str, code: &str, unix_secs: u64) -> bool {
+/// Returns `Some(matched_step)` on success so callers can reject replayed steps (RFC 6238 §5.2).
+pub fn verify_totp_step(secret_b32: &str, code: &str, unix_secs: u64) -> Option<u64> {
     let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
     if clean.len() != 6 {
-        return false;
+        return None;
     }
     for delta in [-30i64, 0, 30] {
         let ts = (unix_secs as i64 + delta).max(0) as u64;
         if let Some(expected) = totp_code_at(secret_b32, ts) {
-            if expected == clean {
-                return true;
+            if constant_time_str_eq(&expected, &clean) {
+                return Some(ts / 30);
             }
         }
     }
-    false
+    None
 }
 
 pub fn build_otpauth_uri(username: &str, secret_b32: &str) -> String {
@@ -94,11 +99,14 @@ mod tests {
 
     #[test]
     fn rfc6238_totp_roundtrip_and_skew() {
-        // RFC 6238 SHA-1 test vector ("12345678901234567890" -> Base32 GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ)
         let rfc_secret = base32_encode(b"12345678901234567890");
         assert_eq!(totp_code_at(&rfc_secret, 59).as_deref(), Some("287082"));
-        assert!(verify_totp(&rfc_secret, "287082", 59));
-        assert!(verify_totp(&rfc_secret, "287082", 80)); // within +1 step
-        assert!(!verify_totp(&rfc_secret, "000000", 59));
+        assert_eq!(verify_totp_step(&rfc_secret, "287082", 59), Some(1));
+        assert_eq!(verify_totp_step(&rfc_secret, "287082", 80), Some(1));
+        assert_eq!(verify_totp_step(&rfc_secret, "000000", 59), None);
+        // Empty and short secrets must be rejected
+        assert!(base32_decode("").is_none());
+        assert!(base32_decode("AAAA").is_none());
+        assert_eq!(verify_totp_step("", "000000", 59), None);
     }
 }

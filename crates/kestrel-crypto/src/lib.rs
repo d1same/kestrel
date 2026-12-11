@@ -3,7 +3,7 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use kestrel_proto::Capabilities;
 use rand::rngs::OsRng;
@@ -79,6 +79,29 @@ impl DeviceIdentity {
     }
 }
 
+pub fn derive_device_id_from_pub_b64(pub_b64: &str) -> Result<String, CryptoError> {
+    let pub_bytes = B64
+        .decode(pub_b64)
+        .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+    let pub_arr: [u8; 32] = pub_bytes
+        .try_into()
+        .map_err(|_| CryptoError::InvalidKey("expected 32-byte Ed25519 pubkey".into()))?;
+    let hash = blake3::hash(&pub_arr);
+    let hex = hash.to_hex();
+    Ok(format!("ksl_{}", &hex[..16]))
+}
+
+/// Constant-time comparison of two secret strings via fixed-length BLAKE3 digests.
+pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ha = blake3::hash(a.as_bytes());
+    let hb = blake3::hash(b.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in ha.as_bytes().iter().zip(hb.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0 && a.len() == b.len()
+}
+
 pub fn verify_ed25519_b64(
     pub_b64: &str,
     message: &[u8],
@@ -101,7 +124,7 @@ pub fn verify_ed25519_b64(
         .map_err(|_| CryptoError::InvalidSignature)?;
     let sig = Signature::from_bytes(&sig_arr);
 
-    vk.verify(message, &sig)
+    vk.verify_strict(message, &sig)
         .map_err(|_| CryptoError::InvalidSignature)
 }
 
@@ -158,6 +181,11 @@ impl EphemeralKeyPair {
         let peer_pub = X25519Public::from(peer_arr);
 
         let shared = self.secret.diffie_hellman(&peer_pub);
+        if !shared.was_contributory() {
+            return Err(CryptoError::InvalidKey(
+                "low-order non-contributory X25519 public key rejected".into(),
+            ));
+        }
         let mut shared_bytes = *shared.as_bytes();
 
         let salt = format!("kestrel-session-v1:{}", session_id);
@@ -368,5 +396,20 @@ mod tests {
             .decrypt(ChannelId::Video as u8, hseq, &hct)
             .unwrap();
         assert_eq!(hpt, b"frame-payload");
+    }
+
+    #[test]
+    fn rejects_low_order_x25519_and_binds_device_id() {
+        let id = DeviceIdentity::generate();
+        let derived = derive_device_id_from_pub_b64(&id.public_key_b64()).unwrap();
+        assert_eq!(derived, id.device_id());
+
+        let eph = EphemeralKeyPair::generate();
+        let zero_pub = B64.encode([0u8; 32]);
+        assert!(eph.derive_session(&zero_pub, "sess_low_order", true).is_err());
+
+        assert!(constant_time_str_eq("ksl_abc123", "ksl_abc123"));
+        assert!(!constant_time_str_eq("ksl_abc123", "ksl_abc124"));
+        assert!(!constant_time_str_eq("short", "longer_string"));
     }
 }
