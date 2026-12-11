@@ -53,31 +53,52 @@ struct SavedAgentConfig {
     name: Option<String>,
 }
 
-fn resolve_config_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let next_to_exe = dir.join("agent-config.json");
-            if next_to_exe.exists() {
-                return next_to_exe;
-            }
-            // Prefer exe directory if writable (e.g. %LOCALAPPDATA%\Programs\Kestrel Host Agent)
-            if let Ok(meta) = std::fs::metadata(dir) {
-                if !meta.permissions().readonly() {
-                    return next_to_exe;
-                }
+fn is_dir_actually_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(format!(".kestrel-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn resolve_config_paths() -> (PathBuf, Option<PathBuf>) {
+    let user_cfg = directories::ProjectDirs::from("io", "kestrel", "kestrel-agent")
+        .map(|d| d.config_dir().join("agent-config.json"))
+        .unwrap_or_else(|| PathBuf::from("agent-config.json"));
+
+    let exe_cfg = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("agent-config.json")));
+
+    // If user already saved overrides in per-user config dir, always read & write there.
+    if user_cfg.exists() {
+        return (user_cfg, exe_cfg);
+    }
+    // Otherwise prefer exe dir ONLY if genuinely writable (e.g. %LOCALAPPDATA%\Programs, NOT read-only Program Files).
+    if let Some(ref next_to_exe) = exe_cfg {
+        if let Some(parent) = next_to_exe.parent() {
+            if is_dir_actually_writable(parent) {
+                return (next_to_exe.clone(), None);
             }
         }
     }
-    if let Some(dirs) = directories::ProjectDirs::from("io", "kestrel", "kestrel-agent") {
-        return dirs.config_dir().join("agent-config.json");
-    }
-    PathBuf::from("agent-config.json")
+    // Read-only install dir (e.g. Program Files): write future tray edits to user_cfg, fall back to exe_cfg on read
+    (user_cfg, exe_cfg)
 }
 
-fn load_saved_config(path: &PathBuf) -> SavedAgentConfig {
-    if let Ok(raw) = std::fs::read_to_string(path) {
-        if let Ok(cfg) = serde_json::from_str::<SavedAgentConfig>(&raw) {
-            return cfg;
+fn load_saved_config(primary: &PathBuf, fallback: Option<&PathBuf>) -> SavedAgentConfig {
+    for path in std::iter::once(primary).chain(fallback) {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(cfg) = serde_json::from_str::<SavedAgentConfig>(&raw) {
+                return cfg;
+            }
         }
     }
     SavedAgentConfig::default()
@@ -113,8 +134,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let config_path = resolve_config_path();
-    let saved = load_saved_config(&config_path);
+    let (config_path, fallback_config_path) = resolve_config_paths();
+    let saved = load_saved_config(&config_path, fallback_config_path.as_ref());
     let exe_boot = std::env::current_exe()
         .ok()
         .and_then(|p| kestrel_proto::decode_bootstrap_from_path(&p));
@@ -172,6 +193,7 @@ async fn main() -> anyhow::Result<()> {
         capabilities,
         pairing_code,
         identity_path: cli.identity,
+        auto_update: !cli.no_auto_update && !cli.quick_support,
     };
 
     let (control, disconnect_rx, chat_out_rx) = create_control(&config, &identity);

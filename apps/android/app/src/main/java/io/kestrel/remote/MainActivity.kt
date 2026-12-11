@@ -1,8 +1,10 @@
 package io.kestrel.remote
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -16,6 +18,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -42,6 +46,9 @@ class MainActivity : AppCompatActivity() {
     private var pendingUpdateUrl: String? = null
     @Volatile
     private var pendingUpdateSha: String? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingWebPermissionResources: Array<String> = emptyArray()
+    private val reqCodeWebMediaPermissions = 4102
 
     private fun extractOrigin(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
@@ -61,7 +68,14 @@ class MainActivity : AppCompatActivity() {
         val ap = a.split('.')
         val bp = b.split('.')
         if (ap.size < 2 || bp.size < 2) return false
-        return ap[ap.size - 1] == bp[bp.size - 1] && ap[ap.size - 2] == bp[bp.size - 2]
+        val tailA = "${ap[ap.size - 2]}.${ap[ap.size - 1]}"
+        val tailB = "${bp[bp.size - 2]}.${bp[bp.size - 1]}"
+        if (tailA != tailB) return false
+        if (tailA in MULTI_LABEL_PUBLIC_SUFFIXES) {
+            if (ap.size < 3 || bp.size < 3) return false
+            return ap[ap.size - 3] == bp[bp.size - 3]
+        }
+        return true
     }
 
     private fun isAllowedNavigation(targetUrl: String): Boolean {
@@ -127,10 +141,32 @@ class MainActivity : AppCompatActivity() {
                             it == PermissionRequest.RESOURCE_AUDIO_CAPTURE
                     }.toTypedArray()
                     runOnUiThread {
-                        if (pinned != null && reqOrigin == pinned && allowedResources.isNotEmpty()) {
+                        if (pinned == null || reqOrigin != pinned || allowedResources.isEmpty()) {
+                            request.deny()
+                            return@runOnUiThread
+                        }
+                        val missingOsPerms = mutableListOf<String>()
+                        if (allowedResources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE) &&
+                            ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            missingOsPerms.add(Manifest.permission.CAMERA)
+                        }
+                        if (allowedResources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE) &&
+                            ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            missingOsPerms.add(Manifest.permission.RECORD_AUDIO)
+                        }
+                        if (missingOsPerms.isEmpty()) {
                             request.grant(allowedResources)
                         } else {
-                            request.deny()
+                            pendingWebPermissionRequest?.deny()
+                            pendingWebPermissionRequest = request
+                            pendingWebPermissionResources = allowedResources
+                            ActivityCompat.requestPermissions(
+                                this@MainActivity,
+                                missingOsPerms.toTypedArray(),
+                                reqCodeWebMediaPermissions
+                            )
                         }
                     }
                 }
@@ -158,11 +194,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == reqCodeWebMediaPermissions) {
+            val req = pendingWebPermissionRequest
+            val requested = pendingWebPermissionResources
+            pendingWebPermissionRequest = null
+            pendingWebPermissionResources = emptyArray()
+            if (req != null) {
+                val granted = requested.filter { res ->
+                    when (res) {
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                        else -> false
+                    }
+                }.toTypedArray()
+                if (granted.isNotEmpty()) req.grant(granted) else req.deny()
+            }
+        }
+    }
+
     private fun checkForApkUpdate(origin: String) {
         if (!origin.startsWith("https://")) return
         Thread {
+            var conn: HttpURLConnection? = null
             try {
-                val conn = (URL("$origin/api/downloads/manifest.json").openConnection() as HttpURLConnection).apply {
+                conn = (URL("$origin/api/downloads/manifest.json").openConnection() as HttpURLConnection).apply {
                     connectTimeout = 8000
                     readTimeout = 8000
                     instanceFollowRedirects = false
@@ -204,6 +267,8 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (_: Exception) {
                 // ignore offline/transient errors
+            } finally {
+                conn?.disconnect()
             }
         }.start()
     }
@@ -235,6 +300,7 @@ class MainActivity : AppCompatActivity() {
                     .putString(keyServerUrl, normalized)
                     .apply()
                 webView.loadUrl(normalized)
+                checkForApkUpdate(origin)
             }
         }
 
@@ -274,11 +340,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private val MULTI_LABEL_PUBLIC_SUFFIXES = setOf(
+            "co.uk", "org.uk", "ac.uk", "gov.uk",
+            "com.au", "net.au", "org.au", "co.nz",
+            "co.jp", "ne.jp", "or.jp", "com.br",
+            "com.mx", "com.sg", "com.hk", "com.tw",
+            "co.kr", "co.in", "co.za", "com.tr",
+            "ts.net", "duckdns.org", "github.io", "gitlab.io",
+            "pages.dev", "workers.dev", "vercel.app", "netlify.app",
+            "fly.dev", "ondigitalocean.app", "railway.app", "onrender.com",
+            "herokuapp.com", "nip.io", "sslip.io", "ddns.net",
+            "no-ip.org", "dynu.net", "synology.me", "myfritz.net"
+        )
+
         private const val LAUNCHER_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Kestrel Console</title>
 <style>
   * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { Lock, QrCode, KeyRound, Eye, EyeOff, Laptop } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
@@ -33,6 +33,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [qrChallengeId, setQrChallengeId] = useState<string | null>(null);
   const [qrSecret, setQrSecret] = useState<string | null>(null);
   const [qrStatus, setQrStatus] = useState<string>('Generating ephemeral QR challenge...');
+  const [qrNonce, setQrNonce] = useState(0);
+  const onAuthRef = useRef(onAuthenticated);
+  onAuthRef.current = onAuthenticated;
 
   useEffect(() => {
     if (mode !== 'qr' || !initialized) return;
@@ -62,7 +65,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             if (res.status === 'approved' && res.token && res.username) {
               if (pollTimer) clearInterval(pollTimer);
               setAuthToken(res.token, true);
-              onAuthenticated(res.username, true, null, publicUrl);
+              onAuthRef.current(res.username, true, null, publicUrl);
             }
           } catch {
             if (pollTimer) clearInterval(pollTimer);
@@ -79,7 +82,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       cancelled = true;
       if (pollTimer) clearInterval(pollTimer);
     };
-  }, [mode, initialized, onAuthenticated, publicUrl]);
+  }, [mode, initialized, publicUrl, qrNonce]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -272,10 +275,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             {qrSecret && (
               <button
                 type="button"
-                onClick={() => {
-                  setMode('password');
-                  setTimeout(() => setMode('qr'), 20);
-                }}
+                onClick={() => setQrNonce((n) => n + 1)}
                 className="text-xs text-[var(--k-text-muted)] hover:text-[var(--k-text)] underline underline-offset-2"
               >
                 Refresh QR Challenge

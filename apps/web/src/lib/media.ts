@@ -105,7 +105,13 @@ export class WebCodecsH264Player {
     // Never drop individual H.264 P-frames (breaks reference pictures and freezes WebCodecs!).
     // If decoder backlog genuinely builds up (>10 frames), reset and request a fresh IDR keyframe.
     if (!isKeyframe && this.decoder.decodeQueueSize > 10) {
+      try {
+        this.decoder.reset();
+      } catch {
+        // ignore reset error on closing decoder
+      }
       this.configured = false;
+      this.configuredCodec = '';
       this.requestKeyframeThrottled();
       return false;
     }
@@ -158,7 +164,13 @@ export class LowLatencyAudioPlayer {
     const sampleCount = Math.floor(pcmBytes.byteLength / (2 * chCount));
     if (sampleCount <= 0) return;
 
-    const buffer = this.ctx.createBuffer(chCount, sampleCount, sampleRate || 48000);
+    const sr = Math.max(8000, Math.min(192000, Math.round(sampleRate || 48000)));
+    let buffer: AudioBuffer;
+    try {
+      buffer = this.ctx.createBuffer(chCount, sampleCount, sr);
+    } catch {
+      return;
+    }
     const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
     for (let ch = 0; ch < chCount; ch++) {
       const out = buffer.getChannelData(ch);

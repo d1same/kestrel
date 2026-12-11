@@ -74,19 +74,25 @@ pub fn spawn_audio_streamer(
             pt.push(0u8);
             pt.extend_from_slice(&pcm_buf);
 
-            if let Ok((seq, ct)) = cipher
-                .lock()
-                .unwrap()
-                .encrypt(ChannelId::Audio as u8, &pt)
-            {
-                let mut pkt = Vec::with_capacity(2 + sid_bytes.len() + 1 + 8 + ct.len());
-                pkt.push(0x4B);
-                pkt.push(sid_bytes.len() as u8);
-                pkt.extend_from_slice(sid_bytes);
-                pkt.push(ChannelId::Audio as u8);
-                pkt.extend_from_slice(&seq.to_be_bytes());
-                pkt.extend_from_slice(&ct);
-                let _ = out_tx.send(AgentOutbound::Binary(pkt));
+            // Hold cipher mutex across encrypt + channel enqueue so sequence numbers never interleave out-of-order
+            let sent = {
+                let mut guard = cipher.lock().unwrap();
+                match guard.encrypt(ChannelId::Audio as u8, &pt) {
+                    Ok((seq, ct)) => {
+                        let mut pkt = Vec::with_capacity(2 + sid_bytes.len() + 1 + 8 + ct.len());
+                        pkt.push(0x4B);
+                        pkt.push(sid_bytes.len() as u8);
+                        pkt.extend_from_slice(sid_bytes);
+                        pkt.push(ChannelId::Audio as u8);
+                        pkt.extend_from_slice(&seq.to_be_bytes());
+                        pkt.extend_from_slice(&ct);
+                        out_tx.send(AgentOutbound::Binary(pkt)).is_ok()
+                    }
+                    Err(_) => true,
+                }
+            };
+            if !sent {
+                break;
             }
         }
 

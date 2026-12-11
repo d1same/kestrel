@@ -116,7 +116,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
     api
       .listDownloads()
       .then(setArtifacts)
-      .catch(() => {})
+      .catch((e) => onToast(e instanceof Error ? e.message : 'Unable to load installers'))
       .finally(() => setLoading(false));
   };
 
@@ -133,6 +133,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
       return;
     }
     let okCount = 0;
+    let lastError = '';
     const token = getAuthToken();
     for (const file of matched) {
       setUploading(file.name);
@@ -142,13 +143,22 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
           headers: token ? { Authorization: `Bearer ${token}` } : {},
           body: file,
         });
-        if (res.ok) okCount += 1;
-      } catch {
-        // continue
+        if (res.ok) {
+          okCount += 1;
+        } else {
+          const err = await res.json().catch(() => ({}));
+          lastError = err.error || `HTTP ${res.status}`;
+        }
+      } catch (e) {
+        lastError = e instanceof Error ? e.message : 'Network error';
       }
     }
     setUploading(null);
-    onToast(`Uploaded ${okCount} of ${matched.length} files`);
+    onToast(
+      okCount === matched.length
+        ? `Uploaded ${okCount} of ${matched.length} files`
+        : `Uploaded ${okCount} of ${matched.length} files (${lastError || 'some failed'})`
+    );
     load();
   };
 

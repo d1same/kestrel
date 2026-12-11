@@ -1,17 +1,41 @@
-use crate::state::{ActiveSession, AppState, ConnectedAgent, OutgoingWs};
+use crate::state::{ActiveSession, AppState, ConnectedAgent, OutgoingWs, WS_QUEUE_CAPACITY};
 use axum::extract::ws::{Message, WebSocket};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use dashmap::mapref::entry::Entry;
 use futures_util::{SinkExt, StreamExt};
 use kestrel_crypto::{constant_time_str_eq, derive_device_id_from_pub_b64, verify_ed25519_b64};
-use kestrel_proto::{AccessMode, SignalMessage};
+use kestrel_proto::{AccessMode, DeviceTelemetry, SignalMessage};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 static NEXT_AGENT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CLIENT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+const MAX_TELEMETRY_PREVIEW_B64: usize = 256 * 1024;
+
+fn sanitize_str(s: String, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn sanitize_telemetry(mut t: DeviceTelemetry) -> DeviceTelemetry {
+    t.monitors.truncate(16);
+    for m in &mut t.monitors {
+        m.name = sanitize_str(std::mem::take(&mut m.name), 64);
+    }
+    t.mac_addresses.truncate(16);
+    for mac in &mut t.mac_addresses {
+        *mac = sanitize_str(std::mem::take(mac), 32);
+    }
+    if let Some(ref b64) = t.preview_jpeg_b64 {
+        if b64.len() > MAX_TELEMETRY_PREVIEW_B64 {
+            t.preview_jpeg_b64 = None;
+        }
+    }
+    t
+}
 
 /// Extract session_id from a raw binary E2EE frame header: [0x4B][sid_len][session_id_utf8]...
 fn extract_binary_session_id(data: &[u8]) -> Option<&str> {
@@ -37,18 +61,33 @@ fn is_valid_session_id(sid: &str) -> bool {
 pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip: String) {
     let conn_id = NEXT_AGENT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<OutgoingWs>();
+    let (tx, mut rx) = mpsc::channel::<OutgoingWs>(WS_QUEUE_CAPACITY);
 
     let writer = tokio::spawn(async move {
-        while let Some(out) = rx.recv().await {
-            let res = match out {
-                OutgoingWs::Signal(msg) => match serde_json::to_string(&msg) {
-                    Ok(text) => ws_tx.send(Message::Text(text.into())).await,
-                    Err(_) => continue,
-                },
-                OutgoingWs::Binary(bin) => ws_tx.send(Message::Binary(bin.into())).await,
-            };
-            if res.is_err() {
+        while let Some(first) = rx.recv().await {
+            let mut batch = Vec::with_capacity(8);
+            batch.push(first);
+            while batch.len() < 8 {
+                match rx.try_recv() {
+                    Ok(next) => batch.push(next),
+                    Err(_) => break,
+                }
+            }
+            let mut write_failed = false;
+            for out in batch {
+                let res = match out {
+                    OutgoingWs::Signal(msg) => match serde_json::to_string(&msg) {
+                        Ok(text) => ws_tx.feed(Message::Text(text.into())).await,
+                        Err(_) => continue,
+                    },
+                    OutgoingWs::Binary(bin) => ws_tx.feed(Message::Binary(bin)).await,
+                };
+                if res.is_err() {
+                    write_failed = true;
+                    break;
+                }
+            }
+            if write_failed || ws_tx.flush().await.is_err() {
                 break;
             }
         }
@@ -58,19 +97,23 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
 
     while let Some(Ok(frame)) = ws_rx.next().await {
         match frame {
-            // Fast-path: relay opaque binary E2EE frames ONLY from authenticated, session-owning agents.
+            // Zero-copy fast-path: relay opaque binary E2EE frames ONLY from authenticated, session-owning agents.
             Message::Binary(bytes) => {
                 let Some(ref my_dev_id) = registered_device_id else {
                     break;
                 };
-                let raw = bytes.to_vec();
-                if let Some(sid) = extract_binary_session_id(&raw) {
-                    if let Some(sess) = state.sessions.get(sid) {
-                        if sess.device_id == *my_dev_id {
+                if let Some(target_tx) = extract_binary_session_id(&bytes).and_then(|sid| {
+                    state.sessions.get(sid).and_then(|sess| {
+                        if sess.device_id == *my_dev_id && sess.agent_conn_id == conn_id {
                             sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
-                            let _ = sess.client_tx.send(OutgoingWs::Binary(raw));
+                            Some(sess.client_tx.clone())
+                        } else {
+                            None
                         }
-                    }
+                    })
+                }) {
+                    // Non-blocking try_send prevents a stalled client from OOMing the relay
+                    let _ = target_tx.try_send(OutgoingWs::Binary(bytes));
                 }
                 continue;
             }
@@ -78,7 +121,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
             Message::Text(t) => {
                 let text = t.to_string();
                 let Ok(msg) = serde_json::from_str::<SignalMessage>(&text) else {
-                    let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
                         message: "malformed signal message".into(),
                     }));
                     continue;
@@ -101,15 +144,22 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         signature_b64,
                     } => {
                         if registered_device_id.is_some() {
-                            let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
                                 message: "duplicate AgentHello rejected".into(),
+                            }));
+                            break;
+                        }
+
+                        if !state.auth.check_rate_limit(&format!("agent_hello:{}", remote_ip), 60, 300) {
+                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                                message: "too many agent registration attempts; retry shortly".into(),
                             }));
                             break;
                         }
 
                         let now = Utc::now().timestamp();
                         if (now - timestamp).abs() > 300 {
-                            let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
                                 message: "clock skew too large".into(),
                             }));
                             break;
@@ -120,7 +170,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             Ok(expected_id) if expected_id == device_id => {}
                             _ => {
                                 warn!(device_id = %device_id, "agent device_id does not match Ed25519 pubkey");
-                                let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
                                     message: "device_id does not match Ed25519 public key".into(),
                                 }));
                                 break;
@@ -132,7 +182,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             .is_err()
                         {
                             warn!(device_id = %device_id, "agent failed Ed25519 identity proof");
-                            let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
                                 message: "invalid Ed25519 identity signature".into(),
                             }));
                             break;
@@ -141,7 +191,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         // Protect existing live QuickOneTime or Permanent device slots from key spoofing
                         if let Some(live_existing) = state.agents.get(&device_id) {
                             if live_existing.public_key_b64 != public_key_b64 {
-                                let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
                                     message: "active device_id public key mismatch".into(),
                                 }));
                                 break;
@@ -153,7 +203,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             if existing.public_key_b64 == public_key_b64 {
                                 authorized = true;
                             } else {
-                                let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
                                     message: "device_id public key mismatch (possible spoofing)"
                                         .into(),
                                 }));
@@ -173,7 +223,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                                             if access_mode == AccessMode::Permanent
                                                 && !link.allow_permanent
                                             {
-                                                let _ = tx.send(OutgoingWs::Signal(
+                                                let _ = tx.try_send(OutgoingWs::Signal(
                                                     SignalMessage::Error {
                                                         message: "support link does not allow permanent enrollment".into(),
                                                     },
@@ -188,7 +238,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                                             {
                                                 authorized = true;
                                             } else {
-                                                let _ = tx.send(OutgoingWs::Signal(
+                                                let _ = tx.try_send(OutgoingWs::Signal(
                                                     SignalMessage::Error {
                                                         message: "one-time support link already used".into(),
                                                     },
@@ -202,7 +252,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         }
 
                         if !authorized {
-                            let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
                                 message: "unauthorized agent: invalid enrollment or support token"
                                     .into(),
                             }));
@@ -217,13 +267,17 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             .as_ref()
                             .map(|_| Utc::now() + Duration::minutes(10));
 
+                        let clean_name = sanitize_str(name, 120);
+                        let clean_os_ver = sanitize_str(os_version, 120);
+                        let clean_arch = sanitize_str(arch, 32);
+
                         let agent = ConnectedAgent {
                             conn_id,
                             device_id: device_id.clone(),
-                            name: name.clone(),
+                            name: clean_name.clone(),
                             os,
-                            os_version,
-                            arch,
+                            os_version: clean_os_ver,
+                            arch: clean_arch,
                             public_key_b64,
                             access_mode,
                             capabilities,
@@ -231,7 +285,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             pairing_attempts: 0,
                             pairing_expires_at,
                             telemetry: None,
-                            latency_ms: Some(6),
+                            latency_ms: None,
                             remote_ip: remote_ip.clone(),
                             tx: tx.clone(),
                         };
@@ -240,15 +294,15 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         registered_device_id = Some(device_id.clone());
 
                         let _ = state.db.append_audit(
-                            &name,
+                            &clean_name,
                             "agent_connected",
                             Some(&device_id),
                             Some(&remote_ip),
                             &format!("mode={:?}", access_mode),
                         );
-                        info!(device_id = %device_id, name = %name, "agent connected");
+                        info!(device_id = %device_id, name = %clean_name, "agent connected");
 
-                        let _ = tx.send(OutgoingWs::Signal(SignalMessage::AgentRegistered {
+                        let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::AgentRegistered {
                             device_id,
                             server_time: Utc::now().timestamp(),
                         }));
@@ -271,7 +325,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                                 // A newer connection for this device has already taken over.
                                 break;
                             }
-                            entry.telemetry = Some(telemetry);
+                            entry.telemetry = Some(sanitize_telemetry(telemetry));
                             entry.capabilities = capabilities;
                             let snapshot = entry.clone();
                             drop(entry);
@@ -290,34 +344,35 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             break;
                         };
                         let sid = session_id.clone();
-                        let owns_session = state
-                            .sessions
-                            .get(&sid)
-                            .map(|sess| {
-                                if sess.device_id != *my_dev_id {
-                                    return false;
-                                }
-                                if matches!(msg, SignalMessage::RelayCiphertext { .. }) {
-                                    sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
-                                }
-                                let _ = sess.client_tx.send(OutgoingWs::Signal(msg.clone()));
-                                true
-                            })
-                            .unwrap_or(false);
+                        let forward = state.sessions.get(&sid).and_then(|sess| {
+                            if sess.device_id != *my_dev_id || sess.agent_conn_id != conn_id {
+                                return None;
+                            }
+                            if matches!(msg, SignalMessage::RelayCiphertext { .. }) {
+                                sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Some(sess.client_tx.clone())
+                        });
 
-                        if owns_session
-                            && matches!(
+                        if let Some(client_tx) = forward {
+                            let is_terminal = matches!(
                                 msg,
                                 SignalMessage::SessionReject { .. }
                                     | SignalMessage::SessionClose { .. }
+                            );
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                client_tx.send(OutgoingWs::Signal(msg)),
                             )
-                        {
-                            state.sessions.remove(&sid);
+                            .await;
+                            if is_terminal {
+                                state.sessions.remove_if(&sid, |_, s| s.agent_conn_id == conn_id);
+                            }
                         }
                     }
 
                     SignalMessage::Ping { nonce } => {
-                        let _ = tx.send(OutgoingWs::Signal(SignalMessage::Pong { nonce }));
+                        let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Pong { nonce }));
                     }
 
                     _ => {}
@@ -328,27 +383,32 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
     }
 
     if let Some(dev_id) = registered_device_id {
-        // Only remove the device and tear down sessions if this socket is STILL the active connection.
-        // Prevents a slow-closing previous TCP socket from wiping out a freshly reconnected agent!
+        // Always tear down every session bound specifically to THIS socket (`agent_conn_id == conn_id`)
+        // so superseded sockets never leave orphan frozen sessions behind!
+        let my_sessions: Vec<String> = state
+            .sessions
+            .iter()
+            .filter(|e| e.value().agent_conn_id == conn_id)
+            .map(|e| e.key().clone())
+            .collect();
+        for sid in my_sessions {
+            if let Some((_, sess)) = state
+                .sessions
+                .remove_if(&sid, |_, s| s.agent_conn_id == conn_id)
+            {
+                let _ = sess.client_tx.try_send(OutgoingWs::Signal(SignalMessage::SessionClose {
+                    session_id: sid,
+                    reason: "host agent disconnected".into(),
+                }));
+            }
+        }
+
+        // Only mark the device offline if this socket is STILL the active connection.
         let removed_active = state
             .agents
             .remove_if(&dev_id, |_, a| a.conn_id == conn_id)
             .is_some();
         if removed_active {
-            let to_close: Vec<String> = state
-                .sessions
-                .iter()
-                .filter(|e| e.value().device_id == dev_id)
-                .map(|e| e.key().clone())
-                .collect();
-            for sid in to_close {
-                if let Some((_, sess)) = state.sessions.remove(&sid) {
-                    let _ = sess.client_tx.send(OutgoingWs::Signal(SignalMessage::SessionClose {
-                        session_id: sid,
-                        reason: "host agent disconnected".into(),
-                    }));
-                }
-            }
             let _ = state.db.append_audit(
                 &dev_id,
                 "agent_disconnected",
@@ -371,20 +431,38 @@ pub async fn handle_client_ws(
     state: Arc<AppState>,
     username: String,
     remote_ip: String,
+    mut revoked_rx: Option<watch::Receiver<bool>>,
+    expires_at: Option<DateTime<Utc>>,
 ) {
+    let client_conn_id = NEXT_CLIENT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<OutgoingWs>();
+    let (tx, mut rx) = mpsc::channel::<OutgoingWs>(WS_QUEUE_CAPACITY);
 
     let writer = tokio::spawn(async move {
-        while let Some(out) = rx.recv().await {
-            let res = match out {
-                OutgoingWs::Signal(msg) => match serde_json::to_string(&msg) {
-                    Ok(text) => ws_tx.send(Message::Text(text.into())).await,
-                    Err(_) => continue,
-                },
-                OutgoingWs::Binary(bin) => ws_tx.send(Message::Binary(bin.into())).await,
-            };
-            if res.is_err() {
+        while let Some(first) = rx.recv().await {
+            let mut batch = Vec::with_capacity(8);
+            batch.push(first);
+            while batch.len() < 8 {
+                match rx.try_recv() {
+                    Ok(next) => batch.push(next),
+                    Err(_) => break,
+                }
+            }
+            let mut write_failed = false;
+            for out in batch {
+                let res = match out {
+                    OutgoingWs::Signal(msg) => match serde_json::to_string(&msg) {
+                        Ok(text) => ws_tx.feed(Message::Text(text.into())).await,
+                        Err(_) => continue,
+                    },
+                    OutgoingWs::Binary(bin) => ws_tx.feed(Message::Binary(bin)).await,
+                };
+                if res.is_err() {
+                    write_failed = true;
+                    break;
+                }
+            }
+            if write_failed || ws_tx.flush().await.is_err() {
                 break;
             }
         }
@@ -392,16 +470,70 @@ pub async fn handle_client_ws(
 
     let mut owned_sessions: HashSet<String> = HashSet::new();
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    let expiry_sleep = async {
+        match expires_at {
+            Some(exp) => {
+                let rem = (exp - Utc::now()).to_std().unwrap_or_default();
+                tokio::time::sleep(rem).await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(expiry_sleep);
+
+    loop {
+        let maybe_frame = tokio::select! {
+            _ = &mut expiry_sleep => {
+                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                    message: "auth session expired".into(),
+                }));
+                break;
+            }
+            _ = async {
+                match revoked_rx.as_mut() {
+                    Some(rx) => {
+                        if *rx.borrow() {
+                            return;
+                        }
+                        let _ = rx.changed().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if revoked_rx.as_ref().map(|r| *r.borrow()).unwrap_or(false) {
+                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                        message: "auth session revoked".into(),
+                    }));
+                    break;
+                }
+                continue;
+            }
+            frame = ws_rx.next() => frame,
+        };
+
+        let Some(Ok(frame)) = maybe_frame else {
+            break;
+        };
+
         match frame {
             Message::Binary(bytes) => {
-                let raw = bytes.to_vec();
-                if let Some(sid) = extract_binary_session_id(&raw) {
-                    if owned_sessions.contains(sid) {
-                        if let Some(sess) = state.sessions.get(sid) {
+                let outcome = extract_binary_session_id(&bytes).map(|sid| {
+                    if !owned_sessions.contains(sid) {
+                        return (None, None);
+                    }
+                    match state.sessions.get(sid) {
+                        Some(sess) if sess.client_conn_id == client_conn_id => {
                             sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
-                            let _ = sess.agent_tx.send(OutgoingWs::Binary(raw));
+                            (Some(sess.agent_tx.clone()), None)
                         }
+                        _ => (None, Some(sid.to_owned())),
+                    }
+                });
+                if let Some((target_tx, stale_sid)) = outcome {
+                    if let Some(agent_tx) = target_tx {
+                        let _ = agent_tx.try_send(OutgoingWs::Binary(bytes));
+                    } else if let Some(sid) = stale_sid {
+                        owned_sessions.remove(&sid);
                     }
                 }
                 continue;
@@ -410,7 +542,7 @@ pub async fn handle_client_ws(
             Message::Text(t) => {
                 let text = t.to_string();
                 let Ok(msg) = serde_json::from_str::<SignalMessage>(&text) else {
-                    let _ = tx.send(OutgoingWs::Signal(SignalMessage::Error {
+                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
                         message: "malformed signal message".into(),
                     }));
                     continue;
@@ -426,17 +558,26 @@ pub async fn handle_client_ws(
                         pairing_code,
                     } => {
                         if !is_valid_session_id(&session_id) {
-                            let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
                                 session_id,
                                 reason: "invalid session_id format".into(),
                             }));
                             continue;
                         }
 
+                        // Reject duplicate session_id BEFORE checking/consuming single-use pairing code!
+                        if state.sessions.contains_key(&session_id) {
+                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                session_id,
+                                reason: "session_id already in use".into(),
+                            }));
+                            continue;
+                        }
+
                         // Atomically verify online status + pairing code (constant-time, 5-attempt lockout, 10m TTL, single-use)
-                        let agent_tx = {
+                        let (agent_conn_id, agent_tx) = {
                             let Some(mut agent) = state.agents.get_mut(&target_device_id) else {
-                                let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
                                     session_id,
                                     reason: "target device is offline".into(),
                                 }));
@@ -446,7 +587,7 @@ pub async fn handle_client_ws(
                             if agent.access_mode == AccessMode::QuickOneTime
                                 && agent.pairing_code.is_none()
                             {
-                                let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
                                     session_id,
                                     reason: "Quick Support pairing code expired or already used".into(),
                                 }));
@@ -460,7 +601,7 @@ pub async fn handle_client_ws(
                                     .unwrap_or(false)
                                 {
                                     agent.pairing_code = None;
-                                    let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
                                         session_id,
                                         reason: "Quick Support 6-digit pairing code has expired".into(),
                                     }));
@@ -478,7 +619,7 @@ pub async fn handle_client_ws(
                                     } else {
                                         "invalid 6-digit Quick Support pairing code"
                                     };
-                                    let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
                                         session_id,
                                         reason: reason.into(),
                                     }));
@@ -487,18 +628,20 @@ pub async fn handle_client_ws(
                                 // Single-use: consume pairing code on match
                                 agent.pairing_code = None;
                             }
-                            agent.tx.clone()
+                            (agent.conn_id, agent.tx.clone())
                         };
 
                         let active = ActiveSession {
                             device_id: target_device_id.clone(),
+                            agent_conn_id,
+                            client_conn_id,
                             agent_tx: agent_tx.clone(),
                             client_tx: tx.clone(),
                             frames_relayed: Arc::new(AtomicU64::new(0)),
                         };
                         match state.sessions.entry(session_id.clone()) {
                             Entry::Occupied(_) => {
-                                let _ = tx.send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
                                     session_id,
                                     reason: "session_id already in use".into(),
                                 }));
@@ -518,25 +661,42 @@ pub async fn handle_client_ws(
                             &format!("session_id={} (blind E2EE)", session_id),
                         );
 
-                        let _ = agent_tx.send(OutgoingWs::Signal(SignalMessage::SessionRequest {
-                            session_id,
-                            target_device_id,
-                            controller_name: if controller_name.is_empty() {
-                                username.clone()
-                            } else {
-                                controller_name
-                            },
-                            client_eph_pub_b64,
-                            requested_caps,
-                            pairing_code,
-                        }));
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            agent_tx.send(OutgoingWs::Signal(SignalMessage::SessionRequest {
+                                session_id,
+                                target_device_id,
+                                controller_name: if controller_name.is_empty() {
+                                    username.clone()
+                                } else {
+                                    sanitize_str(controller_name, 80)
+                                },
+                                client_eph_pub_b64,
+                                requested_caps,
+                                pairing_code,
+                            })),
+                        )
+                        .await;
                     }
 
                     SignalMessage::RelayCiphertext { ref session_id, .. } => {
                         if owned_sessions.contains(session_id) {
-                            if let Some(sess) = state.sessions.get(session_id) {
-                                sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
-                                let _ = sess.agent_tx.send(OutgoingWs::Signal(msg));
+                            let target_tx = state.sessions.get(session_id).and_then(|sess| {
+                                if sess.client_conn_id == client_conn_id {
+                                    sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
+                                    Some(sess.agent_tx.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(agent_tx) = target_tx {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(3),
+                                    agent_tx.send(OutgoingWs::Signal(msg)),
+                                )
+                                .await;
+                            } else {
+                                owned_sessions.remove(session_id);
                             }
                         }
                     }
@@ -546,8 +706,11 @@ pub async fn handle_client_ws(
                         ref reason,
                     } => {
                         if owned_sessions.remove(session_id) {
-                            if let Some((_, sess)) = state.sessions.remove(session_id) {
-                                let _ = sess.agent_tx.send(OutgoingWs::Signal(
+                            if let Some((_, sess)) = state
+                                .sessions
+                                .remove_if(session_id, |_, s| s.client_conn_id == client_conn_id)
+                            {
+                                let _ = sess.agent_tx.try_send(OutgoingWs::Signal(
                                     SignalMessage::SessionClose {
                                         session_id: session_id.clone(),
                                         reason: reason.clone(),
@@ -570,7 +733,7 @@ pub async fn handle_client_ws(
                     }
 
                     SignalMessage::Ping { nonce } => {
-                        let _ = tx.send(OutgoingWs::Signal(SignalMessage::Pong { nonce }));
+                        let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Pong { nonce }));
                     }
 
                     _ => {}
@@ -581,8 +744,11 @@ pub async fn handle_client_ws(
     }
 
     for sid in owned_sessions {
-        if let Some((_, sess)) = state.sessions.remove(&sid) {
-            let _ = sess.agent_tx.send(OutgoingWs::Signal(SignalMessage::SessionClose {
+        if let Some((_, sess)) = state
+            .sessions
+            .remove_if(&sid, |_, s| s.client_conn_id == client_conn_id)
+        {
+            let _ = sess.agent_tx.try_send(OutgoingWs::Signal(SignalMessage::SessionClose {
                 session_id: sid,
                 reason: "controller disconnected".into(),
             }));

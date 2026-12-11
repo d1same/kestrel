@@ -1,5 +1,6 @@
 use crate::auth::AuthManager;
 use crate::db::{Database, StoredDevice};
+use axum::body::Bytes;
 use dashmap::DashMap;
 use kestrel_proto::{AccessMode, Capabilities, DeviceOs, DeviceSummary, DeviceTelemetry, SignalMessage};
 use std::sync::Arc;
@@ -8,10 +9,12 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone)]
 pub enum OutgoingWs {
     Signal(SignalMessage),
-    Binary(Vec<u8>),
+    Binary(Bytes),
 }
 
-pub type WsSender = mpsc::UnboundedSender<OutgoingWs>;
+pub type WsSender = mpsc::Sender<OutgoingWs>;
+
+pub const WS_QUEUE_CAPACITY: usize = 256;
 
 #[derive(Clone)]
 pub struct ConnectedAgent {
@@ -36,9 +39,18 @@ pub struct ConnectedAgent {
 #[derive(Clone)]
 pub struct ActiveSession {
     pub device_id: String,
+    pub agent_conn_id: u64,
+    pub client_conn_id: u64,
     pub agent_tx: WsSender,
     pub client_tx: WsSender,
     pub frames_relayed: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[derive(Clone)]
+pub struct WsTicketEntry {
+    pub username: String,
+    pub session_token: Option<String>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
 pub struct AppState {
@@ -54,6 +66,8 @@ pub struct AppState {
     pub bundled_bin_dir: std::path::PathBuf,
     pub argon2_sem: Arc<tokio::sync::Semaphore>,
     pub download_tickets: DashMap<String, chrono::DateTime<chrono::Utc>>,
+    pub ws_tickets: DashMap<String, WsTicketEntry>,
+    pub sha256_cache: DashMap<std::path::PathBuf, (u64, std::time::SystemTime, String)>,
 }
 
 pub fn is_private_lan_ip(raw: &str) -> bool {
@@ -77,10 +91,11 @@ impl AppState {
     pub fn list_device_summaries(&self) -> Vec<DeviceSummary> {
         let mut by_id: std::collections::HashMap<String, DeviceSummary> =
             std::collections::HashMap::new();
+        let meta_map = self.load_all_device_meta();
 
         if let Ok(stored) = self.db.list_devices() {
             for d in stored {
-                let (notes, tags) = self.get_device_meta(&d.device_id);
+                let (notes, tags) = meta_map.get(&d.device_id).cloned().unwrap_or_default();
                 by_id.insert(
                     d.device_id.clone(),
                     DeviceSummary {
@@ -113,7 +128,7 @@ impl AppState {
                 "Pangolin WSS Relay".to_string()
             };
 
-            let (notes, tags) = self.get_device_meta(&a.device_id);
+            let (notes, tags) = meta_map.get(&a.device_id).cloned().unwrap_or_default();
             by_id.insert(
                 a.device_id.clone(),
                 DeviceSummary {
@@ -125,7 +140,7 @@ impl AppState {
                     public_key_b64: a.public_key_b64.clone(),
                     access_mode: a.access_mode,
                     online: true,
-                    latency_ms: a.latency_ms.or(Some(8)),
+                    latency_ms: a.latency_ms,
                     connection_path: path,
                     capabilities: a.capabilities,
                     last_seen: chrono::Utc::now().to_rfc3339(),
@@ -142,27 +157,32 @@ impl AppState {
         list
     }
 
-    pub fn get_device_meta(&self, device_id: &str) -> (String, Vec<String>) {
-        if let Ok(Some(raw)) = self.db.get_setting(&format!("device_meta:{}", device_id)) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                let notes = v
-                    .get("notes")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let tags = v
-                    .get("tags")
-                    .and_then(|a| a.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                return (notes, tags);
+    pub fn load_all_device_meta(&self) -> std::collections::HashMap<String, (String, Vec<String>)> {
+        let mut map = std::collections::HashMap::new();
+        if let Ok(rows) = self.db.list_settings_with_prefix("device_meta:") {
+            for (k, raw) in rows {
+                if let Some(dev_id) = k.strip_prefix("device_meta:") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        let notes = v
+                            .get("notes")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let tags = v
+                            .get("tags")
+                            .and_then(|a| a.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        map.insert(dev_id.to_string(), (notes, tags));
+                    }
+                }
             }
         }
-        (String::new(), Vec::new())
+        map
     }
 
     pub fn persist_connected_agent(&self, agent: &ConnectedAgent) {

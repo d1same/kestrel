@@ -26,8 +26,8 @@ mod win32_tray {
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateFontW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, DEFAULT_CHARSET,
-        DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS,
+        CreateFontW, DeleteObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW,
+        DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
@@ -296,10 +296,17 @@ mod win32_tray {
                         if let Some(parent) = ctx.config_path.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
-                        let _ = std::fs::write(
-                            &ctx.config_path,
-                            serde_json::to_string_pretty(&payload).unwrap_or_default(),
-                        );
+                        let serialized = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                        if let Err(e) = std::fs::write(&ctx.config_path, serialized) {
+                            let m = wide(&format!(
+                                "Failed to save settings to {}:\r\n{}",
+                                ctx.config_path.display(),
+                                e
+                            ));
+                            let t = wide("Kestrel Host Agent");
+                            MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+                            return 0;
+                        }
 
                         let ws_url = normalize_ws_url(&server_raw);
                         let tok_opt = if token_raw.is_empty() {
@@ -431,7 +438,7 @@ mod win32_tray {
                 }
             }
             WM_COMMAND => {
-                let id = (wparam & 0xFFFF) as usize;
+                let id = wparam & 0xFFFF;
                 match id {
                     ID_MENU_SETTINGS => {
                         let hinst = GetModuleHandleW(null());
@@ -491,12 +498,23 @@ mod win32_tray {
                     _ => {}
                 }
             }
+            WM_CLOSE => {
+                if let Some(ctx) = TRAY_CTX.get() {
+                    ctx.control.trigger_panic_disconnect();
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            }
             WM_DESTROY => {
                 let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
                 nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
                 nid.hWnd = hwnd;
                 nid.uID = TRAY_UID;
                 Shell_NotifyIconW(NIM_DELETE, &nid);
+                if !UI_FONT.is_null() {
+                    DeleteObject(UI_FONT as _);
+                    UI_FONT = null_mut();
+                }
                 PostQuitMessage(0);
                 return 0;
             }
@@ -514,7 +532,7 @@ mod win32_tray {
         unsafe {
             let hinst = GetModuleHandleW(null());
             UI_FONT = create_ui_font();
-            APP_ICON = LoadIconW(hinst, 1 as *const u16);
+            APP_ICON = LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
 
             let tray_cls_name = wide("KestrelAgentTrayWnd");
             let tray_wc = WNDCLASSW {

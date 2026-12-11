@@ -5,6 +5,7 @@ APP_NAME="Kestrel Console"
 VERSION="${KESTREL_VERSION:-0.1.0}"
 OUT_DIR="${1:-dist-installers}"
 STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
 
 mkdir -p "$OUT_DIR"
 APP_DIR="$STAGE/$APP_NAME.app"
@@ -51,5 +52,4 @@ codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" "$APP_DIR" 2>/
 
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "Kestrel Console ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$OUT_DIR/Kestrel-Console-macOS.dmg"
-rm -rf "$STAGE"
 echo "Created $OUT_DIR/Kestrel-Console-macOS.dmg"

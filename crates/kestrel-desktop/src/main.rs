@@ -151,8 +151,54 @@ fn origin_key(url: &str) -> Option<String> {
     }
 }
 
+/// Common multi-label public suffixes where matching only the final 2 labels would permit
+/// cross-tenant sibling navigation (e.g. `myhome.co.uk` matching `evil.co.uk`, or `a.ts.net` matching `b.ts.net`).
+const MULTI_LABEL_PUBLIC_SUFFIXES: &[(&str, &str)] = &[
+    ("co", "uk"),
+    ("org", "uk"),
+    ("ac", "uk"),
+    ("gov", "uk"),
+    ("com", "au"),
+    ("net", "au"),
+    ("org", "au"),
+    ("co", "nz"),
+    ("co", "jp"),
+    ("ne", "jp"),
+    ("or", "jp"),
+    ("com", "br"),
+    ("com", "mx"),
+    ("com", "sg"),
+    ("com", "hk"),
+    ("com", "tw"),
+    ("co", "kr"),
+    ("co", "in"),
+    ("co", "za"),
+    ("com", "tr"),
+    ("ts", "net"),
+    ("duckdns", "org"),
+    ("github", "io"),
+    ("gitlab", "io"),
+    ("pages", "dev"),
+    ("workers", "dev"),
+    ("vercel", "app"),
+    ("netlify", "app"),
+    ("fly", "dev"),
+    ("ondigitalocean", "app"),
+    ("railway", "app"),
+    ("onrender", "com"),
+    ("herokuapp", "com"),
+    ("nip", "io"),
+    ("sslip", "io"),
+    ("ddns", "net"),
+    ("no-ip", "org"),
+    ("dynu", "net"),
+    ("synology", "me"),
+    ("myfritz", "net"),
+];
+
 /// Checks if two DNS hostnames share the same registrable parent domain (e.g. `rm.example.com`
-/// and `auth.example.com` for Pangolin/SSO redirects). Returns false for raw IPs or single-label hosts.
+/// and `auth.example.com` for Pangolin/SSO redirects). Returns false for raw IPs, single-label hosts,
+/// or unrelated tenants on shared multi-label public suffixes.
 fn same_parent_domain(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -165,7 +211,26 @@ fn same_parent_domain(a: &str, b: &str) -> bool {
     if a_parts.len() < 2 || b_parts.len() < 2 {
         return false;
     }
-    a_parts[a_parts.len() - 2..] == b_parts[b_parts.len() - 2..]
+    let tail_a = (a_parts[a_parts.len() - 2], a_parts[a_parts.len() - 1]);
+    let tail_b = (b_parts[b_parts.len() - 2], b_parts[b_parts.len() - 1]);
+    if tail_a != tail_b {
+        return false;
+    }
+    if MULTI_LABEL_PUBLIC_SUFFIXES.contains(&tail_a) {
+        if a_parts.len() < 3 || b_parts.len() < 3 {
+            return false;
+        }
+        return a_parts[a_parts.len() - 3] == b_parts[b_parts.len() - 3];
+    }
+    true
+}
+
+fn is_safe_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn is_navigation_allowed(target_url: &str, launcher_active: bool, allowed_origin: Option<&str>) -> bool {
@@ -331,8 +396,11 @@ fn main() -> anyhow::Result<()> {
                         let _ = upd_proxy.send_event(UserEvent::UpdateReady);
                         break;
                     }
+                    std::thread::sleep(std::time::Duration::from_secs(4 * 3600));
+                } else {
+                    // User hasn't entered a server URL in the launcher yet; re-check shortly
+                    std::thread::sleep(std::time::Duration::from_secs(5));
                 }
-                std::thread::sleep(std::time::Duration::from_secs(4 * 3600));
             }
         });
     }
@@ -392,13 +460,12 @@ fn main() -> anyhow::Result<()> {
             } else if body == "toggle_fullscreen" {
                 let _ = ipc_proxy.send_event(UserEvent::ToggleFullscreen(Some(main_window_id)));
             } else if body == "show_launcher" {
-                ipc_launcher_active.store(true, Ordering::SeqCst);
                 let _ = ipc_proxy.send_event(UserEvent::ShowLauncher);
             } else if body == "restart_app" {
                 let _ = ipc_proxy.send_event(UserEvent::RestartApp);
             } else if let Some(spec) = body.strip_prefix("spread_monitors:") {
                 let parts: Vec<&str> = spec.splitn(3, '|').collect();
-                if parts.len() == 3 {
+                if parts.len() == 3 && is_safe_device_id(parts[1]) {
                     if let Ok(count) = parts[2].parse::<usize>() {
                         let _ = ipc_proxy.send_event(UserEvent::SpreadMonitors {
                             origin: parts[0].to_string(),
@@ -467,6 +534,8 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             Event::UserEvent(UserEvent::ShowLauncher) => {
+                // Only mark launcher active when actually switching back to built-in launcher HTML
+                launcher_active.store(true, Ordering::SeqCst);
                 let _ = webview.load_html(LAUNCHER_HTML);
             }
             Event::UserEvent(UserEvent::SpreadMonitors {
@@ -517,10 +586,15 @@ fn main() -> anyhow::Result<()> {
                     }
                     let sec_id = sec_win.id();
                     let sec_nav_allowed = Arc::clone(&spread_allowed_origin);
+                    let sec_popup_allowed = Arc::clone(&spread_allowed_origin);
                     let sec_proxy = loop_proxy.clone();
                     let sec_wv = WebViewBuilder::with_web_context(&mut web_context)
                         .with_background_color((9, 9, 11, 255))
                         .with_initialization_script(DESKTOP_INIT_SCRIPT)
+                        .with_new_window_req_handler(move |u| {
+                            let a = sec_popup_allowed.lock().unwrap().clone();
+                            is_navigation_allowed(&u, false, a.as_deref())
+                        })
                         .with_navigation_handler(move |u| {
                             let a = sec_nav_allowed.lock().unwrap().clone();
                             is_navigation_allowed(&u, false, a.as_deref())
@@ -556,10 +630,15 @@ fn main() -> anyhow::Result<()> {
                 if let Ok(sec_win) = wb.build(elwt) {
                     let sec_id = sec_win.id();
                     let sec_nav_allowed = Arc::clone(&spread_allowed_origin);
+                    let sec_popup_allowed = Arc::clone(&spread_allowed_origin);
                     let sec_proxy = loop_proxy.clone();
                     if let Ok(wv) = WebViewBuilder::with_web_context(&mut web_context)
                         .with_background_color((9, 9, 11, 255))
                         .with_initialization_script(DESKTOP_INIT_SCRIPT)
+                        .with_new_window_req_handler(move |u| {
+                            let a = sec_popup_allowed.lock().unwrap().clone();
+                            is_navigation_allowed(&u, false, a.as_deref())
+                        })
                         .with_navigation_handler(move |u| {
                             let a = sec_nav_allowed.lock().unwrap().clone();
                             is_navigation_allowed(&u, false, a.as_deref())
@@ -664,6 +743,28 @@ mod tests {
             "https://192.0.2.99/",
             false,
             Some("http://192.0.2.10:8443")
+        ));
+        // Multi-label public suffixes must never match unrelated tenants!
+        assert!(!is_navigation_allowed(
+            "https://evil.co.uk/phish",
+            false,
+            Some("https://kestrel.myhome.co.uk")
+        ));
+        assert!(!is_navigation_allowed(
+            "https://attacker.ts.net/phish",
+            false,
+            Some("https://mybox.mycorp.ts.net")
+        ));
+        assert!(!is_navigation_allowed(
+            "https://evil.duckdns.org/",
+            false,
+            Some("https://myhome.duckdns.org")
+        ));
+        // Same tenant under multi-label public suffix IS allowed (e.g. SSO subdomain)
+        assert!(is_navigation_allowed(
+            "https://auth.myhome.co.uk/login",
+            false,
+            Some("https://kestrel.myhome.co.uk")
         ));
     }
 }

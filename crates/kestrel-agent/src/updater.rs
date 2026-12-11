@@ -38,11 +38,14 @@ struct ManifestEntry {
     download_url: String,
 }
 
+const MAX_UPDATE_BYTES: usize = 128 * 1024 * 1024;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum UpdateOutcome {
     UpToDate,
     AppliedAndRestarting { new_sha256: String },
     DeferredActiveSession,
+    Failed { sha256: String, reason: String },
     Skipped(String),
 }
 
@@ -233,7 +236,9 @@ pub async fn check_and_apply_update(
         let cfg = control.live_config.lock().unwrap();
         ws_url_to_display_http(&cfg.server_ws_url)
     };
-    let allow_http = std::env::var("KESTREL_ALLOW_HTTP_UPDATE").is_ok();
+    let allow_http = std::env::var("KESTREL_ALLOW_HTTP_UPDATE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
     let manifest_url = match validate_same_origin_download_url(
         &base_http,
         "/api/downloads/manifest.json",
@@ -306,15 +311,23 @@ pub async fn check_and_apply_update(
         }
     }
     if let Some(sz) = entry.size_bytes {
-        if sz < 100_000 {
-            return UpdateOutcome::Skipped("manifest size too small".into());
+        if sz < 100_000 || sz as usize > MAX_UPDATE_BYTES {
+            return UpdateOutcome::Failed {
+                sha256: remote_sha.to_string(),
+                reason: format!("manifest size out of bounds ({} bytes)", sz),
+            };
         }
     }
 
     let bin_url = match validate_same_origin_download_url(&base_http, &entry.download_url, allow_http)
     {
         Ok(u) => u,
-        Err(e) => return UpdateOutcome::Skipped(e.to_string()),
+        Err(e) => {
+            return UpdateOutcome::Failed {
+                sha256: remote_sha.to_string(),
+                reason: e.to_string(),
+            }
+        }
     };
 
     info!(
@@ -329,8 +342,22 @@ pub async fn check_and_apply_update(
         Ok(r) => return UpdateOutcome::Skipped(format!("binary download HTTP {}", r.status())),
         Err(e) => return UpdateOutcome::Skipped(format!("binary download failed: {}", e)),
     };
+    if let Some(cl) = bin_resp.content_length() {
+        if cl as usize > MAX_UPDATE_BYTES {
+            return UpdateOutcome::Failed {
+                sha256: remote_sha.to_string(),
+                reason: format!("binary response too large ({} bytes)", cl),
+            };
+        }
+    }
     let new_bytes = match bin_resp.bytes().await {
-        Ok(b) => b,
+        Ok(b) if b.len() <= MAX_UPDATE_BYTES => b,
+        Ok(b) => {
+            return UpdateOutcome::Failed {
+                sha256: remote_sha.to_string(),
+                reason: format!("downloaded binary too large ({} bytes)", b.len()),
+            }
+        }
         Err(e) => return UpdateOutcome::Skipped(format!("binary read failed: {}", e)),
     };
 
@@ -343,7 +370,10 @@ pub async fn check_and_apply_update(
 
     if let Err(e) = apply_verified_binary_swap(&current_exe, &new_bytes, remote_sha) {
         warn!(error = %e, "self-update swap aborted cleanly");
-        return UpdateOutcome::Skipped(e.to_string());
+        return UpdateOutcome::Failed {
+            sha256: remote_sha.to_string(),
+            reason: e.to_string(),
+        };
     }
 
     info!("Verified Kestrel Host Agent update applied; relaunching updated binary...");
@@ -406,6 +436,10 @@ pub fn spawn_auto_updater(control: AgentControl) {
                 }
                 UpdateOutcome::DeferredActiveSession => {
                     info!("Update available; deferring until active remote session ends");
+                }
+                UpdateOutcome::Failed { sha256, reason } => {
+                    last_failed_sha = Some(sha256);
+                    warn!(reason = %reason, "Auto-update rejected/failed; skipping this hash until manual check or new build");
                 }
                 UpdateOutcome::Skipped(reason) => {
                     if manual_check {

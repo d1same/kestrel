@@ -5,6 +5,9 @@
 !/bundled-bins/.gitkeep
 /apps/web/node_modules
 /apps/web/dist
+/apps/android/.gradle
+/apps/android/build
+/apps/android/app/build
 /data
 *.db
 *.db-shm

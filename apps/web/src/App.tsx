@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { api } from './lib/api';
 import { AuthStatus } from './lib/types';
 import { AuthGate } from './components/AuthGate';
@@ -16,6 +16,8 @@ export const App: React.FC = () => {
     }
   });
 
+  const helpMatch = window.location.pathname.match(/^\/help\/([A-Za-z0-9_-]+)/);
+
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'light') {
@@ -32,12 +34,7 @@ export const App: React.FC = () => {
     }
   }, [theme]);
 
-  const helpMatch = window.location.pathname.match(/^\/help\/([A-Za-z0-9_-]+)/);
-  if (helpMatch) {
-    return <PublicHelpPortal token={helpMatch[1]} />;
-  }
-
-  const loadStatus = () => {
+  const loadStatus = useCallback(() => {
     api
       .authStatus()
       .then((s) => {
@@ -45,11 +42,38 @@ export const App: React.FC = () => {
         setErr(null);
       })
       .catch((e) => setErr(e instanceof Error ? e.message : 'Unable to reach kestrel-server'));
-  };
+  }, []);
 
   useEffect(() => {
-    loadStatus();
-  }, []);
+    if (!helpMatch) {
+      loadStatus();
+    }
+  }, [helpMatch, loadStatus]);
+
+  const handleAuthenticated = useCallback(
+    (username: string, ephemeral: boolean, enrollToken?: string | null, publicUrl?: string | null) => {
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              initialized: true,
+              authenticated: true,
+              username,
+              ephemeral,
+              enroll_token: enrollToken ?? prev.enroll_token,
+              public_url: publicUrl ?? prev.public_url,
+            }
+          : prev
+      );
+      // Hydrate full server auth metadata (totp_enabled, enroll_token) right after login/QR approval
+      loadStatus();
+    },
+    [loadStatus]
+  );
+
+  if (helpMatch) {
+    return <PublicHelpPortal token={helpMatch[1]} />;
+  }
 
   if (err) {
     return (
@@ -81,17 +105,7 @@ export const App: React.FC = () => {
       <AuthGate
         initialized={status.initialized}
         publicUrl={status.public_url}
-        onAuthenticated={(username, ephemeral, enrollToken, publicUrl) => {
-          setStatus({
-            ...status,
-            initialized: true,
-            authenticated: true,
-            username,
-            ephemeral,
-            enroll_token: enrollToken ?? status.enroll_token,
-            public_url: publicUrl ?? status.public_url,
-          });
-        }}
+        onAuthenticated={handleAuthenticated}
       />
     );
   }

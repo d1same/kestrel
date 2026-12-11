@@ -102,13 +102,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
     tagsText: string;
   } | null>(null);
 
+  const popoutConsumedRef = useRef<boolean>(false);
+
   useEffect(() => {
+    if (popoutConsumedRef.current) return;
     const params = new URLSearchParams(window.location.search);
     const popId = params.get('popout');
     const popMon = Number(params.get('monitor') || '0');
     if (popId && !activeSession && devices.length > 0) {
       const target = devices.find((d) => d.device_id === popId && d.online);
       if (target) {
+        popoutConsumedRef.current = true;
         setActiveSession({ device: target, initialMonitor: Number.isNaN(popMon) ? 0 : popMon });
       }
     }
@@ -117,12 +121,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [pairingPrompt, setPairingPrompt] = useState<{
     device: DeviceSummary;
     initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat';
+    backgroundOnly?: boolean;
   } | null>(null);
   const [pairingInput, setPairingInput] = useState('');
   const [quickJoinOpen, setQuickJoinOpen] = useState(false);
   const [quickJoinCode, setQuickJoinCode] = useState('');
+  const [quickJoinDeviceId, setQuickJoinDeviceId] = useState('');
   const [toast, setToast] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const activeSessionRef = useRef(activeSession);
+  activeSessionRef.current = activeSession;
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -157,7 +165,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   useEffect(() => {
     refreshDevices();
-    const t = window.setInterval(() => refreshDevices(false), 4000);
+    api.getPolicies().then(setPolicies).catch(() => {});
+    const t = window.setInterval(() => {
+      if (!activeSessionRef.current && !document.hidden) {
+        refreshDevices(false);
+      }
+    }, 4000);
     return () => clearInterval(t);
   }, []);
 
@@ -223,7 +236,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
     if (device.pairing_code_active) {
       setPairingInput('');
-      setPairingPrompt({ device, initialTab });
+      setPairingPrompt({ device, initialTab, backgroundOnly });
     } else {
       setActiveSession({ device, initialTab, backgroundOnly });
     }
@@ -256,18 +269,26 @@ export const Dashboard: React.FC<DashboardProps> = ({
   };
 
   const exportAuditCsv = () => {
+    const csvCell = (val: unknown) => {
+      let s = String(val ?? '');
+      // Neutralize Excel/Sheets formula injection prefixes
+      if (/^[=+\-@\t\r]/.test(s)) {
+        s = `'${s}`;
+      }
+      return `"${s.replace(/"/g, '""')}"`;
+    };
     const header = ['id', 'timestamp', 'actor', 'event_type', 'device_id', 'remote_ip', 'details'];
     const lines = [
       header.join(','),
       ...filteredAuditLogs.map((l) =>
         [
-          l.id,
-          l.timestamp,
-          l.actor,
-          l.event_type,
-          l.device_id || '',
-          l.remote_ip || '',
-          `"${l.details.replace(/"/g, '""')}"`,
+          csvCell(l.id),
+          csvCell(l.timestamp),
+          csvCell(l.actor),
+          csvCell(l.event_type),
+          csvCell(l.device_id || ''),
+          csvCell(l.remote_ip || ''),
+          csvCell(l.details),
         ].join(',')
       ),
     ];
@@ -277,7 +298,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     a.href = url;
     a.download = `kestrel-audit-${Date.now()}.csv`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
 
   const togglePolicyCap = async (key: keyof Capabilities) => {
@@ -308,9 +329,31 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <img src="/icon-192.png" alt="Kestrel" className="w-7 h-7 rounded-md" />
             <span className="font-semibold text-sm tracking-tight">Kestrel</span>
           </div>
-          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)]">
-            v{serverVersion}
-          </span>
+          <div className="flex items-center gap-1.5">
+            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)]">
+              v{serverVersion}
+            </span>
+            <button
+              onClick={onToggleTheme}
+              aria-label="Toggle dark or light theme"
+              title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              className="md:hidden p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
+            >
+              {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              onClick={async () => {
+                await api.logout().catch(() => {});
+                setAuthToken(null, true);
+                onLogout();
+              }}
+              aria-label="Sign out"
+              title="Lock & Sign Out"
+              className="md:hidden p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-red-400 hover:bg-red-500/10"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
         <nav className="p-2 flex md:flex-col gap-0.5 overflow-x-auto md:overflow-visible flex-1">
@@ -596,7 +639,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
                         <div className="flex items-center justify-between text-[11px] font-mono text-[var(--k-text-muted)] tabular-nums">
                           <span>
-                            {d.online ? `${d.latency_ms ?? 8} ms` : 'Offline'}
+                            {d.online ? (d.latency_ms != null ? `${d.latency_ms} ms` : 'Online') : 'Offline'}
                           </span>
                           <span>
                             CPU <strong className="text-[var(--k-text)]">{cpu.toFixed(0)}%</strong> • RAM{' '}
@@ -978,22 +1021,49 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       )}
 
-      {quickJoinOpen && (
+      {quickJoinOpen && (() => {
+        const waitingGuests = devices.filter((d) => d.online && d.pairing_code_active);
+        const selectedGuest =
+          waitingGuests.find((g) => g.device_id === quickJoinDeviceId) || waitingGuests[0] || null;
+        return (
         <div
           className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={(e) => {
             if (e.target === e.currentTarget) setQuickJoinOpen(false);
           }}
         >
-          <div
+          <form
             role="dialog"
             aria-modal="true"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const clean = quickJoinCode.replace(/\s+/g, '');
+              if (!selectedGuest) {
+                showToast('No Quick-Support host waiting online yet — ask them to open the helper first.');
+                return;
+              }
+              setQuickJoinOpen(false);
+              setActiveSession({ device: selectedGuest, pairingCode: clean });
+            }}
             className="w-full max-w-sm bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-5 space-y-4"
           >
             <h2 className="text-sm font-semibold">Join Quick Support by 6-Digit Code</h2>
             <p className="text-xs text-[var(--k-text-muted)]">
               Enter the 6-digit code shown on your friend&apos;s Kestrel Quick Support window.
             </p>
+            {waitingGuests.length > 1 && (
+              <select
+                value={selectedGuest?.device_id || ''}
+                onChange={(e) => setQuickJoinDeviceId(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs text-[var(--k-text)]"
+              >
+                {waitingGuests.map((g) => (
+                  <option key={g.device_id} value={g.device_id}>
+                    {g.name} ({g.device_id})
+                  </option>
+                ))}
+              </select>
+            )}
             <input
               type="text"
               inputMode="numeric"
@@ -1001,34 +1071,28 @@ export const Dashboard: React.FC<DashboardProps> = ({
               onChange={(e) => setQuickJoinCode(e.target.value)}
               placeholder="849 217"
               autoFocus
+              required
               className="w-full px-4 py-2.5 text-center text-xl font-mono tracking-widest rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] focus:outline-none focus:border-[var(--k-text-muted)]"
             />
             <div className="flex gap-2">
               <button
+                type="button"
                 onClick={() => setQuickJoinOpen(false)}
                 className="flex-1 py-2 rounded-lg bg-[var(--k-surface-2)] text-xs font-medium"
               >
                 Cancel
               </button>
               <button
-                onClick={() => {
-                  const clean = quickJoinCode.replace(/\s+/g, '');
-                  const guest = devices.find((d) => d.online && d.pairing_code_active);
-                  if (!guest) {
-                    showToast('No Quick-Support host waiting online yet — ask them to open the helper first.');
-                    return;
-                  }
-                  setQuickJoinOpen(false);
-                  setActiveSession({ device: guest, pairingCode: clean });
-                }}
+                type="submit"
                 className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
               >
                 Connect E2EE
               </button>
             </div>
-          </div>
+          </form>
         </div>
-      )}
+        );
+      })()}
 
       {showSupportModal && (
         <SupportLinkModal
@@ -1039,10 +1103,25 @@ export const Dashboard: React.FC<DashboardProps> = ({
       )}
 
       {pairingPrompt && (
-        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4">
-          <div
+        <div
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPairingPrompt(null);
+          }}
+        >
+          <form
             role="dialog"
             aria-modal="true"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setActiveSession({
+                device: pairingPrompt.device,
+                initialTab: pairingPrompt.initialTab,
+                pairingCode: pairingInput.replace(/\s+/g, ''),
+                backgroundOnly: pairingPrompt.backgroundOnly,
+              });
+              setPairingPrompt(null);
+            }}
             className="w-full max-w-sm bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-5 space-y-4"
           >
             <h2 className="text-sm font-semibold">
@@ -1053,34 +1132,30 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </p>
             <input
               type="text"
+              inputMode="numeric"
               value={pairingInput}
               onChange={(e) => setPairingInput(e.target.value)}
               placeholder="849 217"
               autoFocus
+              required
               className="w-full px-4 py-2.5 text-center text-xl font-mono tracking-widest rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] focus:outline-none focus:border-[var(--k-text-muted)]"
             />
             <div className="flex gap-2">
               <button
+                type="button"
                 onClick={() => setPairingPrompt(null)}
                 className="flex-1 py-2 rounded-lg bg-[var(--k-surface-2)] text-xs font-medium"
               >
                 Cancel
               </button>
               <button
-                onClick={() => {
-                  setActiveSession({
-                    device: pairingPrompt.device,
-                    initialTab: pairingPrompt.initialTab,
-                    pairingCode: pairingInput.replace(/\s+/g, ''),
-                  });
-                  setPairingPrompt(null);
-                }}
+                type="submit"
                 className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
               >
                 Connect E2EE
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 
@@ -1093,6 +1168,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           initialMonitor={activeSession.initialMonitor}
           pairingCode={activeSession.pairingCode}
           backgroundOnly={activeSession.backgroundOnly}
+          defaultCapabilities={policies?.default_capabilities}
           onSwitchToDesktop={() =>
             setActiveSession((prev) =>
               prev ? { ...prev, backgroundOnly: false } : null

@@ -5,6 +5,7 @@ VERSION="${KESTREL_VERSION:-0.1.0}"
 ARCH="${DEB_ARCH:-amd64}"
 OUT_DIR="${1:-dist-installers}"
 STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
 
 mkdir -p "$OUT_DIR"
 PKG="$STAGE/kestrel-agent_${VERSION}_${ARCH}"
@@ -25,7 +26,8 @@ Description: Ultra-lightweight zero-port E2EE Kestrel remote host agent
 EOF
 
 cat > "$PKG/etc/kestrel/agent.env.example" <<EOF
-# Copy to /etc/kestrel/agent.env and run: sudo systemctl enable --now kestrel-agent
+# Copy to /etc/kestrel/agent.env, lock permissions (`sudo chmod 600 /etc/kestrel/agent.env`),
+# and run: sudo systemctl enable --now kestrel-agent
 KESTREL_SERVER=wss://remote.example.com/ws/agent
 KESTREL_TOKEN=replace_with_enroll_token
 EOF
@@ -48,5 +50,4 @@ WantedBy=multi-user.target
 EOF
 
 dpkg-deb --build "$PKG" "$OUT_DIR/kestrel-agent_${VERSION}_${ARCH}.deb"
-rm -rf "$STAGE"
 echo "Created $OUT_DIR/kestrel-agent_${VERSION}_${ARCH}.deb"

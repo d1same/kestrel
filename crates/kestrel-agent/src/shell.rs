@@ -1,18 +1,34 @@
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use kestrel_proto::E2eePayload;
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use tokio::sync::mpsc;
 
+const MAX_SHELLS: usize = 8;
+
 pub struct PtyHandle {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+}
+
+impl Drop for PtyHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 pub struct ShellManager {
     shells: HashMap<String, PtyHandle>,
+}
+
+impl Default for ShellManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ShellManager {
@@ -29,6 +45,12 @@ impl ShellManager {
         rows: u16,
         out_tx: mpsc::UnboundedSender<E2eePayload>,
     ) -> Result<()> {
+        if self.shells.len() >= MAX_SHELLS && !self.shells.contains_key(&shell_id) {
+            anyhow::bail!("maximum concurrent shells ({}) reached", MAX_SHELLS);
+        }
+        // Cleanly terminate any previous shell using the same ID
+        self.shells.remove(&shell_id);
+
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
             rows: rows.max(10),
@@ -45,7 +67,7 @@ impl ShellManager {
             CommandBuilder::new(sh)
         };
 
-        let _child = pair.slave.spawn_command(cmd)?;
+        let child = pair.slave.spawn_command(cmd)?;
         let mut reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
 
@@ -56,10 +78,15 @@ impl ShellManager {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let _ = out_tx.send(E2eePayload::ShellOutput {
-                            shell_id: sid.clone(),
-                            data_b64: B64.encode(&buf[..n]),
-                        });
+                        if out_tx
+                            .send(E2eePayload::ShellOutput {
+                                shell_id: sid.clone(),
+                                data_b64: B64.encode(&buf[..n]),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -70,6 +97,7 @@ impl ShellManager {
             PtyHandle {
                 master: pair.master,
                 writer,
+                child,
             },
         );
         Ok(())

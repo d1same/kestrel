@@ -12,6 +12,7 @@ enum InputCommand {
     KeyEvent { code: String, key: String, pressed: bool },
     TextInput { text: String },
     SpecialAction { action: SpecialActionKind },
+    ReleaseAllModifiers,
 }
 
 /// Thread-safe, `Send + Sync` input controller handle backed by a dedicated OS thread.
@@ -21,15 +22,55 @@ pub struct InputController {
     tx: mpsc::UnboundedSender<InputCommand>,
 }
 
+impl Default for InputController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InputController {
     pub fn new() -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<InputCommand>();
         std::thread::spawn(move || {
             let mut enigo = Enigo::new(&Settings::default()).ok();
-            while let Some(cmd) = rx.blocking_recv() {
+            let mut deferred: Option<InputCommand> = None;
+            loop {
+                let first = match deferred.take() {
+                    Some(cmd) => cmd,
+                    None => match rx.blocking_recv() {
+                        Some(cmd) => cmd,
+                        None => break,
+                    },
+                };
+                if enigo.is_none() {
+                    enigo = Enigo::new(&Settings::default()).ok();
+                }
                 let Some(ref mut e) = enigo else { continue };
-                match cmd {
-                    InputCommand::MouseMove { monitor_idx, nx, ny } => {
+                match first {
+                    InputCommand::MouseMove {
+                        mut monitor_idx,
+                        mut nx,
+                        mut ny,
+                    } => {
+                        // Coalesce any backlogged MouseMove burst so the cursor snaps immediately to
+                        // the latest pointer coordinate instead of lagging behind stale moves!
+                        while let Ok(next) = rx.try_recv() {
+                            match next {
+                                InputCommand::MouseMove {
+                                    monitor_idx: m2,
+                                    nx: x2,
+                                    ny: y2,
+                                } => {
+                                    monitor_idx = m2;
+                                    nx = x2;
+                                    ny = y2;
+                                }
+                                other => {
+                                    deferred = Some(other);
+                                    break;
+                                }
+                            }
+                        }
                         move_abs(e, monitor_idx, nx, ny);
                     }
                     InputCommand::MouseButton { monitor_idx, button, pressed, nx, ny } => {
@@ -63,6 +104,14 @@ impl InputController {
                     }
                     InputCommand::SpecialAction { action } => {
                         run_special_action(e, action);
+                    }
+                    InputCommand::ReleaseAllModifiers => {
+                        for k in [Key::Control, Key::Shift, Key::Alt, Key::Meta] {
+                            let _ = e.key(k, Direction::Release);
+                        }
+                        for b in [Button::Left, Button::Right, Button::Middle] {
+                            let _ = e.button(b, Direction::Release);
+                        }
                     }
                 }
             }
@@ -105,6 +154,11 @@ impl InputController {
     pub fn special_action(&self, action: SpecialActionKind) {
         let _ = self.tx.send(InputCommand::SpecialAction { action });
     }
+
+    /// Fail-safe release of held modifier keys & mouse buttons on session disconnect.
+    pub fn release_all_modifiers(&self) {
+        let _ = self.tx.send(InputCommand::ReleaseAllModifiers);
+    }
 }
 
 fn monitor_bounds(monitor_idx: u32) -> (i32, i32, u32, u32) {
@@ -146,6 +200,9 @@ fn move_abs_virtual_desktop(x: i32, y: i32) {
 }
 
 fn move_abs(enigo: &mut Enigo, monitor_idx: u32, nx: f32, ny: f32) {
+    if !nx.is_finite() || !ny.is_finite() {
+        return;
+    }
     let (mx, my, mw, mh) = monitor_bounds(monitor_idx);
     let x = mx + ((nx.clamp(0.0, 1.0) * (mw.saturating_sub(1)) as f32).round() as i32);
     let y = my + ((ny.clamp(0.0, 1.0) * (mh.saturating_sub(1)) as f32).round() as i32);
@@ -173,9 +230,13 @@ fn run_special_action(enigo: &mut Enigo, action: SpecialActionKind) {
         SpecialActionKind::LockScreen => {
             #[cfg(target_os = "windows")]
             {
-                let _ = std::process::Command::new("rundll32.exe")
-                    .args(["user32.dll,LockWorkStation"])
-                    .spawn();
+                #[link(name = "user32")]
+                extern "system" {
+                    fn LockWorkStation() -> i32;
+                }
+                unsafe {
+                    LockWorkStation();
+                }
             }
             #[cfg(target_os = "macos")]
             {

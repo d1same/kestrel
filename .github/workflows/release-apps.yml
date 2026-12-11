@@ -29,7 +29,9 @@ jobs:
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
           & $iscc packaging\windows\kestrel-console-setup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $iscc packaging\windows\kestrel-agent-setup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Optional Authenticode Code Signing (when cert secrets configured)
         shell: pwsh
         env:
@@ -42,11 +44,16 @@ jobs:
           }
           $pfx = Join-Path $env:TEMP "kestrel-sign.pfx"
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
-          $st = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Select-Object -Last 1 -ExpandProperty FullName
-          foreach ($f in @("target\release\kestrel-desktop.exe","target\release\kestrel-agent.exe","target\release\kestrel-quicksupport.exe","dist-installers\Kestrel-Console-Setup.exe","dist-installers\Kestrel-HostAgent-Setup.exe")) {
-            & $st sign /fd SHA256 /f $pfx /p $env:CERT_PASS /tr http://timestamp.digicert.com /td SHA256 $f
+          try {
+            $st = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Select-Object -Last 1 -ExpandProperty FullName
+            if (-not $st) { throw "signtool.exe not found" }
+            foreach ($f in @("target\release\kestrel-desktop.exe","target\release\kestrel-agent.exe","target\release\kestrel-quicksupport.exe","dist-installers\Kestrel-Console-Setup.exe","dist-installers\Kestrel-HostAgent-Setup.exe")) {
+              & $st sign /fd SHA256 /f $pfx /p $env:CERT_PASS /tr http://timestamp.digicert.com /td SHA256 $f
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfx
           }
-          Remove-Item -Force $pfx
       - uses: actions/upload-artifact@v4
         with:
           name: kestrel-windows-x64
@@ -117,12 +124,12 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
+          trap 'rm -f /tmp/kestrel-release.jks' EXIT
           if [ -n "$ANDROID_KEYSTORE_B64" ]; then
             echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/kestrel-release.jks
             export ANDROID_KEYSTORE_PATH=/tmp/kestrel-release.jks
           fi
           gradle assembleRelease bundleRelease --no-daemon
-          rm -f /tmp/kestrel-release.jks
           cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/kestrel-android.apk
           cp app/build/outputs/bundle/release/app-release.aab app/build/outputs/bundle/release/kestrel-android.aab
       - uses: actions/upload-artifact@v4

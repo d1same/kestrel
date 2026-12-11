@@ -115,7 +115,7 @@ impl QuickSupportApp {
             .unwrap_or_else(|| "Friend-PC".into());
 
         let config = AgentConfig {
-            server_ws_url: self.server_url.trim().to_string(),
+            server_ws_url: kestrel_agent::normalize_ws_url(&self.server_url),
             enroll_token: Some(self.token_input.trim().to_string()).filter(|s| !s.is_empty()),
             device_name,
             access_mode: self.mode,
@@ -126,6 +126,8 @@ impl QuickSupportApp {
                 None
             },
             identity_path: None,
+            // Never overwrite kestrel-quicksupport.exe with kestrel-agent.exe!
+            auto_update: false,
         };
 
         let (control, disconnect_rx, chat_out_rx) = create_control(&config, &identity);
@@ -139,6 +141,14 @@ impl QuickSupportApp {
     fn sync_live_caps(&self) {
         if let Some(ref ctrl) = self.control {
             *ctrl.capabilities.lock().unwrap() = self.current_caps();
+        }
+    }
+}
+
+impl Drop for QuickSupportApp {
+    fn drop(&mut self) {
+        if let Some(ctrl) = self.control.take() {
+            ctrl.trigger_panic_disconnect();
         }
     }
 }

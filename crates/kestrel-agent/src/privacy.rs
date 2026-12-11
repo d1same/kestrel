@@ -62,7 +62,7 @@ impl PrivacyController {
                 handle.stop();
                 info!("privacy screen blanking disabled");
             }
-            return "Remote screen restored".into();
+            "Remote screen restored".into()
         }
 
         #[cfg(target_os = "linux")]
@@ -118,7 +118,7 @@ impl PrivacyController {
                 handle.stop();
                 info!("remote physical mouse & keyboard input restored");
             }
-            return "Remote mouse & keyboard restored".into();
+            "Remote mouse & keyboard restored".into()
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -151,30 +151,31 @@ impl Drop for PrivacyController {
 #[cfg(target_os = "windows")]
 mod win_impl {
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread::JoinHandle;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, SetBkMode,
-        SetTextColor, DT_CENTER, DT_VCENTER, PAINTSTRUCT, TRANSPARENT,
+        SetTextColor, DT_CALCRECT, DT_CENTER, PAINTSTRUCT, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetMessageW, GetSystemMetrics, PostMessageW, PostQuitMessage, PostThreadMessageW,
-        RegisterClassW, SetWindowDisplayAffinity, SetWindowsHookExW, ShowWindow, TranslateMessage,
-        UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE,
-        WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        GetMessageW, GetSystemMetrics, PeekMessageW, PostMessageW, PostQuitMessage,
+        PostThreadMessageW, RegisterClassW, SetWindowDisplayAffinity, SetWindowsHookExW,
+        ShowWindow, TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HHOOK,
+        KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const LLKHF_INJECTED: u32 = 0x0000_0010;
     const LLMHF_INJECTED: u32 = 0x0000_0001;
 
-    static BLOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static BLOCK_REFCOUNT: AtomicUsize = AtomicUsize::new(0);
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -222,13 +223,19 @@ mod win_impl {
                     right: ps.rcPaint.right,
                     bottom: ps.rcPaint.bottom,
                 };
-                DrawTextW(
+                let mut calc = rc;
+                let text_h = DrawTextW(
                     hdc,
                     text.as_mut_ptr(),
                     -1,
-                    &mut rc,
-                    DT_CENTER | DT_VCENTER,
+                    &mut calc,
+                    DT_CENTER | DT_CALCRECT,
                 );
+                let avail_h = rc.bottom - rc.top;
+                if text_h > 0 && text_h < avail_h {
+                    rc.top += (avail_h - text_h) / 2;
+                }
+                DrawTextW(hdc, text.as_mut_ptr(), -1, &mut rc, DT_CENTER);
                 EndPaint(hwnd, &ps);
                 0
             }
@@ -331,7 +338,6 @@ mod win_impl {
 
     impl InputBlockHandle {
         pub fn stop(mut self) {
-            BLOCK_ACTIVE.store(false, Ordering::SeqCst);
             unsafe {
                 PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
             }
@@ -346,7 +352,7 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if code >= 0 && BLOCK_ACTIVE.load(Ordering::Relaxed) {
+        if code >= 0 && BLOCK_REFCOUNT.load(Ordering::Relaxed) > 0 {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
             // Allow synthetic keystrokes injected by Kestrel's remote input controller!
             if (kb.flags & LLKHF_INJECTED) == 0 {
@@ -361,7 +367,7 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if code >= 0 && BLOCK_ACTIVE.load(Ordering::Relaxed) {
+        if code >= 0 && BLOCK_REFCOUNT.load(Ordering::Relaxed) > 0 {
             let ms = &*(lparam as *const MSLLHOOKSTRUCT);
             // Allow synthetic mouse input injected by Kestrel's remote input controller!
             if (ms.flags & LLMHF_INJECTED) == 0 {
@@ -373,30 +379,32 @@ mod win_impl {
 
     pub fn start_input_block() -> Result<InputBlockHandle, String> {
         let (tx, rx) = mpsc::channel::<Result<u32, String>>();
-        BLOCK_ACTIVE.store(true, Ordering::SeqCst);
         let join = std::thread::spawn(move || unsafe {
             let tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            // Force Win32 message queue creation BEFORE sending tid so PostThreadMessageW(WM_QUIT) can never race
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+
             let hmod = GetModuleHandleW(null());
             let kb_hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0);
             let ms_hook: HHOOK = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), hmod, 0);
             if kb_hook.is_null() && ms_hook.is_null() {
-                BLOCK_ACTIVE.store(false, Ordering::SeqCst);
                 let _ = tx.send(Err("SetWindowsHookExW failed".into()));
                 return;
             }
+            BLOCK_REFCOUNT.fetch_add(1, Ordering::SeqCst);
             let _ = tx.send(Ok(tid));
-            let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            BLOCK_REFCOUNT.fetch_sub(1, Ordering::SeqCst);
             if !kb_hook.is_null() {
                 UnhookWindowsHookEx(kb_hook);
             }
             if !ms_hook.is_null() {
                 UnhookWindowsHookEx(ms_hook);
             }
-            BLOCK_ACTIVE.store(false, Ordering::SeqCst);
         });
 
         let thread_id = rx

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   QrCode,
@@ -37,13 +37,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 }) => {
   // QR Public-PC Approver
   const [qrApproveInput, setQrApproveInput] = useState('');
-  const [qrApproveResult, setQrApproveResult] = useState<string | null>(null);
+  const [qrApproveResult, setQrApproveResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
 
   // Change Password
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
-  const [pwMsg, setPwMsg] = useState<string | null>(null);
+  const [pwMsg, setPwMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   // TOTP 2FA
   const [totpSetup, setTotpSetup] = useState<{ secret: string; qrUrl: string } | null>(null);
@@ -75,11 +75,17 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     if (!qrApproveInput.trim()) return;
     try {
       await api.approveQrChallenge(qrApproveInput.trim());
-      setQrApproveResult('Approved. Public browser now has a RAM-only ephemeral session.');
+      setQrApproveResult({
+        ok: true,
+        text: 'Approved. Public browser now has a RAM-only ephemeral session.',
+      });
       setQrApproveInput('');
       loadSessions();
     } catch (err) {
-      setQrApproveResult(err instanceof Error ? err.message : 'Approval failed');
+      setQrApproveResult({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Approval failed',
+      });
     }
   };
 
@@ -98,10 +104,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       await api.changePassword(currentPw, newPw);
       setCurrentPw('');
       setNewPw('');
-      setPwMsg('Password updated cleanly (Argon2id).');
+      setPwMsg({ ok: true, text: 'Password updated cleanly (Argon2id).' });
       onToast('Vault password updated');
     } catch (err) {
-      setPwMsg(err instanceof Error ? err.message : 'Failed to change password');
+      setPwMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to change password',
+      });
     }
   };
 
@@ -266,8 +275,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </button>
           </form>
           {qrApproveResult && (
-            <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs text-emerald-500">
-              {qrApproveResult}
+            <div
+              className={`p-2.5 rounded-lg border text-xs ${
+                qrApproveResult.ok
+                  ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-500'
+                  : 'bg-red-500/10 border-red-500/25 text-red-400'
+              }`}
+            >
+              {qrApproveResult.text}
             </div>
           )}
         </div>
@@ -409,7 +424,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               >
                 Update Password
               </button>
-              {pwMsg && <span className="text-xs text-[var(--k-text-muted)]">{pwMsg}</span>}
+              {pwMsg && (
+                <span className={`text-xs ${pwMsg.ok ? 'text-emerald-500' : 'text-red-400'}`}>
+                  {pwMsg.text}
+                </span>
+              )}
             </div>
           </form>
         </div>
@@ -423,9 +442,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </div>
             <button
               onClick={async () => {
-                const res = await api.revokeAllOtherSessions();
-                loadSessions();
-                onToast(`Revoked ${res.revoked_count} other session(s)`);
+                try {
+                  const res = await api.revokeAllOtherSessions();
+                  loadSessions();
+                  onToast(`Revoked ${res.revoked_count} other session(s)`);
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : 'Failed to revoke sessions');
+                }
               }}
               className="text-[11px] text-red-400 hover:text-red-300 font-medium"
             >
@@ -459,8 +482,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 {!s.is_current && (
                   <button
                     onClick={async () => {
-                      await api.revokeSession(s.session_id);
-                      loadSessions();
+                      try {
+                        await api.revokeSession(s.session_id);
+                        loadSessions();
+                        onToast('Session revoked');
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : 'Failed to revoke session');
+                      }
                     }}
                     aria-label="Revoke session"
                     className="p-1 rounded text-[var(--k-text-muted)] hover:text-red-400 shrink-0"
@@ -481,10 +509,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             setQrApproveInput(val);
             try {
               await api.approveQrChallenge(val);
-              setQrApproveResult('QR scanned & approved cleanly.');
+              setQrApproveResult({ ok: true, text: 'QR scanned & approved cleanly.' });
               loadSessions();
             } catch (err) {
-              setQrApproveResult(err instanceof Error ? err.message : 'Approval failed');
+              setQrApproveResult({
+                ok: false,
+                text: err instanceof Error ? err.message : 'Approval failed',
+              });
             }
           }}
           onClose={() => setScannerOpen(false)}
@@ -500,12 +531,25 @@ const QrCameraScannerModal: React.FC<{
 }> = ({ onDetected, onClose }) => {
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
   const [camErr, setCamErr] = useState<string | null>(null);
+  const onDetectedRef = useRef(onDetected);
+  onDetectedRef.current = onDetected;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseRef.current();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   useEffect(() => {
     if (!videoEl) return;
     let stream: MediaStream | null = null;
     let timer: number | null = null;
     let active = true;
+    let busy = false;
 
     navigator.mediaDevices
       .getUserMedia({ video: { facingMode: 'environment' } })
@@ -526,13 +570,23 @@ const QrCameraScannerModal: React.FC<{
         if (DetectorCtor) {
           const detector = new DetectorCtor({ formats: ['qr_code'] });
           timer = window.setInterval(async () => {
+            if (!active || busy) return;
+            busy = true;
             try {
               const codes = await detector.detect(videoEl);
-              if (codes.length > 0 && codes[0].rawValue) {
-                onDetected(codes[0].rawValue);
+              if (active && codes.length > 0 && codes[0].rawValue) {
+                active = false;
+                if (timer) {
+                  clearInterval(timer);
+                  timer = null;
+                }
+                stream?.getTracks().forEach((t) => t.stop());
+                onDetectedRef.current(codes[0].rawValue);
               }
             } catch {
-              // ignore frame errors
+              // ignore transient frame decode errors
+            } finally {
+              busy = false;
             }
           }, 400);
         }
@@ -544,10 +598,15 @@ const QrCameraScannerModal: React.FC<{
       if (timer) clearInterval(timer);
       stream?.getTracks().forEach((t) => t.stop());
     };
-  }, [videoEl, onDetected]);
+  }, [videoEl]);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+    <div
+      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         role="dialog"
         aria-modal="true"

@@ -42,6 +42,8 @@ impl Database {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS settings (
@@ -131,6 +133,47 @@ impl Database {
             )
             .optional()?;
         Ok(val)
+    }
+
+    pub fn list_settings_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let pattern = format!("{}%", prefix);
+        let mut stmt = conn.prepare("SELECT key, value FROM settings WHERE key LIKE ?1")?;
+        let rows = stmt.query_map(params![pattern], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically verify `step > last_step` and persist `step` inside an IMMEDIATE SQLite transaction
+    /// so two concurrent logins with the same 6-digit TOTP code cannot both succeed (RFC 6238 §5.2).
+    pub fn try_advance_totp_step(&self, username: &str, step: u64) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let key = format!("totp_last_step:{}", username);
+        let last_step: u64 = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if step <= last_step {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, step.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn delete_setting(&self, key: &str) -> Result<()> {
@@ -312,6 +355,10 @@ impl Database {
     pub fn delete_device(&self, device_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute("DELETE FROM devices WHERE device_id = ?1", params![device_id])?;
+        let _ = conn.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![format!("device_meta:{}", device_id)],
+        );
         Ok(changed > 0)
     }
 

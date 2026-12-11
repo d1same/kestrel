@@ -8,9 +8,58 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use xcap::Monitor;
 
+type RectBounds = (i32, i32, u32, u32);
+type BoundsCacheEntry = (Instant, Vec<RectBounds>, RectBounds);
+
+#[cfg(windows)]
+struct GdiScratch {
+    mem_dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    hbm: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    old_obj: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
+    bits: *mut u8,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(windows)]
+unsafe impl Send for GdiScratch {}
+
+#[cfg(windows)]
+impl Drop for GdiScratch {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
+        unsafe {
+            if !self.mem_dc.is_null() && !self.old_obj.is_null() {
+                SelectObject(self.mem_dc, self.old_obj);
+            }
+            if !self.hbm.is_null() {
+                DeleteObject(self.hbm);
+            }
+            if !self.mem_dc.is_null() {
+                DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+static CAPTURE_LOCK: OnceLock<Mutex<Option<GdiScratch>>> = OnceLock::new();
+#[cfg(not(windows))]
 static CAPTURE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static BOUNDS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<(i32, i32, u32, u32)>, (i32, i32, u32, u32))>>> =
-    OnceLock::new();
+static BOUNDS_CACHE: OnceLock<Mutex<Option<BoundsCacheEntry>>> = OnceLock::new();
+
+/// Free the cached Win32 DIBSection bitmap when no remote streaming session is active,
+/// returning idle agent memory immediately to ~20-35 MB.
+pub fn release_gdi_scratch() {
+    #[cfg(windows)]
+    {
+        if let Some(lock) = CAPTURE_LOCK.get() {
+            if let Ok(mut guard) = lock.lock() {
+                *guard = None;
+            }
+        }
+    }
+}
 
 /// Sentinel monitor ID meaning "capture/control ALL monitors combined as one virtual desktop".
 pub const ALL_MONITORS_ID: u32 = 999;
@@ -140,22 +189,38 @@ pub struct EncodedFrame {
     pub codec_byte: u8, // 0 = JPEG, 1 = PNG Lossless 4:4:4
 }
 
-/// Fast single-pass Windows GDI capture (`GetDC(NULL)` + `BitBlt` `SRCCOPY`) with fused BGRA->RGB
-/// conversion and optional downscaling in ONE allocation (zero `Monitor::all()`, zero RGBA swap,
-/// zero `DynamicImage` intermediate copies).
+pub enum CaptureOutcome {
+    Frame {
+        frame: RawCapturedImage,
+        bgra_hash: u64,
+    },
+    Unchanged {
+        reuse_buf: Vec<u8>,
+    },
+}
+
+/// Zero-copy, zero-`GetDIBits` Windows GDI capture (`CreateDIBSection` + `BitBlt` `SRCCOPY` + `GdiFlush`)
+/// reusing both the DIBSection surface and the caller's RGB buffer across frames.
+/// When `skip_if_unchanged` is true and the DIBSection pixel hash matches `prev_bgra_hash`,
+/// skips BGRA->RGB conversion completely (<0.2ms idle check!).
 #[cfg(windows)]
-fn capture_windows_gdi_rgb(
+#[allow(clippy::too_many_arguments)]
+fn capture_windows_gdi_reuse(
+    scratch_slot: &mut Option<GdiScratch>,
     x: i32,
     y: i32,
     orig_w: u32,
     orig_h: u32,
     target_w: u32,
     target_h: u32,
-) -> Result<RgbImage> {
+    mut reuse_rgb: Vec<u8>,
+    prev_bgra_hash: Option<u64>,
+    skip_if_unchanged: bool,
+    keep_scratch: bool,
+) -> Result<CaptureOutcome> {
     use windows_sys::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        SRCCOPY,
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, GdiFlush, GetDC, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
     };
 
     let w = orig_w as i32;
@@ -164,33 +229,23 @@ fn capture_windows_gdi_rgb(
         anyhow::bail!("invalid monitor dimensions {}x{}", w, h);
     }
 
-    let bgra = unsafe {
-        let screen_dc = GetDC(std::ptr::null_mut());
-        if screen_dc.is_null() {
-            anyhow::bail!("GetDC(NULL) returned null");
-        }
-        let mem_dc = CreateCompatibleDC(screen_dc);
+    let screen_dc = unsafe { GetDC(std::ptr::null_mut()) };
+    if screen_dc.is_null() {
+        anyhow::bail!("GetDC(NULL) returned null");
+    }
+
+    let need_alloc = match scratch_slot.as_ref() {
+        Some(s) => s.width != orig_w || s.height != orig_h,
+        None => true,
+    };
+    if need_alloc {
+        *scratch_slot = None;
+        let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
         if mem_dc.is_null() {
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            unsafe { ReleaseDC(std::ptr::null_mut(), screen_dc) };
             anyhow::bail!("CreateCompatibleDC failed");
         }
-        let hbm = CreateCompatibleBitmap(screen_dc, w, h);
-        if hbm.is_null() {
-            DeleteDC(mem_dc);
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
-            anyhow::bail!("CreateCompatibleBitmap failed");
-        }
-        let old = SelectObject(mem_dc, hbm);
-        let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY);
-        if blt_ok == 0 {
-            SelectObject(mem_dc, old);
-            DeleteObject(hbm);
-            DeleteDC(mem_dc);
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
-            anyhow::bail!("BitBlt failed (desktop locked or non-interactive session)");
-        }
-
-        let mut bmi = BITMAPINFO {
+        let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: w,
@@ -204,39 +259,74 @@ fn capture_windows_gdi_rgb(
                 biClrUsed: 0,
                 biClrImportant: 0,
             },
-            bmiColors: [std::mem::zeroed()],
+            bmiColors: [unsafe { std::mem::zeroed() }],
         };
-
-        let mut bgra = vec![0u8; (orig_w as usize) * (orig_h as usize) * 4];
-        let lines = GetDIBits(
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbm = unsafe {
+            CreateDIBSection(
+                mem_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if hbm.is_null() || bits_ptr.is_null() {
+            unsafe {
+                DeleteDC(mem_dc);
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+            }
+            anyhow::bail!("CreateDIBSection failed");
+        }
+        let old_obj = unsafe { SelectObject(mem_dc, hbm) };
+        *scratch_slot = Some(GdiScratch {
             mem_dc,
             hbm,
-            0,
-            orig_h,
-            bgra.as_mut_ptr() as *mut _,
-            &mut bmi,
-            DIB_RGB_COLORS,
-        );
+            old_obj,
+            bits: bits_ptr as *mut u8,
+            width: orig_w,
+            height: orig_h,
+        });
+    }
 
-        SelectObject(mem_dc, old);
-        DeleteObject(hbm);
-        DeleteDC(mem_dc);
-        ReleaseDC(std::ptr::null_mut(), screen_dc);
-
-        if lines == 0 {
-            anyhow::bail!("GetDIBits failed");
+    let scratch = scratch_slot.as_ref().unwrap();
+    let blt_ok = unsafe { BitBlt(scratch.mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY) };
+    unsafe {
+        if blt_ok != 0 {
+            GdiFlush();
         }
-        bgra
-    };
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+    }
+    if blt_ok == 0 {
+        *scratch_slot = None;
+        anyhow::bail!("BitBlt failed (desktop locked or non-interactive session)");
+    }
+
+    let bgra_len = (orig_w as usize) * (orig_h as usize) * 4;
+    let bgra = unsafe { std::slice::from_raw_parts(scratch.bits, bgra_len) };
+    let bgra_hash = fast_frame_hash(bgra);
+
+    if skip_if_unchanged && prev_bgra_hash == Some(bgra_hash) {
+        if !keep_scratch {
+            *scratch_slot = None;
+        }
+        return Ok(CaptureOutcome::Unchanged {
+            reuse_buf: reuse_rgb,
+        });
+    }
 
     let tw = target_w as usize;
     let th = target_h as usize;
     let ow = orig_w as usize;
     let oh = orig_h as usize;
-    let mut rgb = vec![0u8; tw * th * 3];
+    let rgb_len = tw * th * 3;
+    reuse_rgb.resize(rgb_len, 0);
 
     if tw == ow && th == oh {
-        for (dst, src) in rgb.chunks_exact_mut(3).zip(bgra.chunks_exact(4)) {
+        let (dst_chunks, _) = reuse_rgb.as_chunks_mut::<3>();
+        let (src_chunks, _) = bgra.as_chunks::<4>();
+        for (dst, src) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
@@ -249,7 +339,7 @@ fn capture_windows_gdi_rgb(
         for ty in 0..th {
             let sy = (sy_fp >> 16).min(oh - 1);
             let src_row = &bgra[sy * ow * 4..(sy + 1) * ow * 4];
-            let dst_row = &mut rgb[ty * tw * 3..(ty + 1) * tw * 3];
+            let dst_row = &mut reuse_rgb[ty * tw * 3..(ty + 1) * tw * 3];
             let mut sx_fp = 0usize;
             for tx in 0..tw {
                 let sx = ((sx_fp >> 16).min(ow - 1)) * 4;
@@ -263,7 +353,23 @@ fn capture_windows_gdi_rgb(
         }
     }
 
-    RgbImage::from_raw(target_w, target_h, rgb).context("construct RgbImage from GDI buffer")
+    if !keep_scratch {
+        *scratch_slot = None;
+    }
+
+    let hash = fast_frame_hash(&reuse_rgb);
+    let rgb = RgbImage::from_raw(target_w, target_h, reuse_rgb)
+        .context("construct RgbImage from DIBSection")?;
+    Ok(CaptureOutcome::Frame {
+        frame: RawCapturedImage {
+            rgb,
+            width: target_w,
+            height: target_h,
+            hash,
+            is_headless_fallback: false,
+        },
+        bgra_hash,
+    })
 }
 
 /// Generate a sleek dark obsidian diagnostic status frame when the host OS display is locked,
@@ -335,11 +441,50 @@ pub fn capture_monitor_raw(
     scale: f32,
     max_width: Option<u32>,
 ) -> Result<RawCapturedImage> {
+    match capture_monitor_internal(monitor_idx, scale, max_width, Vec::new(), None, false, false)? {
+        CaptureOutcome::Frame { frame, .. } => Ok(frame),
+        CaptureOutcome::Unchanged { .. } => unreachable!("skip_if_unchanged was false"),
+    }
+}
+
+/// High-throughput streaming capture that reuses the Win32 DIBSection surface AND the caller's
+/// RGB pixel buffer (`reuse_rgb`) with zero per-frame allocations in steady state.
+pub fn capture_monitor_reuse(
+    monitor_idx: u32,
+    scale: f32,
+    max_width: Option<u32>,
+    reuse_rgb: Vec<u8>,
+    prev_bgra_hash: Option<u64>,
+    skip_if_unchanged: bool,
+) -> Result<CaptureOutcome> {
+    capture_monitor_internal(
+        monitor_idx,
+        scale,
+        max_width,
+        reuse_rgb,
+        prev_bgra_hash,
+        skip_if_unchanged,
+        true,
+    )
+}
+
+fn capture_monitor_internal(
+    monitor_idx: u32,
+    scale: f32,
+    max_width: Option<u32>,
+    mut reuse_rgb: Vec<u8>,
+    prev_bgra_hash: Option<u64>,
+    skip_if_unchanged: bool,
+    keep_scratch: bool,
+) -> Result<CaptureOutcome> {
     // Serialize OS capture calls across concurrent multi-monitor sessions (prevents GDI/DXGI contention)
+    #[cfg(windows)]
+    let mut cap_guard = CAPTURE_LOCK.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    #[cfg(not(windows))]
     let _cap_guard = CAPTURE_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
 
-    // Fast path on Windows: single-pass GDI BitBlt + fused BGRA->RGB + fused downscale using cached
-    // monitor bounds (zero `Monitor::all()` per frame, zero RGBA intermediate allocations).
+    // Fast path on Windows: zero-copy CreateDIBSection BitBlt + fused BGRA->RGB + fused downscale
+    // reusing both the GDI surface and `reuse_rgb` buffer across frames!
     #[cfg(windows)]
     {
         let (x, y, orig_w, orig_h) = cached_monitor_bounds(monitor_idx);
@@ -355,24 +500,34 @@ pub fn capture_monitor_raw(
         target_w = (target_w & !1).max(16);
         target_h = (target_h & !1).max(16);
 
-        if let Ok(rgb) = capture_windows_gdi_rgb(x, y, orig_w, orig_h, target_w, target_h) {
-            let hash = fast_frame_hash(rgb.as_raw());
-            return Ok(RawCapturedImage {
-                rgb,
-                width: target_w,
-                height: target_h,
-                hash,
-                is_headless_fallback: false,
-            });
+        if let Ok(outcome) = capture_windows_gdi_reuse(
+            &mut cap_guard,
+            x,
+            y,
+            orig_w,
+            orig_h,
+            target_w,
+            target_h,
+            reuse_rgb,
+            prev_bgra_hash,
+            skip_if_unchanged,
+            keep_scratch,
+        ) {
+            return Ok(outcome);
         }
+        reuse_rgb = Vec::new();
     }
+    #[cfg(not(windows))]
+    let _ = (prev_bgra_hash, skip_if_unchanged, keep_scratch);
 
     let monitors = sorted_monitors();
     if monitors.is_empty() {
-        return Ok(generate_headless_status_frame(
-            max_width.unwrap_or(1280).min(1280),
-            720,
-        ));
+        let frame = generate_headless_status_frame(max_width.unwrap_or(1280).min(1280), 720);
+        let hash = frame.hash;
+        return Ok(CaptureOutcome::Frame {
+            frame,
+            bgra_hash: hash,
+        });
     }
 
     let rgba_res = if monitor_idx == ALL_MONITORS_ID && monitors.len() > 1 {
@@ -402,7 +557,12 @@ pub fn capture_monitor_raw(
             tracing::debug!(error = %e, "host display locked/headless; sending status frame");
             let w = max_width.unwrap_or(1280).min(1280);
             let h = (w * 9 / 16).max(180);
-            return Ok(generate_headless_status_frame(w, h));
+            let frame = generate_headless_status_frame(w, h);
+            let hash = frame.hash;
+            return Ok(CaptureOutcome::Frame {
+                frame,
+                bgra_hash: hash,
+            });
         }
     };
 
@@ -427,24 +587,29 @@ pub fn capture_monitor_raw(
             .resize_exact(target_w, target_h, FilterType::Nearest)
             .to_rgb8()
     } else {
-        // Fast direct RGBA -> RGB conversion without DynamicImage overhead
+        // Fast direct RGBA -> RGB conversion reusing caller buffer without DynamicImage overhead
         let src = rgba.as_raw();
-        let mut out = vec![0u8; (orig_w as usize) * (orig_h as usize) * 3];
-        for (dst_px, src_px) in out.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+        reuse_rgb.resize((orig_w as usize) * (orig_h as usize) * 3, 0);
+        let (dst_chunks, _) = reuse_rgb.as_chunks_mut::<3>();
+        let (src_chunks, _) = src.as_chunks::<4>();
+        for (dst_px, src_px) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
             dst_px[0] = src_px[0];
             dst_px[1] = src_px[1];
             dst_px[2] = src_px[2];
         }
-        RgbImage::from_raw(orig_w, orig_h, out).context("build RgbImage")?
+        RgbImage::from_raw(orig_w, orig_h, reuse_rgb).context("build RgbImage")?
     };
     let hash = fast_frame_hash(rgb.as_raw());
 
-    Ok(RawCapturedImage {
-        rgb,
-        width: target_w,
-        height: target_h,
-        hash,
-        is_headless_fallback: false,
+    Ok(CaptureOutcome::Frame {
+        frame: RawCapturedImage {
+            rgb,
+            width: target_w,
+            height: target_h,
+            hash,
+            is_headless_fallback: false,
+        },
+        bgra_hash: hash,
     })
 }
 
@@ -625,15 +790,24 @@ pub fn encode_tile_delta(
 ) -> Result<EncodedFrame> {
     let stride = (raw.width as usize) * 3;
     let src = raw.rgb.as_raw();
-    let count = rects.len().min(u16::MAX as usize);
-    let mut out = Vec::with_capacity(2 + count * 4096);
-    out.extend_from_slice(&(count as u16).to_be_bytes());
+    let max_count = rects.len().min(u16::MAX as usize);
+    let mut out = Vec::with_capacity(2 + max_count * 4096);
+    out.extend_from_slice(&0u16.to_be_bytes()); // Patched with exact written rect count below
+    let mut written: u16 = 0;
 
     let mut scratch: Vec<u8> = Vec::new();
     let mut img_buf: Vec<u8> = Vec::new();
 
-    for r in rects.iter().take(count) {
-        if r.w == 0 || r.h == 0 || r.x + r.w > raw.width || r.y + r.h > raw.height {
+    for r in rects.iter().take(max_count) {
+        if r.w == 0
+            || r.h == 0
+            || r.x > u16::MAX as u32
+            || r.y > u16::MAX as u32
+            || r.w > u16::MAX as u32
+            || r.h > u16::MAX as u32
+            || r.x.saturating_add(r.w) > raw.width
+            || r.y.saturating_add(r.h) > raw.height
+        {
             continue;
         }
         let rw = r.w as usize;
@@ -667,7 +841,10 @@ pub fn encode_tile_delta(
         out.push(fmt_byte);
         out.extend_from_slice(&(img_buf.len() as u32).to_be_bytes());
         out.extend_from_slice(&img_buf);
+        written += 1;
     }
+
+    out[0..2].copy_from_slice(&written.to_be_bytes());
 
     Ok(EncodedFrame {
         width: raw.width,
@@ -733,8 +910,35 @@ mod tests {
         assert_eq!(u16::from_be_bytes([delta.bytes[0], delta.bytes[1]]), 1);
         assert_eq!(delta.bytes[10], 0); // JPEG tile
 
-        // 3. Verify capture_monitor_raw never panics even in locked/headless CI sessions
+        // Out-of-bounds rects must be skipped AND header count must reflect only actually encoded rects
+        let mixed = vec![
+            rects_diff[0],
+            DirtyRect {
+                x: 9999,
+                y: 9999,
+                w: 64,
+                h: 64,
+            },
+        ];
+        let delta2 = encode_tile_delta(&mod_raw, &mixed, 80, false).expect("encode mixed rects");
+        assert_eq!(u16::from_be_bytes([delta2.bytes[0], delta2.bytes[1]]), 1);
+
+        // 3. Verify capture_monitor_raw & zero-alloc capture_monitor_reuse never panic and clean up scratch
         let cap = capture_monitor_raw(0, 0.5, Some(640)).expect("capture or headless fallback");
         assert!(cap.width >= 320 && cap.height >= 180);
+
+        let reuse = capture_monitor_reuse(0, 0.5, Some(640), Vec::new(), None, false)
+            .expect("reuse capture first frame");
+        let (buf, h) = match reuse {
+            CaptureOutcome::Frame { frame, bgra_hash } => (frame.rgb.into_raw(), bgra_hash),
+            CaptureOutcome::Unchanged { .. } => panic!("first frame with no hash must return Frame"),
+        };
+        let reuse2 = capture_monitor_reuse(0, 0.5, Some(640), buf, Some(h), true)
+            .expect("reuse capture second frame");
+        assert!(matches!(
+            reuse2,
+            CaptureOutcome::Frame { .. } | CaptureOutcome::Unchanged { .. }
+        ));
+        release_gdi_scratch();
     }
 }

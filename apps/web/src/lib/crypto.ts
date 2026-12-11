@@ -69,7 +69,16 @@ export class ClientEphemeralKeyPair {
 
   deriveSession(hostEphPubB64: string, sessionId: string): BrowserSessionCipher {
     const hostPub = fromBase64(hostEphPubB64);
+    if (hostPub.length !== 32) {
+      this.secret.fill(0);
+      throw new Error('Invalid host X25519 public key length');
+    }
     const shared = x25519.getSharedSecret(this.secret, hostPub);
+    if (shared.every((b) => b === 0)) {
+      this.secret.fill(0);
+      shared.fill(0);
+      throw new Error('Rejected low-order non-contributory X25519 public key');
+    }
     const salt = encoder.encode(`kestrel-session-v1:${sessionId}`);
     const c2hKey = hkdf(sha256, shared, salt, encoder.encode('kestrel-c2h-aes256gcm'), 32);
     const h2cKey = hkdf(sha256, shared, salt, encoder.encode('kestrel-h2c-aes256gcm'), 32);
@@ -93,15 +102,21 @@ export class BrowserSessionCipher {
   private readonly sessionIdBytes: Uint8Array;
   private readonly sendKey: Uint8Array;
   private readonly recvKey: Uint8Array;
+  private readonly aadCache = new Map<number, Uint8Array<ArrayBuffer>>();
+  private readonly sendNonce = new Uint8Array(new ArrayBuffer(12));
+  private readonly sendNonceView: DataView;
   private subtleRecvKey: CryptoKey | null = null;
   private sendSeq = 0n;
   private lastRecvSeq = 0n;
+  private decryptChain: Promise<void> = Promise.resolve();
   private destroyed = false;
 
   constructor(sessionId: string, c2hKey: Uint8Array, h2cKey: Uint8Array) {
     this.sessionIdBytes = encoder.encode(sessionId);
     this.sendKey = c2hKey; // Client -> Host (dir 0x01)
     this.recvKey = h2cKey; // Host -> Client (dir 0x02)
+    this.sendNonce[0] = 0x01;
+    this.sendNonceView = new DataView(this.sendNonce.buffer);
 
     if (typeof globalThis !== 'undefined' && globalThis.crypto?.subtle) {
       const keyCopy = new Uint8Array(h2cKey.length);
@@ -129,32 +144,31 @@ export class BrowserSessionCipher {
   }
 
   private buildAad(channel: number): Uint8Array<ArrayBuffer> {
-    const aad = new Uint8Array(new ArrayBuffer(this.sessionIdBytes.length + 1));
-    aad.set(this.sessionIdBytes, 0);
-    aad[this.sessionIdBytes.length] = channel & 0xff;
+    const ch = channel & 0xff;
+    let aad = this.aadCache.get(ch);
+    if (!aad) {
+      aad = new Uint8Array(new ArrayBuffer(this.sessionIdBytes.length + 1));
+      aad.set(this.sessionIdBytes, 0);
+      aad[this.sessionIdBytes.length] = ch;
+      this.aadCache.set(ch, aad);
+    }
     return aad;
   }
 
   encryptJson(channel: number, obj: unknown): { seq: number; ciphertext_b64: string } {
     this.sendSeq += 1n;
     const seq = this.sendSeq;
-    const nonce = this.buildNonce(0x01, seq);
+    this.sendNonceView.setBigUint64(4, seq, false);
     const aad = this.buildAad(channel);
     const pt = encoder.encode(JSON.stringify(obj));
-    const ct = gcm(this.sendKey, nonce, aad).encrypt(pt);
+    const ct = gcm(this.sendKey, this.sendNonce, aad).encrypt(pt);
     return { seq: Number(seq), ciphertext_b64: toBase64(ct) };
   }
 
-  private reserveRecvSeq(seqNum: number): bigint {
-    const seq = BigInt(seqNum);
-    if (seq <= 0n || seq <= this.lastRecvSeq) {
-      throw new Error(`E2EE replay detected: seq=${seqNum} <= last=${this.lastRecvSeq}`);
-    }
-    this.lastRecvSeq = seq;
-    return seq;
-  }
-
   decryptBytes(channel: number, seqNum: number, ciphertext: Uint8Array): Uint8Array<ArrayBuffer> {
+    if (this.destroyed) {
+      throw new Error('Session cipher destroyed');
+    }
     const seq = BigInt(seqNum);
     if (seq <= 0n || seq <= this.lastRecvSeq) {
       throw new Error(`E2EE replay detected: seq=${seqNum} <= last=${this.lastRecvSeq}`);
@@ -169,33 +183,58 @@ export class BrowserSessionCipher {
   }
 
   /**
-   * Hardware-accelerated async AES-256-GCM decryption for high-bandwidth binary video/audio frames.
-   * Validates & advances monotonic sequence number synchronously before awaiting WebCrypto so
-   * replay protection stays strictly ordered even with concurrent frames.
+   * Hardware-accelerated async AES-256-GCM decryption serialized on a strict FIFO promise queue.
+   * Guarantees frames complete in exact WebSocket arrival order (preventing P-frames/deltas from
+   * overtaking keyframes) and advances `lastRecvSeq` ONLY AFTER AES-GCM tag verification succeeds
+   * (so a tampered/forged high sequence number can never poison the session).
    */
-  async decryptBytesAsync(
+  decryptBytesAsync(
     channel: number,
     seqNum: number,
     ciphertext: Uint8Array<ArrayBuffer>
   ): Promise<Uint8Array<ArrayBuffer>> {
-    const subtleKey = this.subtleRecvKey;
-    if (subtleKey && typeof globalThis !== 'undefined' && globalThis.crypto?.subtle) {
-      const seq = this.reserveRecvSeq(seqNum);
-      const nonce = this.buildNonce(0x02, seq);
-      const aad = this.buildAad(channel);
-      const plainBuf = await globalThis.crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: nonce, additionalData: aad },
-        subtleKey,
-        ciphertext
-      );
-      return new Uint8Array(plainBuf);
-    }
-    return this.decryptBytes(channel, seqNum, ciphertext);
+    const run = async (): Promise<Uint8Array<ArrayBuffer>> => {
+      if (this.destroyed) {
+        throw new Error('Session cipher destroyed');
+      }
+      const seq = BigInt(seqNum);
+      if (seq <= 0n || seq <= this.lastRecvSeq) {
+        throw new Error(`E2EE replay detected: seq=${seqNum} <= last=${this.lastRecvSeq}`);
+      }
+      const subtleKey = this.subtleRecvKey;
+      if (subtleKey && typeof globalThis !== 'undefined' && globalThis.crypto?.subtle) {
+        const nonce = this.buildNonce(0x02, seq);
+        const aad = this.buildAad(channel);
+        const plainBuf = await globalThis.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: nonce, additionalData: aad },
+          subtleKey,
+          ciphertext
+        );
+        if (this.destroyed) {
+          throw new Error('Session cipher destroyed');
+        }
+        this.lastRecvSeq = seq;
+        return new Uint8Array(plainBuf);
+      }
+      return this.decryptBytes(channel, seqNum, ciphertext);
+    };
+    const next = this.decryptChain.then(run, run);
+    this.decryptChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
   }
 
   decryptJson<T>(channel: number, seqNum: number, ciphertextB64: string): T {
     const ct = fromBase64(ciphertextB64);
     const pt = this.decryptBytes(channel, seqNum, ct);
+    return JSON.parse(decoder.decode(pt)) as T;
+  }
+
+  async decryptJsonAsync<T>(channel: number, seqNum: number, ciphertextB64: string): Promise<T> {
+    const ct = fromBase64(ciphertextB64);
+    const pt = await this.decryptBytesAsync(channel, seqNum, ct);
     return JSON.parse(decoder.decode(pt)) as T;
   }
 

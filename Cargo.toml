@@ -37,8 +37,17 @@ sha2 = "0.10"
 argon2 = "0.5"
 
 [profile.release]
-opt-level = "z"
+opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Full SIMD auto-vectorization on pixel capture/encode and E2EE crypto hot loops
+# while keeping UI/HTTP/server binaries ultra-compact.
+[profile.release.package]
+kestrel-agent = { opt-level = 3 }
+kestrel-crypto = { opt-level = 3 }
+aes-gcm = { opt-level = 3 }
+blake3 = { opt-level = 3 }
+image = { opt-level = 3 }

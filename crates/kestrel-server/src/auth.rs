@@ -7,9 +7,12 @@ use dashmap::DashMap;
 use kestrel_crypto::constant_time_str_eq;
 use rand::Rng;
 use serde::Serialize;
+use std::sync::Arc;
+use tokio::sync::watch;
 
 const MAX_QR_CHALLENGES: usize = 256;
 const MAX_RATE_ENTRIES: usize = 4096;
+const MAX_AUTH_SESSIONS: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct AuthSession {
@@ -21,6 +24,7 @@ pub struct AuthSession {
     pub user_agent: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    pub revoked_tx: Arc<watch::Sender<bool>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +54,7 @@ pub struct QrLoginChallenge {
 struct RateBucket {
     count: u32,
     window_start: DateTime<Utc>,
+    window_secs: i64,
 }
 
 pub struct AuthManager {
@@ -105,21 +110,35 @@ impl AuthManager {
     pub fn check_rate_limit(&self, key: &str, max_hits: u32, window_secs: i64) -> bool {
         let now = Utc::now();
         let window = Duration::seconds(window_secs);
-        if self.rate_limits.len() >= MAX_RATE_ENTRIES {
+        if self.rate_limits.len() >= MAX_RATE_ENTRIES && !self.rate_limits.contains_key(key) {
             let stale: Vec<String> = self
                 .rate_limits
                 .iter()
-                .filter(|e| now - e.value().window_start > window)
+                .filter(|e| now - e.value().window_start > Duration::seconds(e.value().window_secs))
                 .map(|e| e.key().clone())
                 .collect();
             for k in stale {
                 self.rate_limits.remove(&k);
             }
+            // Still at capacity under unique-key flood: evict oldest 10% to keep RAM strictly bounded
+            if self.rate_limits.len() >= MAX_RATE_ENTRIES {
+                let mut entries: Vec<(String, DateTime<Utc>)> = self
+                    .rate_limits
+                    .iter()
+                    .map(|e| (e.key().clone(), e.value().window_start))
+                    .collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                for (k, _) in entries.into_iter().take(MAX_RATE_ENTRIES / 10) {
+                    self.rate_limits.remove(&k);
+                }
+            }
         }
         let mut entry = self.rate_limits.entry(key.to_string()).or_insert(RateBucket {
             count: 0,
             window_start: now,
+            window_secs,
         });
+        entry.window_secs = window_secs;
         if now - entry.window_start > window {
             entry.count = 1;
             entry.window_start = now;
@@ -155,14 +174,40 @@ impl AuthManager {
         ip: String,
         user_agent: String,
     ) -> AuthSession {
+        let now = Utc::now();
+        // Prune expired sessions and cap active sessions to prevent unbounded RAM growth
+        let expired: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|e| e.value().expires_at < now)
+            .map(|e| e.key().clone())
+            .collect();
+        for k in expired {
+            if let Some((_, sess)) = self.sessions.remove(&k) {
+                let _ = sess.revoked_tx.send(true);
+            }
+        }
+        if self.sessions.len() >= MAX_AUTH_SESSIONS {
+            let mut oldest: Vec<(String, DateTime<Utc>)> = self
+                .sessions
+                .iter()
+                .map(|e| (e.key().clone(), e.value().created_at))
+                .collect();
+            oldest.sort_by_key(|(_, ts)| *ts);
+            for (k, _) in oldest.into_iter().take(self.sessions.len() - MAX_AUTH_SESSIONS + 1) {
+                if let Some((_, sess)) = self.sessions.remove(&k) {
+                    let _ = sess.revoked_tx.send(true);
+                }
+            }
+        }
         let token = Self::random_token(32);
         let session_id = format!("sid_{}", Self::random_token(8));
-        let now = Utc::now();
         let ttl = if ephemeral {
             Duration::minutes(30)
         } else {
             Duration::hours(24)
         };
+        let (revoked_tx, _) = watch::channel(false);
         let session = AuthSession {
             session_id,
             token: token.clone(),
@@ -172,6 +217,7 @@ impl AuthManager {
             user_agent,
             created_at: now,
             expires_at: now + ttl,
+            revoked_tx: Arc::new(revoked_tx),
         };
         self.sessions.insert(token, session.clone());
         session
@@ -181,14 +227,18 @@ impl AuthManager {
         let entry = self.sessions.get(token)?;
         if entry.expires_at < Utc::now() {
             drop(entry);
-            self.sessions.remove(token);
+            if let Some((_, sess)) = self.sessions.remove(token) {
+                let _ = sess.revoked_tx.send(true);
+            }
             return None;
         }
         Some(entry.clone())
     }
 
     pub fn revoke_token(&self, token: &str) {
-        self.sessions.remove(token);
+        if let Some((_, sess)) = self.sessions.remove(token) {
+            let _ = sess.revoked_tx.send(true);
+        }
     }
 
     pub fn list_sessions(&self, username: &str, current_token: Option<&str>) -> Vec<AuthSessionView> {
@@ -216,7 +266,9 @@ impl AuthManager {
             }
         }
         for k in expired_keys {
-            self.sessions.remove(&k);
+            if let Some((_, sess)) = self.sessions.remove(&k) {
+                let _ = sess.revoked_tx.send(true);
+            }
         }
         views.sort_by(|a, b| {
             b.is_current
@@ -233,11 +285,12 @@ impl AuthManager {
             .find(|e| e.value().username == username && e.value().session_id == session_id)
             .map(|e| e.key().clone());
         if let Some(tok) = target {
-            self.sessions.remove(&tok);
-            true
-        } else {
-            false
+            if let Some((_, sess)) = self.sessions.remove(&tok) {
+                let _ = sess.revoked_tx.send(true);
+                return true;
+            }
         }
+        false
     }
 
     pub fn revoke_other_sessions(&self, username: &str, keep_token: Option<&str>) -> usize {
@@ -250,9 +303,12 @@ impl AuthManager {
             })
             .map(|e| e.key().clone())
             .collect();
-        let count = keys.len();
+        let mut count = 0;
         for k in keys {
-            self.sessions.remove(&k);
+            if let Some((_, sess)) = self.sessions.remove(&k) {
+                let _ = sess.revoked_tx.send(true);
+                count += 1;
+            }
         }
         count
     }
@@ -310,15 +366,15 @@ impl AuthManager {
         Ok(())
     }
 
-    /// Poll a QR challenge from the public browser. Consumes the token once delivered.
+    /// Poll a QR challenge from the public browser. Atomically consumes the token once delivered.
     pub fn poll_qr_challenge(
         &self,
         challenge_id: &str,
         poll_secret: &str,
     ) -> Result<Option<(String, String)>, String> {
-        let entry = self
+        let mut entry = self
             .qr_challenges
-            .get(challenge_id)
+            .get_mut(challenge_id)
             .ok_or_else(|| "expired".to_string())?;
         if !constant_time_str_eq(&entry.poll_secret, poll_secret) {
             return Err("forbidden".into());
@@ -328,11 +384,45 @@ impl AuthManager {
             self.qr_challenges.remove(challenge_id);
             return Err("expired".into());
         }
-        if let (Some(tok), Some(user)) = (entry.approved_token.clone(), entry.approved_by.clone()) {
+        if entry.approved_token.is_some() {
+            let tok = entry.approved_token.take();
+            let user = entry.approved_by.take();
             drop(entry);
             self.qr_challenges.remove(challenge_id);
-            return Ok(Some((tok, user)));
+            if let (Some(t), Some(u)) = (tok, user) {
+                return Ok(Some((t, u)));
+            }
+            return Err("expired".into());
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_poll_consumes_token_atomically_once_and_revoke_signals_watchers() {
+        let mgr = AuthManager::new();
+        let ch = mgr
+            .create_qr_challenge("192.0.2.10".into(), "TestBrowser".into())
+            .expect("create qr");
+        mgr.approve_qr_challenge(&ch.challenge_id, "admin").expect("approve");
+        let first = mgr
+            .poll_qr_challenge(&ch.challenge_id, &ch.poll_secret)
+            .expect("first poll");
+        assert!(first.is_some());
+        let (tok, _) = first.unwrap();
+        // Second poll must fail (never hand out token twice)
+        assert!(mgr.poll_qr_challenge(&ch.challenge_id, &ch.poll_secret).is_err());
+
+        // Active session watcher is signaled immediately on revoke
+        let sess = mgr.validate_token(&tok).expect("valid token");
+        let rx = sess.revoked_tx.subscribe();
+        assert!(!*rx.borrow());
+        assert!(mgr.revoke_session_by_id("admin", &sess.session_id));
+        assert!(*rx.borrow());
+        assert!(mgr.validate_token(&tok).is_none());
     }
 }

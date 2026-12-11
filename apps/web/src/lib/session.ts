@@ -1,4 +1,4 @@
-import { getAuthToken } from './api';
+import { api, getAuthToken } from './api';
 import {
   blake3Hex,
   BrowserSessionCipher,
@@ -16,6 +16,8 @@ import {
   MonitorInfo,
 } from './types';
 
+const sidDecoder = new TextDecoder();
+
 export interface SessionCallbacks {
   onAccepted: (info: { grantedCaps: Capabilities; monitors: MonitorInfo[] }) => void;
   onPayload: (channel: number, payload: E2eePayload) => void;
@@ -32,6 +34,8 @@ export class E2eeRemoteSession {
   private pingTimer: number | null = null;
   private pingSentAt = 0;
   private lastVideoFrameId = 0;
+  private closed = false;
+  private terminalNotified = false;
 
   constructor(
     private readonly device: DeviceSummary,
@@ -44,17 +48,33 @@ export class E2eeRemoteSession {
   }
 
   connect(): void {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const token = getAuthToken();
-    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-    const wsUrl = `${proto}//${window.location.host}/ws/client${qs}`;
+    void this.connectInternal();
+  }
 
+  private async connectInternal(): Promise<void> {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    let qs = '';
+    try {
+      // Request a single-use 60s WS ticket so the vault bearer token never appears in proxy URL logs
+      const { ticket } = await api.createWsTicket();
+      qs = `?ticket=${encodeURIComponent(ticket)}`;
+    } catch {
+      const token = getAuthToken();
+      qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    }
+    if (this.closed) return;
+
+    const wsUrl = `${proto}//${window.location.host}/ws/client${qs}`;
     const ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
     this.eph = new ClientEphemeralKeyPair();
 
     ws.onopen = () => {
+      if (this.closed) {
+        ws.close();
+        return;
+      }
       ws.send(
         JSON.stringify({
           type: 'session_request',
@@ -76,7 +96,7 @@ export class E2eeRemoteSession {
 
     ws.onmessage = (ev) => {
       try {
-        // Fast-path: Raw Binary E2EE Video/Audio Frame (hardware WebCrypto AES-256-GCM, zero Base64, zero JSON!)
+        // Fast-path: Raw Binary E2EE Video/Audio Frame (FIFO WebCrypto AES-256-GCM, zero Base64, zero JSON!)
         if (ev.data instanceof ArrayBuffer) {
           const cipher = this.cipher;
           if (!cipher) return;
@@ -85,6 +105,8 @@ export class E2eeRemoteSession {
           const sidLen = buf[1];
           const hdrEnd = 2 + sidLen + 1 + 8;
           if (buf.length <= hdrEnd) return;
+          const frameSid = sidDecoder.decode(buf.subarray(2, 2 + sidLen));
+          if (frameSid !== this.sessionId) return;
           const channel = buf[2 + sidLen];
           const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
           const seq = Number(view.getBigUint64(3 + sidLen, false));
@@ -144,6 +166,7 @@ export class E2eeRemoteSession {
             })
             .catch((e) => {
               if (this.cipher === cipher) {
+                this.terminalNotified = true;
                 this.callbacks.onError(e instanceof Error ? e.message : 'E2EE decryption error');
               }
             });
@@ -161,6 +184,7 @@ export class E2eeRemoteSession {
               msg.host_identity_pub_b64 !== this.device.public_key_b64 ||
               derivedId !== this.device.device_id
             ) {
+              this.terminalNotified = true;
               this.callbacks.onError(
                 'SECURITY ALERT: Host Ed25519 identity key does not match device_id! Aborting session.'
               );
@@ -174,6 +198,7 @@ export class E2eeRemoteSession {
                 const pinned: Record<string, string> = raw ? JSON.parse(raw) : {};
                 const prev = pinned[this.device.device_id];
                 if (prev && prev !== msg.host_identity_pub_b64) {
+                  this.terminalNotified = true;
                   this.callbacks.onError(
                     'SECURITY ALERT: Host Ed25519 key CHANGED since last verified session (possible relay MITM)! Aborting.'
                   );
@@ -200,6 +225,7 @@ export class E2eeRemoteSession {
               msg.transcript_sig_b64
             );
             if (!ok) {
+              this.terminalNotified = true;
               this.callbacks.onError('SECURITY ALERT: Invalid host handshake signature! Aborting session.');
               this.close('invalid_signature');
               return;
@@ -213,21 +239,31 @@ export class E2eeRemoteSession {
             break;
           }
           case 'session_reject': {
+            this.terminalNotified = true;
             this.callbacks.onError(msg.reason || 'Host rejected session');
             this.cleanup();
             break;
           }
           case 'relay_ciphertext': {
-            if (!this.cipher) return;
-            const payload = this.cipher.decryptJson<E2eePayload>(
-              msg.channel,
-              msg.seq,
-              msg.ciphertext_b64
-            );
-            this.callbacks.onPayload(msg.channel, payload);
+            const cipher = this.cipher;
+            if (!cipher || msg.session_id !== this.sessionId) return;
+            cipher
+              .decryptJsonAsync<E2eePayload>(msg.channel, msg.seq, msg.ciphertext_b64)
+              .then((payload) => {
+                if (this.cipher === cipher) {
+                  this.callbacks.onPayload(msg.channel, payload);
+                }
+              })
+              .catch((e) => {
+                if (this.cipher === cipher) {
+                  this.terminalNotified = true;
+                  this.callbacks.onError(e instanceof Error ? e.message : 'E2EE decryption error');
+                }
+              });
             break;
           }
           case 'session_close': {
+            this.terminalNotified = true;
             this.callbacks.onClosed(msg.reason || 'Session closed');
             this.cleanup();
             break;
@@ -239,21 +275,31 @@ export class E2eeRemoteSession {
             break;
           }
           case 'error': {
+            this.terminalNotified = true;
             this.callbacks.onError(msg.message || 'Server error');
             break;
           }
         }
       } catch (e) {
+        this.terminalNotified = true;
         this.callbacks.onError(e instanceof Error ? e.message : 'E2EE decryption error');
       }
     };
 
     ws.onerror = () => {
-      this.callbacks.onError('WebSocket transport error');
+      if (!this.closed && !this.terminalNotified) {
+        this.terminalNotified = true;
+        this.callbacks.onError('WebSocket transport error');
+      }
     };
 
     ws.onclose = () => {
+      const shouldNotify = !this.closed && !this.terminalNotified;
       this.cleanup();
+      if (shouldNotify) {
+        this.terminalNotified = true;
+        this.callbacks.onClosed('Connection closed unexpectedly');
+      }
     };
   }
 
@@ -280,15 +326,21 @@ export class E2eeRemoteSession {
   }
 
   close(reason = 'controller_disconnect'): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(
-        JSON.stringify({
-          type: 'session_close',
-          session_id: this.sessionId,
-          reason,
-        })
-      );
-      this.ws.close();
+    this.closed = true;
+    this.terminalNotified = true;
+    if (this.ws) {
+      if (this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(
+          JSON.stringify({
+            type: 'session_close',
+            session_id: this.sessionId,
+            reason,
+          })
+        );
+        this.ws.close();
+      } else if (this.ws.readyState === WebSocket.CONNECTING) {
+        this.ws.close();
+      }
     }
     this.cleanup();
   }

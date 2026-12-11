@@ -204,6 +204,10 @@ $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | 
 pub fn collect_full_report() -> FullDiagnosticsReport {
     let mut sys = System::new_all();
     sys.refresh_all();
+    // Brief delta sample so sysinfo reports real CPU & per-process CPU percentages instead of 0.0%
+    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    sys.refresh_cpu_usage();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
     let cpus = sys.cpus();
     let cpu_brand = cpus
@@ -260,7 +264,7 @@ pub fn collect_full_report() -> FullDiagnosticsReport {
             cpu_percent: (p.cpu_usage() * 10.0).round() / 10.0,
         })
         .collect();
-    procs.sort_by(|a, b| b.memory_mb.cmp(&a.memory_mb));
+    procs.sort_by_key(|a| std::cmp::Reverse(a.memory_mb));
     procs.truncate(25);
 
     FullDiagnosticsReport {
@@ -289,6 +293,9 @@ pub fn collect_full_report() -> FullDiagnosticsReport {
 pub fn kill_process_by_pid(pid: u32) -> (bool, String) {
     if pid <= 4 {
         return (false, "Refusing to terminate protected system PID".into());
+    }
+    if pid == std::process::id() {
+        return (false, "Refusing to terminate Kestrel Host Agent itself".into());
     }
     let mut sys = System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
@@ -330,11 +337,13 @@ pub fn run_maintenance_command(cmd_name: &str) -> (bool, String) {
         "open_device_manager" => {
             #[cfg(target_os = "windows")]
             {
+                use std::os::windows::process::CommandExt;
                 let ok = Command::new("cmd")
+                    .creation_flags(0x0800_0000)
                     .args(["/C", "start", "devmgmt.msc"])
                     .spawn()
                     .is_ok();
-                return (ok, if ok { "Opened Device Manager".into() } else { "Failed to launch devmgmt.msc".into() });
+                (ok, if ok { "Opened Device Manager".into() } else { "Failed to launch devmgmt.msc".into() })
             }
             #[cfg(not(target_os = "windows"))]
             (false, "Device Manager is Windows-only".into())
@@ -343,14 +352,21 @@ pub fn run_maintenance_command(cmd_name: &str) -> (bool, String) {
             #[cfg(target_os = "windows")]
             {
                 let ok = Command::new("msinfo32.exe").spawn().is_ok();
-                return (ok, if ok { "Opened System Information (msinfo32)".into() } else { "Failed to launch msinfo32".into() });
+                (ok, if ok { "Opened System Information (msinfo32)".into() } else { "Failed to launch msinfo32".into() })
             }
             #[cfg(not(target_os = "windows"))]
             (false, "msinfo32 is Windows-only".into())
         }
         "reboot" => {
             #[cfg(target_os = "windows")]
-            let ok = Command::new("shutdown").args(["/r", "/t", "5"]).spawn().is_ok();
+            let ok = {
+                use std::os::windows::process::CommandExt;
+                Command::new("shutdown")
+                    .creation_flags(0x0800_0000)
+                    .args(["/r", "/t", "5"])
+                    .spawn()
+                    .is_ok()
+            };
             #[cfg(not(target_os = "windows"))]
             let ok = Command::new("shutdown").args(["-r", "+0"]).spawn().is_ok();
             (ok, if ok { "System reboot scheduled in 5s".into() } else { "Reboot failed (insufficient privileges)".into() })

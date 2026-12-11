@@ -6,7 +6,7 @@ mod totp;
 
 use crate::auth::AuthManager;
 use crate::db::Database;
-use crate::state::{AppState, OutgoingWs};
+use crate::state::{AppState, OutgoingWs, WsTicketEntry};
 use axum::{
     body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade},
@@ -16,13 +16,14 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use kestrel_proto::{Capabilities, SignalMessage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use tokio::sync::watch;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::info;
 
@@ -212,6 +213,31 @@ fn is_valid_hex_token(t: &str) -> bool {
     t.len() >= 16 && t.len() <= 128 && t.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_valid_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_mac_bytes(mac_str: &str) -> Option<[u8; 6]> {
+    let parts: Vec<u8> = mac_str
+        .trim()
+        .split([':', '-'])
+        .filter(|s| !s.is_empty())
+        .map(|b| if b.len() == 2 { u8::from_str_radix(b, 16).ok() } else { None })
+        .collect::<Option<Vec<_>>>()?;
+    parts.try_into().ok()
+}
+
+fn sanitize_script_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(128)
+        .collect()
+}
+
 fn extract_user_agent(headers: &HeaderMap) -> String {
     headers
         .get("user-agent")
@@ -271,13 +297,21 @@ async fn hash_password_bounded(state: &AppState, password: String) -> Result<Str
         .map_err(|_| "hash task failed".to_string())?
 }
 
+struct ResolvedAuth {
+    username: String,
+    ephemeral: bool,
+    token: Option<String>,
+    revoked_rx: Option<watch::Receiver<bool>>,
+    expires_at: Option<DateTime<Utc>>,
+}
+
 fn resolve_auth_with_peer(
     state: &AppState,
     headers: &HeaderMap,
     query_token: Option<&str>,
     peer_ip: Option<IpAddr>,
     allow_proxy_header: bool,
-) -> Option<(String, bool, Option<String>)> {
+) -> Option<ResolvedAuth> {
     if allow_proxy_header {
         if let (Some(ref hdr), Some(ip)) = (&state.trust_proxy_header, peer_ip) {
             if state.trusted_proxies.contains(&ip) {
@@ -286,7 +320,13 @@ fn resolve_auth_with_peer(
                     if !trimmed.is_empty()
                         && state.db.get_user_hash(trimmed).ok().flatten().is_some()
                     {
-                        return Some((trimmed.to_string(), false, None));
+                        return Some(ResolvedAuth {
+                            username: trimmed.to_string(),
+                            ephemeral: false,
+                            token: None,
+                            revoked_rx: None,
+                            expires_at: None,
+                        });
                     }
                 }
             }
@@ -294,15 +334,22 @@ fn resolve_auth_with_peer(
     }
     let tok = extract_bearer(headers).or_else(|| query_token.map(|s| s.to_string()))?;
     let sess = state.auth.validate_token(&tok)?;
-    Some((sess.username, sess.ephemeral, Some(tok)))
+    Some(ResolvedAuth {
+        username: sess.username,
+        ephemeral: sess.ephemeral,
+        token: Some(tok),
+        revoked_rx: Some(sess.revoked_tx.subscribe()),
+        expires_at: Some(sess.expires_at),
+    })
 }
 
-fn resolve_auth(
+fn resolve_auth_req(
     state: &AppState,
     headers: &HeaderMap,
+    addr: SocketAddr,
     query_token: Option<&str>,
-) -> Option<(String, bool, Option<String>)> {
-    resolve_auth_with_peer(state, headers, query_token, None, false)
+) -> Option<ResolvedAuth> {
+    resolve_auth_with_peer(state, headers, query_token, Some(addr.ip()), true)
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -357,22 +404,22 @@ async fn api_auth_status(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let initialized = state.db.has_admin().unwrap_or(false);
-    let auth = resolve_auth_with_peer(&state, &headers, None, Some(addr.ip()), true);
+    let auth = resolve_auth_req(&state, &headers, addr, None);
     let pangolin = headers.contains_key("x-forwarded-for")
         || headers.contains_key("x-forwarded-proto")
         || state.public_base_url.is_some();
     let (authenticated, username, ephemeral, enroll_token, totp_enabled) = match auth {
-        Some((u, eph, _)) => {
+        Some(a) => {
             let has_totp = state
                 .db
-                .get_setting(&format!("totp:{}", u))
+                .get_setting(&format!("totp:{}", a.username))
                 .ok()
                 .flatten()
                 .is_some();
             (
                 true,
-                Some(u),
-                eph,
+                Some(a.username),
+                a.ephemeral,
                 Some(state.current_enroll_token()),
                 has_totp,
             )
@@ -507,37 +554,27 @@ async fn api_auth_login(
                 .into_response();
         }
         let now = Utc::now().timestamp().max(0) as u64;
-        let last_step: u64 = state
-            .db
-            .get_setting(&format!("totp_last_step:{}", uname))
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
         let matched = totp::verify_totp_step(&totp_secret, code, now);
-        match matched {
-            Some(step) if step > last_step => {
-                let _ = state
-                    .db
-                    .set_setting(&format!("totp_last_step:{}", uname), &step.to_string());
-            }
-            _ => {
-                let _ = state.db.append_audit(
-                    uname,
-                    "login_failed",
-                    None,
-                    Some(&ip),
-                    "Invalid or replayed 2FA authenticator code",
-                );
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({
-                        "error": "invalid or already used 2FA code",
-                        "totp_required": true
-                    })),
-                )
-                    .into_response();
-            }
+        let step_accepted = match matched {
+            Some(step) => state.db.try_advance_totp_step(uname, step).unwrap_or(false),
+            None => false,
+        };
+        if !step_accepted {
+            let _ = state.db.append_audit(
+                uname,
+                "login_failed",
+                None,
+                Some(&ip),
+                "Invalid or replayed 2FA authenticator code",
+            );
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "invalid or already used 2FA code",
+                    "totp_required": true
+                })),
+            )
+                .into_response();
         }
     }
 
@@ -573,10 +610,18 @@ async fn api_change_password(
     headers: HeaderMap,
     Json(req): Json<ChangePasswordReq>,
 ) -> Response {
-    let Some((user, _, tok)) = resolve_auth_with_peer(&state, &headers, None, Some(addr.ip()), true)
-    else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
+    let tok = auth.token;
+    if !state.auth.check_rate_limit(&format!("pw_op:{}", user), 10, 300) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "too many password attempts; wait 5 minutes" })),
+        )
+            .into_response();
+    }
     if req.new_password.len() < 8 {
         return (
             StatusCode::BAD_REQUEST,
@@ -617,10 +662,10 @@ async fn api_totp_setup(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth_with_peer(&state, &headers, None, Some(addr.ip()), true)
-    else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
     if state.db.get_setting(&format!("totp:{}", user)).ok().flatten().is_some() {
         return (
             StatusCode::CONFLICT,
@@ -644,10 +689,17 @@ async fn api_totp_enable(
     headers: HeaderMap,
     Json(req): Json<TotpEnableReq>,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth_with_peer(&state, &headers, None, Some(addr.ip()), true)
-    else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
+    if !state.auth.check_rate_limit(&format!("pw_op:{}", user), 10, 300) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "too many verification attempts; wait 5 minutes" })),
+        )
+            .into_response();
+    }
     if state.db.get_setting(&format!("totp:{}", user)).ok().flatten().is_some() {
         return (
             StatusCode::CONFLICT,
@@ -716,10 +768,17 @@ async fn api_totp_disable(
     headers: HeaderMap,
     Json(req): Json<TotpDisableReq>,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth_with_peer(&state, &headers, None, Some(addr.ip()), true)
-    else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
+    if !state.auth.check_rate_limit(&format!("pw_op:{}", user), 10, 300) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "too many password attempts; wait 5 minutes" })),
+        )
+            .into_response();
+    }
     let Ok(Some(hash)) = state.db.get_user_hash(&user) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -743,23 +802,28 @@ async fn api_totp_disable(
     Json(serde_json::json!({ "ok": true, "totp_enabled": false })).into_response()
 }
 
-async fn api_list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let Some((user, _, tok)) = resolve_auth(&state, &headers, None) else {
+async fn api_list_sessions(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let list = state.auth.list_sessions(&user, tok.as_deref());
+    let list = state.auth.list_sessions(&auth.username, auth.token.as_deref());
     Json(list).into_response()
 }
 
 async fn api_revoke_session(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let revoked = state.auth.revoke_session_by_id(&user, &session_id);
+    let revoked = state.auth.revoke_session_by_id(&auth.username, &session_id);
     Json(serde_json::json!({ "ok": true, "revoked": revoked })).into_response()
 }
 
@@ -768,13 +832,15 @@ async fn api_revoke_all_other_sessions(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let Some((user, _, tok)) = resolve_auth(&state, &headers, None) else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let revoked_count = state.auth.revoke_other_sessions(&user, tok.as_deref());
+    let revoked_count = state
+        .auth
+        .revoke_other_sessions(&auth.username, auth.token.as_deref());
     let ip = extract_client_ip(&state, &headers, addr);
     let _ = state.db.append_audit(
-        &user,
+        &auth.username,
         "sessions_revoked",
         None,
         Some(&ip),
@@ -783,14 +849,44 @@ async fn api_revoke_all_other_sessions(
     Json(serde_json::json!({ "ok": true, "revoked_count": revoked_count })).into_response()
 }
 
+async fn api_create_ws_ticket(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let now = Utc::now();
+    state.ws_tickets.retain(|_, v| v.expires_at > now);
+    if state.ws_tickets.len() >= 256 {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "Too many pending WebSocket tickets" })),
+        )
+            .into_response();
+    }
+    let ticket = AuthManager::random_token(16);
+    state.ws_tickets.insert(
+        ticket.clone(),
+        WsTicketEntry {
+            username: auth.username,
+            session_token: auth.token,
+            expires_at: now + Duration::seconds(60),
+        },
+    );
+    Json(serde_json::json!({ "ticket": ticket })).into_response()
+}
+
 async fn api_rotate_enroll_token(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
     let next = format!("ksl_enroll_{}", AuthManager::random_token(16));
     if state.db.set_setting("enroll_token", &next).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -807,8 +903,12 @@ async fn api_rotate_enroll_token(
     Json(serde_json::json!({ "enroll_token": next })).into_response()
 }
 
-async fn api_get_policies(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if resolve_auth(&state, &headers, None).is_none() {
+async fn api_get_policies(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if resolve_auth_req(&state, &headers, addr, None).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let policies: FleetPolicies = state
@@ -827,9 +927,10 @@ async fn api_put_policies(
     headers: HeaderMap,
     Json(policies): Json<FleetPolicies>,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
     let Ok(json) = serde_json::to_string(&policies) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -883,9 +984,10 @@ async fn api_qr_approve(
     headers: HeaderMap,
     Json(req): Json<QrApproveReq>,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
     let clean_id = req
         .challenge_id
         .trim()
@@ -933,8 +1035,12 @@ async fn api_qr_poll(
     }
 }
 
-async fn api_list_devices(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if resolve_auth(&state, &headers, None).is_none() {
+async fn api_list_devices(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if resolve_auth_req(&state, &headers, addr, None).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(state.list_device_summaries()).into_response()
@@ -942,17 +1048,25 @@ async fn api_list_devices(State(state): State<Arc<AppState>>, headers: HeaderMap
 
 async fn api_update_device_meta(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(device_id): Path<String>,
     Json(req): Json<DeviceMetaReq>,
 ) -> Response {
-    if resolve_auth(&state, &headers, None).is_none() {
+    if resolve_auth_req(&state, &headers, addr, None).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !is_valid_device_id(&device_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid device_id" })),
+        )
+            .into_response();
     }
     let clean_tags: Vec<String> = req
         .tags
         .into_iter()
-        .map(|t| t.trim().to_string())
+        .map(|t| t.trim().chars().take(32).collect::<String>())
         .filter(|t| !t.is_empty())
         .take(8)
         .collect();
@@ -979,11 +1093,12 @@ async fn api_delete_device(
     headers: HeaderMap,
     Path(device_id): Path<String>,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
     if let Some((_, agent)) = state.agents.remove(&device_id) {
-        let _ = agent.tx.send(OutgoingWs::Signal(SignalMessage::Error {
+        let _ = agent.tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
             message: "device revoked by admin".into(),
         }));
     }
@@ -995,11 +1110,11 @@ async fn api_delete_device(
         .collect();
     for sid in active_sids {
         if let Some((_, sess)) = state.sessions.remove(&sid) {
-            let _ = sess.client_tx.send(OutgoingWs::Signal(SignalMessage::SessionClose {
+            let _ = sess.client_tx.try_send(OutgoingWs::Signal(SignalMessage::SessionClose {
                 session_id: sid.clone(),
                 reason: "device revoked by admin".into(),
             }));
-            let _ = sess.agent_tx.send(OutgoingWs::Signal(SignalMessage::SessionClose {
+            let _ = sess.agent_tx.try_send(OutgoingWs::Signal(SignalMessage::SessionClose {
                 session_id: sid,
                 reason: "device revoked by admin".into(),
             }));
@@ -1024,15 +1139,23 @@ async fn api_wake_device(
     Path(device_id): Path<String>,
     Json(req): Json<WolReq>,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
     let mac = req.mac_address.trim().to_string();
-    let local_sent = send_wol_packet(&mac).is_ok();
+    let Some(mac_bytes) = parse_mac_bytes(&mac) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid MAC address format (expected AA:BB:CC:DD:EE:FF)" })),
+        )
+            .into_response();
+    };
+    let local_sent = send_wol_packet_bytes(&mac_bytes).is_ok();
     let mut relays_notified = 0usize;
     for entry in state.agents.iter() {
         if entry.key() != &device_id {
-            let _ = entry.value().tx.send(OutgoingWs::Signal(SignalMessage::WakeOnLan {
+            let _ = entry.value().tx.try_send(OutgoingWs::Signal(SignalMessage::WakeOnLan {
                 mac_address: mac.clone(),
             }));
             relays_notified += 1;
@@ -1054,18 +1177,10 @@ async fn api_wake_device(
     .into_response()
 }
 
-fn send_wol_packet(mac_str: &str) -> anyhow::Result<()> {
-    let parts: Vec<u8> = mac_str
-        .split([':', '-'])
-        .filter(|s| !s.is_empty())
-        .map(|b| u8::from_str_radix(b, 16))
-        .collect::<Result<Vec<_>, _>>()?;
-    if parts.len() != 6 {
-        anyhow::bail!("invalid MAC address");
-    }
+fn send_wol_packet_bytes(mac: &[u8; 6]) -> anyhow::Result<()> {
     let mut packet = [0xFFu8; 102];
     for i in 0..16 {
-        packet[6 + i * 6..12 + i * 6].copy_from_slice(&parts);
+        packet[6 + i * 6..12 + i * 6].copy_from_slice(mac);
     }
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.set_broadcast(true)?;
@@ -1079,9 +1194,10 @@ async fn api_create_support_link(
     headers: HeaderMap,
     Json(req): Json<CreateSupportLinkReq>,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
     let token = AuthManager::random_token(16);
     let mins = req.expires_in_mins.clamp(5, 60 * 24 * 7);
     let expires_at = (Utc::now() + Duration::minutes(mins)).to_rfc3339();
@@ -1117,8 +1233,12 @@ async fn api_create_support_link(
     }
 }
 
-async fn api_list_support_links(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if resolve_auth(&state, &headers, None).is_none() {
+async fn api_list_support_links(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if resolve_auth_req(&state, &headers, addr, None).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let links = state.db.list_support_links().unwrap_or_default();
@@ -1127,14 +1247,28 @@ async fn api_list_support_links(State(state): State<Arc<AppState>>, headers: Hea
 
 async fn api_delete_support_link(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
-    if resolve_auth(&state, &headers, None).is_none() {
+    if resolve_auth_req(&state, &headers, addr, None).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let deleted = state.db.delete_support_link(&token).unwrap_or(false);
     Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response()
+}
+
+fn is_support_link_usable(link: &crate::db::SupportLinkRecord) -> bool {
+    let unexpired = chrono::DateTime::parse_from_rfc3339(&link.expires_at)
+        .map(|dt| dt.with_timezone(&Utc) > Utc::now())
+        .unwrap_or(false);
+    if !unexpired {
+        return false;
+    }
+    if !link.allow_permanent && link.used_count > 0 {
+        return false;
+    }
+    true
 }
 
 async fn api_public_support_info(
@@ -1149,15 +1283,13 @@ async fn api_public_support_info(
         )
             .into_response();
     };
-    let expired = chrono::DateTime::parse_from_rfc3339(&link.expires_at)
-        .map(|dt| dt.with_timezone(&Utc) < Utc::now())
-        .unwrap_or(true);
-    if expired {
-        return (
-            StatusCode::GONE,
-            Json(serde_json::json!({ "error": "Support link has expired" })),
-        )
-            .into_response();
+    if !is_support_link_usable(&link) {
+        let msg = if !link.allow_permanent && link.used_count > 0 {
+            "One-time support link has already been used"
+        } else {
+            "Support link has expired"
+        };
+        return (StatusCode::GONE, Json(serde_json::json!({ "error": msg }))).into_response();
     }
     let base_url = resolve_public_base(&state, &headers);
     let ws_url = base_url
@@ -1193,6 +1325,29 @@ fn sha256_file(path: &std::path::Path) -> Option<(u64, String)> {
     let size = bytes.len() as u64;
     let hash = hex::encode(Sha256::digest(&bytes));
     Some((size, hash))
+}
+
+/// Stat-cached SHA-256 lookup so repeated `/api/downloads` and `/api/downloads/manifest.json`
+/// requests never re-read or re-hash ~100 MB of binaries on the Tokio runtime.
+fn sha256_file_cached(
+    cache: &dashmap::DashMap<PathBuf, (u64, std::time::SystemTime, String)>,
+    path: &std::path::Path,
+) -> Option<(u64, String)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let size = meta.len();
+    if size < 1024 {
+        cache.remove(path);
+        return None;
+    }
+    let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    if let Some(entry) = cache.get(path) {
+        if entry.0 == size && entry.1 == mtime {
+            return Some((size, entry.2.clone()));
+        }
+    }
+    let (actual_size, hash) = sha256_file(path)?;
+    cache.insert(path.to_path_buf(), (actual_size, mtime, hash.clone()));
+    Some((actual_size, hash))
 }
 
 fn read_bin_meta(db: &Database, filename: &str) -> Option<BinMeta> {
@@ -1287,8 +1442,9 @@ fn inspect_bin(
     state: &AppState,
     filename: &str,
 ) -> (bool, Option<u64>, Option<String>, Option<String>, bool) {
-    let bundled = sha256_file(&state.bundled_bin_dir.join(filename));
-    if let Some((size, hash)) = sha256_file(&state.bin_dir.join(filename)) {
+    let bundled = sha256_file_cached(&state.sha256_cache, &state.bundled_bin_dir.join(filename));
+    if let Some((size, hash)) = sha256_file_cached(&state.sha256_cache, &state.bin_dir.join(filename))
+    {
         let meta = read_bin_meta(&state.db, filename);
         let source = meta
             .as_ref()
@@ -1318,8 +1474,12 @@ fn inspect_bin(
     (false, None, None, None, false)
 }
 
-async fn api_list_downloads(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if resolve_auth(&state, &headers, None).is_none() {
+async fn api_list_downloads(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if resolve_auth_req(&state, &headers, addr, None).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let catalog: &[(&str, &str, &str, &str, &str)] = &[
@@ -1422,11 +1582,13 @@ async fn api_sync_bundled_bins(
     headers: HeaderMap,
     body: Option<Json<SyncBinsReq>>,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
     let force = body.map(|b| b.0.force).unwrap_or(true);
     let report = sync_bundled_bins(&state.bundled_bin_dir, &state.bin_dir, &state.db, force);
+    state.sha256_cache.clear();
     if report.installed + report.updated > 0 {
         let ip = extract_client_ip(&state, &headers, addr);
         let _ = state.db.append_audit(
@@ -1445,9 +1607,10 @@ async fn api_sync_bundled_bins(
 
 async fn api_create_download_ticket(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if resolve_auth(&state, &headers, None).is_none() {
+    if resolve_auth_req(&state, &headers, addr, None).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let now = Utc::now();
@@ -1486,6 +1649,7 @@ fn tagged_download_filename(actual_name: &str, tag: &str) -> String {
 
 async fn api_download_helper(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(filename): Path<String>,
     Query(q): Query<WsTokenQuery>,
@@ -1497,6 +1661,14 @@ async fn api_download_helper(
         + "/ws/agent";
 
     if filename == "manifest.json" {
+        let ip = extract_client_ip(&state, &headers, addr);
+        if !state.auth.check_rate_limit(&format!("manifest:{}", ip), 60, 60) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": "rate limit exceeded" })),
+            )
+                .into_response();
+        }
         let mut entries = serde_json::Map::new();
         for &bin in MANAGED_BINS {
             let (available, size_bytes, sha256, source, _) = inspect_bin(&state, bin);
@@ -1539,7 +1711,7 @@ async fn api_download_helper(
 
     let is_ticket_authed = consume_download_ticket(&state, q.ticket.as_deref());
     let is_admin_authed =
-        is_ticket_authed || resolve_auth(&state, &headers, q.token.as_deref()).is_some();
+        is_ticket_authed || resolve_auth_req(&state, &headers, addr, q.token.as_deref()).is_some();
 
     if allowed_bins.contains(&filename.as_str()) {
         let actual_name = match filename.as_str() {
@@ -1577,8 +1749,7 @@ async fn api_download_helper(
                                 .get_support_link(t)
                                 .ok()
                                 .flatten()
-                                .and_then(|l| chrono::DateTime::parse_from_rfc3339(&l.expires_at).ok())
-                                .map(|dt| dt.with_timezone(&Utc) > Utc::now())
+                                .map(|l| is_support_link_usable(&l))
                                 .unwrap_or(false)
                     });
                     let tag = kestrel_proto::encode_bootstrap_tag(&ws_url, valid_support);
@@ -1610,9 +1781,9 @@ async fn api_download_helper(
 
     if filename == "kestrel-install-linux.sh" || filename == "kestrel-install-macos.sh" {
         let enroll_tok = if is_admin_authed {
-            state.current_enroll_token()
+            sanitize_script_token(&state.current_enroll_token())
         } else {
-            "<PASTE_ENROLL_TOKEN>".to_string()
+            "PASTE_ENROLL_TOKEN".to_string()
         };
         let is_mac = filename.contains("macos");
         let bin_name = if is_mac { "kestrel-agent-macos" } else { "kestrel-agent-linux" };
@@ -1642,12 +1813,12 @@ async fn api_download_helper(
     if filename == "kestrel-install-windows.ps1" {
         // Requires valid single-use download ticket or auth token to embed enrollment token
         let enroll_tok = if is_admin_authed {
-            state.current_enroll_token()
+            sanitize_script_token(&state.current_enroll_token())
         } else {
-            "<PASTE_ENROLL_TOKEN>".to_string()
+            "PASTE_ENROLL_TOKEN".to_string()
         };
         let ps1 = format!(
-            "$ErrorActionPreference = 'Stop'\r\n$installDir = Join-Path $env:LOCALAPPDATA 'Kestrel'\r\nNew-Item -ItemType Directory -Force -Path $installDir | Out-Null\r\n$exe = Join-Path $installDir 'kestrel-agent.exe'\r\nWrite-Host 'Downloading kestrel-agent.exe...' -ForegroundColor Cyan\r\nInvoke-WebRequest -Uri '{}/api/downloads/kestrel-agent.exe' -OutFile $exe\r\n$action = New-ScheduledTaskAction -Execute $exe -Argument '--server \"{}\" --token \"{}\"' \r\n$trigger = New-ScheduledTaskTrigger -AtLogOn\r\nRegister-ScheduledTask -TaskName 'KestrelHostAgent' -Action $action -Trigger $trigger -Force | Out-Null\r\nStart-Process -FilePath $exe -ArgumentList '--server','{}','--token','{}' -WindowStyle Hidden\r\nWrite-Host 'Kestrel Host Agent installed and running (0 open ports)!' -ForegroundColor Green\r\n",
+            "$ErrorActionPreference = 'Stop'\r\n$installDir = Join-Path $env:LOCALAPPDATA 'Kestrel'\r\nNew-Item -ItemType Directory -Force -Path $installDir | Out-Null\r\n$exe = Join-Path $installDir 'kestrel-agent.exe'\r\nWrite-Host 'Downloading kestrel-agent.exe...' -ForegroundColor Cyan\r\nInvoke-WebRequest -Uri '{}/api/downloads/kestrel-agent.exe' -OutFile $exe\r\n$hdr = [IO.File]::ReadAllBytes($exe)\r\nif ($hdr.Length -lt 1024 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {{ Remove-Item -Force $exe -ErrorAction SilentlyContinue; throw 'Downloaded file is not a valid Windows executable (check Pangolin bypass for /api/downloads/*)' }}\r\n$action = New-ScheduledTaskAction -Execute $exe -Argument '--server \"{}\" --token \"{}\" --background'\r\n$trigger = New-ScheduledTaskTrigger -AtLogOn\r\nRegister-ScheduledTask -TaskName 'KestrelHostAgent' -Action $action -Trigger $trigger -Force | Out-Null\r\nStart-Process -FilePath $exe -ArgumentList '--server','{}','--token','{}','--background' -WindowStyle Hidden\r\nWrite-Host 'Kestrel Host Agent installed and running (0 open ports)!' -ForegroundColor Green\r\n",
             base_url, ws_url, enroll_tok, ws_url, enroll_tok
         );
         return (
@@ -1676,7 +1847,7 @@ async fn api_download_helper(
             .into_response();
     }
 
-    // Strict validation: Quick-Support helper scripts MUST carry an active, unexpired hex support token
+    // Strict validation: Quick-Support helper scripts MUST carry an active, usable hex support token
     if !is_valid_hex_token(&token) {
         return (
             StatusCode::BAD_REQUEST,
@@ -1689,13 +1860,12 @@ async fn api_download_helper(
         .get_support_link(&token)
         .ok()
         .flatten()
-        .and_then(|l| chrono::DateTime::parse_from_rfc3339(&l.expires_at).ok())
-        .map(|exp| exp.with_timezone(&Utc) > Utc::now())
+        .map(|l| is_support_link_usable(&l))
         .unwrap_or(false);
     if !valid_link {
         return (
             StatusCode::GONE,
-            Json(serde_json::json!({ "error": "support link expired or not found" })),
+            Json(serde_json::json!({ "error": "support link expired, used, or not found" })),
         )
             .into_response();
     }
@@ -1744,9 +1914,10 @@ async fn api_upload_binary(
     Path(filename): Path<String>,
     body: Bytes,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let user = auth.username;
     if !MANAGED_BINS.contains(&filename.as_str()) {
         return (
             StatusCode::BAD_REQUEST,
@@ -1768,6 +1939,7 @@ async fn api_upload_binary(
         )
             .into_response();
     }
+    state.sha256_cache.remove(&state.bin_dir.join(&filename));
     let sha = hex::encode(Sha256::digest(&body));
     write_bin_meta(&state.db, &filename, "custom", &sha);
     let ip = extract_client_ip(&state, &headers, addr);
@@ -1786,8 +1958,12 @@ async fn api_upload_binary(
     .into_response()
 }
 
-async fn api_audit_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if resolve_auth(&state, &headers, None).is_none() {
+async fn api_audit_logs(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if resolve_auth_req(&state, &headers, addr, None).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let logs = state.db.list_audit_logs(200).unwrap_or_default();
@@ -1812,12 +1988,40 @@ async fn ws_client_upgrade(
     headers: HeaderMap,
     Query(q): Query<WsTokenQuery>,
 ) -> Response {
-    let Some((user, _, _)) = resolve_auth(&state, &headers, q.token.as_deref()) else {
+    // Prefer single-use short-lived WS ticket (keeps vault bearer token out of proxy URL logs)
+    let resolved = if let Some(ticket) = q.ticket.as_deref().filter(|t| is_valid_hex_token(t)) {
+        match state.ws_tickets.remove(ticket) {
+            Some((_, entry)) if entry.expires_at > Utc::now() => {
+                if let Some(ref tok) = entry.session_token {
+                    state.auth.validate_token(tok).map(|sess| ResolvedAuth {
+                        username: sess.username,
+                        ephemeral: sess.ephemeral,
+                        token: Some(tok.clone()),
+                        revoked_rx: Some(sess.revoked_tx.subscribe()),
+                        expires_at: Some(sess.expires_at),
+                    })
+                } else {
+                    Some(ResolvedAuth {
+                        username: entry.username,
+                        ephemeral: false,
+                        token: None,
+                        revoked_rx: None,
+                        expires_at: None,
+                    })
+                }
+            }
+            _ => None,
+        }
+    } else {
+        resolve_auth_req(&state, &headers, addr, q.token.as_deref())
+    };
+    let Some(auth) = resolved else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let ip = extract_client_ip(&state, &headers, addr);
-    ws.max_message_size(16 * 1024 * 1024)
-        .on_upgrade(move |socket| relay::handle_client_ws(socket, state, user, ip))
+    ws.max_message_size(16 * 1024 * 1024).on_upgrade(move |socket| {
+        relay::handle_client_ws(socket, state, auth.username, ip, auth.revoked_rx, auth.expires_at)
+    })
 }
 
 #[tokio::main]
@@ -1880,9 +2084,8 @@ async fn main() -> anyhow::Result<()> {
     let enroll_token = std::env::var("KESTREL_ENROLL_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .map(|tok| {
-            let _ = db.set_setting("enroll_token", &tok);
-            tok
+        .inspect(|tok| {
+            let _ = db.set_setting("enroll_token", tok);
         })
         .unwrap_or_else(|| {
             db.get_or_create_setting("enroll_token", &default_enroll)
@@ -1902,6 +2105,8 @@ async fn main() -> anyhow::Result<()> {
         bundled_bin_dir,
         argon2_sem: Arc::new(tokio::sync::Semaphore::new(3)),
         download_tickets: dashmap::DashMap::new(),
+        ws_tickets: dashmap::DashMap::new(),
+        sha256_cache: dashmap::DashMap::new(),
     });
 
     let api_router = Router::new()
@@ -1910,6 +2115,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/auth/setup", post(api_auth_setup))
         .route("/api/auth/login", post(api_auth_login))
         .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/auth/ws-ticket", post(api_create_ws_ticket))
         .route("/api/auth/change-password", post(api_change_password))
         .route("/api/auth/totp/setup", post(api_totp_setup))
         .route("/api/auth/totp/enable", post(api_totp_enable))
@@ -2017,5 +2223,37 @@ mod tests {
         assert_eq!(std::fs::read(bins.join("Kestrel-Console-Setup.exe")).unwrap(), v3);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mac_validation_totp_atomic_step_and_script_sanitization() {
+        assert_eq!(
+            parse_mac_bytes("AA:BB:CC:DD:EE:FF"),
+            Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+        );
+        assert_eq!(
+            parse_mac_bytes("00-11-22-33-44-55"),
+            Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55])
+        );
+        assert!(parse_mac_bytes("invalid-mac").is_none());
+        assert!(parse_mac_bytes("AA:BB:CC").is_none());
+        assert!(parse_mac_bytes("AAA:BB:CC:DD:EE:FF").is_none());
+
+        assert_eq!(
+            sanitize_script_token("ksl_abc'$(whoami)|123"),
+            "ksl_abcwhoami123"
+        );
+
+        let db_path = std::env::temp_dir().join(format!(
+            "kestrel_totp_step_test_{}_{}.db",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let db = Database::open(&db_path).unwrap();
+        assert!(db.try_advance_totp_step("admin", 100).unwrap());
+        assert!(!db.try_advance_totp_step("admin", 100).unwrap());
+        assert!(!db.try_advance_totp_step("admin", 99).unwrap());
+        assert!(db.try_advance_totp_step("admin", 101).unwrap());
+        let _ = std::fs::remove_file(&db_path);
     }
 }

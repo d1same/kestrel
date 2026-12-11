@@ -72,6 +72,7 @@ interface RemoteSessionViewProps {
   initialMonitor?: number;
   pairingCode?: string;
   backgroundOnly?: boolean;
+  defaultCapabilities?: Capabilities;
   onSwitchToDesktop?: () => void;
   onExit: () => void;
 }
@@ -79,7 +80,7 @@ interface RemoteSessionViewProps {
 const QUALITY_PRESETS = {
   smooth: {
     label: 'Smooth Auto (Recommended)',
-    fps: 30,
+    fps: 45,
     quality: 76,
     scale: 1.0,
     lossless_sharpen: true,
@@ -142,6 +143,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   initialMonitor = 0,
   pairingCode,
   backgroundOnly = false,
+  defaultCapabilities,
   onSwitchToDesktop,
   onExit,
 }) => {
@@ -199,6 +201,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [laserDot, setLaserDot] = useState<{ x: number; y: number } | null>(null);
   const [typeSecretText, setTypeSecretText] = useState<string>('');
   const [latencyHistory, setLatencyHistory] = useState<number[]>([]);
+  const latencyHistoryRef = useRef<number[]>([]);
+  const infoTabVisibleRef = useRef<boolean>(false);
+  infoTabVisibleRef.current = drawerOpen && drawerTab === 'info';
   const [diagReport, setDiagReport] = useState<FullDiagnosticsReport | null>(null);
   const [diagLoading, setDiagLoading] = useState<boolean>(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
@@ -224,8 +229,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   // Files state
   const [currentPath, setCurrentPath] = useState<string>('~');
+  const currentPathRef = useRef<string>('~');
+  currentPathRef.current = currentPath;
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [fileStatus, setFileStatus] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState<boolean>(false);
 
   // Chat state
   const [chatMessages, setChatMessages] = useState<Array<{ sender: string; text: string }>>([]);
@@ -245,6 +253,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     null
   );
   const paintChainRef = useRef<Promise<void>>(Promise.resolve());
+  const frameEpochRef = useRef<number>(0);
   const pendingMouseRef = useRef<{ x: number; y: number } | null>(null);
   const lastMouseSendRef = useRef<number>(0);
   const mouseTimerRef = useRef<number | null>(null);
@@ -333,15 +342,32 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [monitors.length, quality, backgroundOnly, grantedCaps.clipboard, status]);
 
-  // Stop speech recognition & mouse throttle timer cleanly on unmount
+  // Stop speech recognition, MediaRecorder, terminal & mouse throttle timer cleanly on unmount
   useEffect(() => {
     return () => {
       if (mouseTimerRef.current !== null) {
         window.clearTimeout(mouseTimerRef.current);
         mouseTimerRef.current = null;
       }
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+        feedbackTimerRef.current = null;
+      }
       try {
         speechRecRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      try {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+          mediaRecorderRef.current.stop();
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        termRef.current?.dispose();
+        termRef.current = null;
       } catch {
         // ignore
       }
@@ -377,6 +403,20 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     h264PlayerRef.current = h264Player;
     audioPlayerRef.current = audioPlayer;
 
+    const baseCaps = backgroundOnly ? BACKSTAGE_CAPABILITIES : FULL_CAPABILITIES;
+    const requestedCaps: Capabilities = defaultCapabilities
+      ? {
+          view_screen: baseCaps.view_screen && defaultCapabilities.view_screen,
+          input_control: baseCaps.input_control && defaultCapabilities.input_control,
+          clipboard: baseCaps.clipboard && defaultCapabilities.clipboard,
+          file_transfer: baseCaps.file_transfer && defaultCapabilities.file_transfer,
+          shell: baseCaps.shell && defaultCapabilities.shell,
+          audio: baseCaps.audio && defaultCapabilities.audio,
+          privacy_curtain: baseCaps.privacy_curtain && defaultCapabilities.privacy_curtain,
+          annotation: baseCaps.annotation && defaultCapabilities.annotation,
+        }
+      : baseCaps;
+
     const sess = new E2eeRemoteSession(
       device,
       username,
@@ -410,7 +450,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         },
         onLatency: (ms) => {
           setLatencyMs(ms);
-          setLatencyHistory((prev) => [...prev.slice(-29), ms]);
+          const nextHist = [...latencyHistoryRef.current.slice(-29), ms];
+          latencyHistoryRef.current = nextHist;
+          // Avoid re-rendering the entire session view every 3s unless the Info sparkline is visible
+          if (infoTabVisibleRef.current) {
+            setLatencyHistory(nextHist);
+          }
         },
         onPayload: (_channel, payload) => handleIncomingPayload(payload),
         onClosed: (reason) => {
@@ -423,12 +468,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         },
       },
       pairingCode,
-      backgroundOnly ? BACKSTAGE_CAPABILITIES : FULL_CAPABILITIES
+      requestedCaps
     );
     sessionRef.current = sess;
     sess.connect();
 
     return () => {
+      if (shellOpenedRef.current) {
+        sess.sendPayload(ChannelId.Shell, { kind: 'shell_close', shell_id: shellIdRef.current });
+      }
       sess.close('component_unmount');
       sessionRef.current = null;
       h264Player.close();
@@ -449,8 +497,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   useEffect(() => {
-    if (drawerOpen && drawerTab === 'info' && status === 'connected' && !diagReport) {
-      fetchDiagnostics();
+    if (drawerOpen && drawerTab === 'info') {
+      setLatencyHistory(latencyHistoryRef.current);
+      if (status === 'connected' && !diagReport) {
+        fetchDiagnostics();
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [drawerOpen, drawerTab, status]);
@@ -500,6 +551,26 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     } else {
       setTimeout(() => fitRef.current?.fit(), 50);
     }
+
+    const container = termContainerRef.current;
+    const ro = new ResizeObserver(() => {
+      if (!fitRef.current || !termRef.current) return;
+      try {
+        fitRef.current.fit();
+        if (shellOpenedRef.current) {
+          sessionRef.current?.sendPayload(ChannelId.Shell, {
+            kind: 'shell_resize',
+            shell_id: shellIdRef.current,
+            cols: termRef.current.cols || 80,
+            rows: termRef.current.rows || 24,
+          });
+        }
+      } catch {
+        // ignore resize errors when hidden
+      }
+    });
+    ro.observe(container);
+    return () => ro.disconnect();
   }, [drawerOpen, drawerTab, status, grantedCaps.shell]);
 
   const applyTileDelta = (
@@ -531,7 +602,40 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
     if (rects.length === 0) return;
 
+    // If a full base frame is waiting in the latest-frame slot, flush it onto paintChain FIRST
+    // so it paints BEFORE this tile delta and can never overwrite a newer delta!
+    const pendingFull = pendingImageFrameRef.current;
+    if (pendingFull) {
+      pendingImageFrameRef.current = null;
+      const baseEpoch = frameEpochRef.current;
+      const basePromise = createImageBitmap(new Blob([pendingFull.bytes], { type: pendingFull.mime }));
+      paintChainRef.current = paintChainRef.current
+        .then(async () => {
+          const bmp = await basePromise;
+          if (frameEpochRef.current === baseEpoch) {
+            const canvas = canvasRef.current;
+            if (canvas) {
+              if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+                canvas.width = bmp.width;
+                canvas.height = bmp.height;
+                canvasCtxRef.current = null;
+              }
+              const ctx =
+                canvasCtxRef.current ||
+                (canvasCtxRef.current = canvas.getContext('2d', {
+                  alpha: false,
+                  desynchronized: true,
+                }));
+              ctx?.drawImage(bmp, 0, 0);
+            }
+          }
+          bmp.close();
+        })
+        .catch(() => {});
+    }
+
     // Decode all dirty rects in parallel, then paint onto the canvas in strict arrival order
+    const deltaEpoch = frameEpochRef.current;
     const decodedPromise = Promise.all(
       rects.map(async (r) => ({
         x: r.x,
@@ -543,22 +647,25 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     paintChainRef.current = paintChainRef.current
       .then(async () => {
         const items = await decodedPromise;
-        const canvas = canvasRef.current;
-        if (canvas) {
-          if (canvas.width !== frameW || canvas.height !== frameH) {
-            canvas.width = frameW;
-            canvas.height = frameH;
-            canvasCtxRef.current = null;
-          }
-          const ctx =
-            canvasCtxRef.current ||
-            (canvasCtxRef.current = canvas.getContext('2d', {
-              alpha: false,
-              desynchronized: true,
-            }));
-          if (ctx) {
-            for (const item of items) {
-              ctx.drawImage(item.bmp, item.x, item.y);
+        // Skip painting stale tiles if a newer full keyframe superseded this epoch
+        if (frameEpochRef.current === deltaEpoch) {
+          const canvas = canvasRef.current;
+          if (canvas) {
+            if (canvas.width !== frameW || canvas.height !== frameH) {
+              canvas.width = frameW;
+              canvas.height = frameH;
+              canvasCtxRef.current = null;
+            }
+            const ctx =
+              canvasCtxRef.current ||
+              (canvasCtxRef.current = canvas.getContext('2d', {
+                alpha: false,
+                desynchronized: true,
+              }));
+            if (ctx) {
+              for (const item of items) {
+                ctx.drawImage(item.bmp, item.x, item.y);
+              }
             }
           }
         }
@@ -575,27 +682,30 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     if (!next) return;
     pendingImageFrameRef.current = null;
     decodingRef.current = true;
+    const myEpoch = frameEpochRef.current;
 
     const blob = new Blob([next.bytes], { type: next.mime });
     const bmpPromise = createImageBitmap(blob);
     paintChainRef.current = paintChainRef.current
       .then(async () => {
         const bmp = await bmpPromise;
-        const canvas = canvasRef.current;
-        if (canvas) {
-          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-            canvas.width = bmp.width;
-            canvas.height = bmp.height;
-            canvasCtxRef.current = null;
-          }
-          const ctx =
-            canvasCtxRef.current ||
-            (canvasCtxRef.current = canvas.getContext('2d', {
-              alpha: false,
-              desynchronized: true,
-            }));
-          if (ctx) {
-            ctx.drawImage(bmp, 0, 0);
+        if (frameEpochRef.current === myEpoch) {
+          const canvas = canvasRef.current;
+          if (canvas) {
+            if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+              canvas.width = bmp.width;
+              canvas.height = bmp.height;
+              canvasCtxRef.current = null;
+            }
+            const ctx =
+              canvasCtxRef.current ||
+              (canvasCtxRef.current = canvas.getContext('2d', {
+                alpha: false,
+                desynchronized: true,
+              }));
+            if (ctx) {
+              ctx.drawImage(bmp, 0, 0);
+            }
           }
         }
         bmp.close();
@@ -655,7 +765,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           setActiveCodecLabel(nextLabel);
         }
         const mime = payload.codec === 'png_lossless' ? 'image/png' : 'image/jpeg';
-        // Latest-frame-only slot: drops intermediate full frames if decoder is busy (zero queue lag!)
+        // Full frame supersedes any stale queued deltas/base frames (zero queue lag!)
+        frameEpochRef.current += 1;
         pendingImageFrameRef.current = { bytes, mime };
         drainImageDecoder();
         break;
@@ -704,7 +815,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           a.href = url;
           a.download = rec.filename;
           a.click();
-          URL.revokeObjectURL(url);
+          window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
           setFileStatus(`Downloaded ${rec.filename} (BLAKE3 verified)`);
         }
         break;
@@ -715,7 +826,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           sessionRef.current?.sendPayload(ChannelId.Files, {
             kind: 'file_list_req',
             req_id: `refresh_${Date.now()}`,
-            path: currentPath,
+            path: currentPathRef.current,
           });
         }
         break;
@@ -853,10 +964,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     const sess = sessionRef.current;
     if (!sess) return;
 
-    // Coalesce high-frequency browser pointer events to 60 Hz (16ms) with WebSocket backpressure guard
+    // Coalesce high-frequency browser pointer events to ~83 Hz (12ms) with WebSocket backpressure guard
     const now = performance.now();
     const elapsed = now - lastMouseSendRef.current;
-    if (elapsed >= 16 && sess.bufferedAmount < 64_000) {
+    if (elapsed >= 12 && sess.bufferedAmount < 64_000) {
       clearPendingMouseMove();
       lastMouseSendRef.current = now;
       sess.sendPayload(ChannelId.Input, { kind: 'mouse_move', x, y });
@@ -872,7 +983,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             lastMouseSendRef.current = performance.now();
             s.sendPayload(ChannelId.Input, { kind: 'mouse_move', x: pt.x, y: pt.y });
           }
-        }, Math.max(4, 16 - elapsed));
+        }, Math.max(4, 12 - elapsed));
       }
     }
   };
@@ -947,6 +1058,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   const handleCanvasKey = (e: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
     if (viewOnly || !grantedCaps.input_control) return;
+    // Do not forward Kestrel's own local hotkeys (Ctrl+Shift+H HUD toggle, Ctrl+Alt+1..4 monitor switch)
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'h') return;
+    if (e.ctrlKey && e.altKey && ['1', '2', '3', '4'].includes(e.key)) return;
     // Before sending Ctrl+V / Cmd+V to the remote PC, push any updated local clipboard first
     if (pressed && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboardSyncRef.current) {
       void syncLocalClipboardToRemote();
@@ -974,16 +1088,23 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     sessionRef.current.sendPayload(ChannelId.Files, {
       kind: 'file_upload_start',
       transfer_id: transferId,
-      dest_dir: currentPath,
+      dest_dir: currentPathRef.current,
       filename: file.name,
       total_size: buf.length,
     });
 
     const chunkSize = 160 * 1024;
     for (let off = 0; off < buf.length || (buf.length === 0 && off === 0); off += chunkSize) {
+      const sess: E2eeRemoteSession | null = sessionRef.current;
+      if (!sess) break;
+      // Pace chunks against WebSocket backpressure so large uploads never freeze the UI or drop the WS
+      while (sess.bufferedAmount > 1_500_000 && sessionRef.current === sess) {
+        await new Promise((r) => window.setTimeout(r, 25));
+      }
+      if (sessionRef.current !== sess) break;
       const slice = buf.subarray(off, Math.min(buf.length, off + chunkSize));
       const isLast = off + chunkSize >= buf.length;
-      sessionRef.current.sendPayload(ChannelId.Files, {
+      sess.sendPayload(ChannelId.Files, {
         kind: 'file_chunk',
         transfer_id: transferId,
         filename: file.name,
@@ -993,6 +1114,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         blake3_hex: isLast ? digest : null,
         is_last: isLast,
       });
+      if (buf.length > chunkSize && !isLast) {
+        const pct = Math.min(99, Math.round(((off + slice.length) / buf.length) * 100));
+        setFileStatus(`Uploading ${file.name} (${pct}%)...`);
+        await new Promise((r) => window.setTimeout(r, 0));
+      }
       if (buf.length === 0) break;
     }
   };
@@ -1249,19 +1375,24 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     if (!recording) {
       try {
         const stream = canvas.captureStream(20);
-        const rec = new MediaRecorder(stream, { mimeType: 'video/webm' });
+        const preferredMime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(
+          (m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)
+        );
+        const rec = preferredMime
+          ? new MediaRecorder(stream, { mimeType: preferredMime })
+          : new MediaRecorder(stream);
         recordedChunksRef.current = [];
         rec.ondataavailable = (ev) => {
           if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
         };
         rec.onstop = () => {
-          const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
+          const blob = new Blob(recordedChunksRef.current, { type: preferredMime || 'video/webm' });
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = url;
           a.download = `kestrel-${device.name}-${Date.now()}.webm`;
           a.click();
-          URL.revokeObjectURL(url);
+          window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
         };
         rec.start();
         mediaRecorderRef.current = rec;
@@ -1291,6 +1422,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const sendMobileQuickKey = (code: string, key: string) => {
+    if (viewOnly || !grantedCaps.input_control) return;
     sessionRef.current?.sendPayload(ChannelId.Input, {
       kind: 'key_event',
       code,
@@ -1988,14 +2120,33 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
                     Encrypted File Transfer
                   </div>
-                  <label className="block p-4 rounded-xl border border-dashed border-[#334155] hover:border-cyan-400/60 bg-[#0B0E14] text-center cursor-pointer transition">
+                  <label
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragActive(true);
+                    }}
+                    onDragLeave={() => setDragActive(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setDragActive(false);
+                      void handleFileUpload(e.dataTransfer.files);
+                    }}
+                    className={`block p-4 rounded-xl border border-dashed bg-[#0B0E14] text-center cursor-pointer transition ${
+                      dragActive
+                        ? 'border-cyan-400 bg-cyan-500/10'
+                        : 'border-[#334155] hover:border-cyan-400/60'
+                    }`}
+                  >
                     <Upload className="w-5 h-5 text-cyan-400 mx-auto mb-1" />
                     <span className="text-xs text-slate-300 block">Drop or click for E2EE upload</span>
                     <span className="text-[10px] text-slate-500">BLAKE3 verified chunked transfer</span>
                     <input
                       type="file"
                       className="hidden"
-                      onChange={(e) => handleFileUpload(e.target.files)}
+                      onChange={(e) => {
+                        void handleFileUpload(e.target.files);
+                        e.target.value = '';
+                      }}
                     />
                   </label>
 
@@ -2008,7 +2159,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   <div className="flex items-center gap-1.5">
                     <button
                       onClick={() => {
-                        const parent = currentPath.replace(/[\\/][^\\/]+[\\/]?$/, '') || '~';
+                        let parent = currentPath.replace(/[\\/][^\\/]+[\\/]?$/, '');
+                        if (/^[A-Za-z]:$/.test(parent)) {
+                          parent = `${parent}\\`;
+                        } else if (!parent) {
+                          parent = currentPath.startsWith('/') ? '/' : '~';
+                        }
                         sessionRef.current?.sendPayload(ChannelId.Files, {
                           kind: 'file_list_req',
                           req_id: `up_${Date.now()}`,
@@ -2479,6 +2635,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               lastTouchRef.current = { x: t.clientX, y: t.clientY };
             }}
             onTouchMove={(e) => {
+              if (viewOnly || !grantedCaps.input_control) return;
               const t = e.touches[0];
               if (!lastTouchRef.current) return;
               const dx = (t.clientX - lastTouchRef.current.x) / 360;
@@ -2487,7 +2644,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               const nx = Math.min(1, Math.max(0, cursorPosRef.current.x + dx));
               const ny = Math.min(1, Math.max(0, cursorPosRef.current.y + dy));
               cursorPosRef.current = { x: nx, y: ny };
-              sessionRef.current?.sendPayload(ChannelId.Input, { kind: 'mouse_move', x: nx, y: ny });
+              const now = performance.now();
+              const sess = sessionRef.current;
+              if (sess && now - lastMouseSendRef.current >= 16 && sess.bufferedAmount < 64_000) {
+                lastMouseSendRef.current = now;
+                sess.sendPayload(ChannelId.Input, { kind: 'mouse_move', x: nx, y: ny });
+              }
             }}
             onTouchEnd={() => {
               lastTouchRef.current = null;
@@ -2500,6 +2662,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <div className="grid grid-cols-2 border-t border-[#1F2937] h-9">
               <button
                 onClick={() => {
+                  if (viewOnly || !grantedCaps.input_control) return;
                   const { x, y } = cursorPosRef.current;
                   sessionRef.current?.sendPayload(ChannelId.Input, {
                     kind: 'mouse_button',
@@ -2522,6 +2685,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               </button>
               <button
                 onClick={() => {
+                  if (viewOnly || !grantedCaps.input_control) return;
                   const { x, y } = cursorPosRef.current;
                   sessionRef.current?.sendPayload(ChannelId.Input, {
                     kind: 'mouse_button',

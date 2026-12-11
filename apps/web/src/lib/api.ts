@@ -98,6 +98,7 @@ export const api = {
       }
     ),
   logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  createWsTicket: () => req<{ ticket: string }>('/api/auth/ws-ticket', { method: 'POST' }),
   changePassword: (current_password: string, new_password: string) =>
     req<{ ok: boolean }>('/api/auth/change-password', {
       method: 'POST',

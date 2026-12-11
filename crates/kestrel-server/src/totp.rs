@@ -14,7 +14,7 @@ pub fn generate_secret_base32() -> String {
 }
 
 pub fn base32_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() * 8 + 4) / 5);
+    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
     let mut bits = 0u32;
     let mut value = 0u32;
     for &b in data {
@@ -86,10 +86,23 @@ pub fn verify_totp_step(secret_b32: &str, code: &str, unix_secs: u64) -> Option<
     None
 }
 
+fn percent_encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 pub fn build_otpauth_uri(username: &str, secret_b32: &str) -> String {
+    let safe_user = percent_encode_uri_component(username);
     format!(
         "otpauth://totp/Kestrel:{}?secret={}&issuer=Kestrel&algorithm=SHA1&digits=6&period=30",
-        username, secret_b32
+        safe_user, secret_b32
     )
 }
 
@@ -108,5 +121,8 @@ mod tests {
         assert!(base32_decode("").is_none());
         assert!(base32_decode("AAAA").is_none());
         assert_eq!(verify_totp_step("", "000000", 59), None);
+        // Special characters in usernames must be percent-encoded
+        let uri = build_otpauth_uri("admin&issuer=Evil?x", &rfc_secret);
+        assert!(uri.contains("Kestrel:admin%26issuer%3DEvil%3Fx?secret="));
     }
 }

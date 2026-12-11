@@ -5,9 +5,22 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 pub const FILE_CHUNK_SIZE: usize = 192 * 1024; // 192 KB chunks
+const MAX_CONCURRENT_UPLOADS: usize = 16;
+static UPLOAD_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim().to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
 
 pub struct IncomingUpload {
     pub staging_path: PathBuf,
@@ -20,10 +33,29 @@ pub struct FileManager {
     uploads: HashMap<String, IncomingUpload>,
 }
 
+impl Default for FileManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for FileManager {
+    fn drop(&mut self) {
+        self.cleanup_aborted();
+    }
+}
+
 impl FileManager {
     pub fn new() -> Self {
         Self {
             uploads: HashMap::new(),
+        }
+    }
+
+    pub fn cleanup_aborted(&mut self) {
+        for (_, up) in self.uploads.drain() {
+            drop(up.file);
+            let _ = std::fs::remove_file(&up.staging_path);
         }
     }
 
@@ -128,12 +160,17 @@ impl FileManager {
         }
     }
 
-    pub fn read_file_chunks(
-        &self,
+    /// Stream a file chunk-by-chunk with constant ~256 KB memory usage (never loads full file into RAM)
+    /// and guarantees a final `is_last: true` chunk with `blake3_hex` even if the file shrinks mid-read.
+    pub fn stream_file_chunks<F>(
         transfer_id: String,
         raw_path: &str,
         confined: bool,
-    ) -> Result<Vec<E2eePayload>> {
+        mut on_chunk: F,
+    ) -> Result<()>
+    where
+        F: FnMut(E2eePayload) -> bool,
+    {
         let path = Self::resolve_path(raw_path, confined)?;
         let mut f = File::open(&path)?;
         let total_size = f.metadata()?.len();
@@ -142,50 +179,51 @@ impl FileManager {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "download.bin".into());
 
-        let mut chunks = Vec::new();
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+        let mut next_buf = vec![0u8; FILE_CHUNK_SIZE];
         let mut offset = 0u64;
 
+        let mut cur_len = f.read(&mut buf)?;
+        if cur_len == 0 {
+            let _ = on_chunk(E2eePayload::FileChunk {
+                transfer_id,
+                filename,
+                offset: 0,
+                total_size: 0,
+                data_b64: String::new(),
+                blake3_hex: Some(hasher.finalize().to_hex().to_string()),
+                is_last: true,
+            });
+            return Ok(());
+        }
+
         loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                if chunks.is_empty() {
-                    chunks.push(E2eePayload::FileChunk {
-                        transfer_id: transfer_id.clone(),
-                        filename: filename.clone(),
-                        offset: 0,
-                        total_size: 0,
-                        data_b64: String::new(),
-                        blake3_hex: Some(hasher.finalize().to_hex().to_string()),
-                        is_last: true,
-                    });
-                }
-                break;
-            }
-            hasher.update(&buf[..n]);
-            let next_offset = offset + n as u64;
-            let is_last = next_offset >= total_size;
+            hasher.update(&buf[..cur_len]);
+            let peek_len = f.read(&mut next_buf)?;
+            let is_last = peek_len == 0;
             let blake3_hex = if is_last {
                 Some(hasher.finalize().to_hex().to_string())
             } else {
                 None
             };
-            chunks.push(E2eePayload::FileChunk {
+            let chunk = E2eePayload::FileChunk {
                 transfer_id: transfer_id.clone(),
                 filename: filename.clone(),
                 offset,
-                total_size,
-                data_b64: B64.encode(&buf[..n]),
+                total_size: total_size.max(offset + cur_len as u64),
+                data_b64: B64.encode(&buf[..cur_len]),
                 blake3_hex,
                 is_last,
-            });
-            offset = next_offset;
-            if is_last {
+            };
+            if !on_chunk(chunk) || is_last {
                 break;
             }
+            offset += cur_len as u64;
+            std::mem::swap(&mut buf, &mut next_buf);
+            cur_len = peek_len;
         }
-        Ok(chunks)
+        Ok(())
     }
 
     pub fn start_upload(
@@ -195,10 +233,18 @@ impl FileManager {
         filename: &str,
         confined: bool,
     ) -> E2eePayload {
+        if self.uploads.len() >= MAX_CONCURRENT_UPLOADS && !self.uploads.contains_key(&transfer_id)
+        {
+            return E2eePayload::FileTransferAck {
+                transfer_id,
+                ok: false,
+                message: "too many concurrent uploads".into(),
+            };
+        }
         let safe_name = Path::new(filename)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .filter(|n| !n.is_empty() && n != "." && n != "..")
+            .filter(|n| !n.is_empty() && n != "." && n != ".." && !is_windows_reserved_name(n))
             .unwrap_or_else(|| "uploaded.bin".into());
 
         let dir = match Self::resolve_path(dest_dir, confined) {
@@ -224,11 +270,15 @@ impl FileManager {
         }
 
         // Write into an exclusive staging file first so pre-existing files are never truncated/deleted on BLAKE3 failure
-        let nonce = std::time::SystemTime::now()
+        let seq_nonce = UPLOAD_NONCE.fetch_add(1, Ordering::Relaxed);
+        let ts_nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let staging_path = dir.join(format!(".{}.{}.kestrel.part", safe_name, nonce));
+        let staging_path = dir.join(format!(
+            ".{}.{}.{}.kestrel.part",
+            safe_name, ts_nonce, seq_nonce
+        ));
 
         match OpenOptions::new()
             .create_new(true)
@@ -236,7 +286,7 @@ impl FileManager {
             .open(&staging_path)
         {
             Ok(file) => {
-                self.uploads.insert(
+                if let Some(prev) = self.uploads.insert(
                     transfer_id.clone(),
                     IncomingUpload {
                         staging_path,
@@ -244,7 +294,10 @@ impl FileManager {
                         file,
                         hasher: blake3::Hasher::new(),
                     },
-                );
+                ) {
+                    drop(prev.file);
+                    let _ = std::fs::remove_file(&prev.staging_path);
+                }
                 E2eePayload::FileTransferAck {
                     transfer_id,
                     ok: true,
@@ -364,6 +417,42 @@ mod tests {
             .unwrap();
         assert!(matches!(ack2, E2eePayload::FileTransferAck { ok: false, .. }));
         assert_eq!(std::fs::read(&target).unwrap(), b"ORIGINAL");
+
+        // Streaming chunks verify BLAKE3 integrity and always terminate with is_last = true
+        let mut streamed = Vec::new();
+        FileManager::stream_file_chunks("dl1".into(), &target.to_string_lossy(), false, |c| {
+            streamed.push(c);
+            true
+        })
+        .unwrap();
+        assert_eq!(streamed.len(), 1);
+        match &streamed[0] {
+            E2eePayload::FileChunk {
+                is_last,
+                blake3_hex,
+                ..
+            } => {
+                assert!(*is_last);
+                assert_eq!(
+                    blake3_hex.as_deref(),
+                    Some(blake3::hash(b"ORIGINAL").to_hex().as_str())
+                );
+            }
+            _ => panic!("expected FileChunk"),
+        }
+
+        // Reserved Windows device names are sanitized to uploaded.bin and aborted uploads clean up on Drop
+        {
+            let mut fm2 = FileManager::new();
+            let ack = fm2.start_upload("t3".into(), &dir.to_string_lossy(), "CON.txt", false);
+            assert!(matches!(ack, E2eePayload::FileTransferAck { ok: true, ref message, .. } if message.contains("uploaded.bin")));
+        }
+        let leftover_parts: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".kestrel.part"))
+            .collect();
+        assert!(leftover_parts.is_empty(), "aborted .kestrel.part must be cleaned on Drop");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

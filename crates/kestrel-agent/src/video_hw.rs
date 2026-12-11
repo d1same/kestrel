@@ -58,25 +58,26 @@ impl HwEncoderKind {
 /// Probe a candidate encoder with a tiny 128x128 1-frame encode so we never waste seconds trying
 /// unavailable GPU encoders (e.g. NVENC/QSV on an AMD Radeon host) during live sessions.
 fn probe_encoder_works(kind: HwEncoderKind) -> bool {
-    let Ok(status) = hidden_command("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "quiet",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=black:s=128x128:r=30:d=0.05",
-            "-frames:v",
-            "1",
-            "-c:v",
-            kind.ffmpeg_codec(),
-            "-pix_fmt",
-            "yuv420p",
-            "-f",
-            "null",
-            "-",
-        ])
+    let mut cmd = hidden_command("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "quiet"]);
+    if kind == HwEncoderKind::Vaapi {
+        cmd.args(["-vaapi_device", "/dev/dri/renderD128"]);
+    }
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=128x128:r=30:d=0.05",
+        "-frames:v",
+        "1",
+    ]);
+    if kind == HwEncoderKind::Vaapi {
+        cmd.args(["-vf", "format=nv12,hwupload"]);
+    } else {
+        cmd.args(["-pix_fmt", "yuv420p"]);
+    }
+    let Ok(status) = cmd
+        .args(["-c:v", kind.ffmpeg_codec(), "-f", "null", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -183,10 +184,11 @@ impl H264StreamEncoder {
         let max_s = format!("{}k", (bitrate_kbps * 3 / 2).clamp(2500, 60_000));
 
         let mut cmd = hidden_command("ffmpeg");
+        cmd.args(["-hide_banner", "-loglevel", "error"]);
+        if kind == HwEncoderKind::Vaapi {
+            cmd.args(["-vaapi_device", "/dev/dri/renderD128"]);
+        }
         cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -198,10 +200,15 @@ impl H264StreamEncoder {
             "-i",
             "pipe:0",
             "-an",
+        ]);
+        if kind == HwEncoderKind::Vaapi {
+            cmd.args(["-vf", "format=nv12,hwupload"]);
+        } else {
+            cmd.args(["-pix_fmt", "yuv420p"]);
+        }
+        cmd.args([
             "-c:v",
             kind.ffmpeg_codec(),
-            "-pix_fmt",
-            "yuv420p",
             "-bf",
             "0",
             "-g",
@@ -291,10 +298,14 @@ impl H264StreamEncoder {
             let mut last_sps: Vec<u8> = Vec::new();
             let mut last_pps: Vec<u8> = Vec::new();
 
+            const MAX_ANNEX_B_ACC: usize = 16 * 1024 * 1024;
             loop {
                 match stdout.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if acc.len().saturating_add(n) > MAX_ANNEX_B_ACC {
+                            acc.clear();
+                        }
                         acc.extend_from_slice(&buf[..n]);
                         for nal in drain_annex_b_nals(&mut acc) {
                             let nal_type = annex_b_nal_type(&nal);
@@ -312,17 +323,27 @@ impl H264StreamEncoder {
                                     unit.extend_from_slice(&last_sps);
                                     unit.extend_from_slice(&last_pps);
                                     unit.extend_from_slice(&nal);
-                                    let _ = au_tx.send(EncodedH264Unit {
-                                        bytes: unit,
-                                        is_keyframe: true,
-                                    });
+                                    if au_tx
+                                        .send(EncodedH264Unit {
+                                            bytes: unit,
+                                            is_keyframe: true,
+                                        })
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
                                 }
                                 1 => {
                                     // Delta P-frame
-                                    let _ = au_tx.send(EncodedH264Unit {
-                                        bytes: nal,
-                                        is_keyframe: false,
-                                    });
+                                    if au_tx
+                                        .send(EncodedH264Unit {
+                                            bytes: nal,
+                                            is_keyframe: false,
+                                        })
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -344,7 +365,9 @@ impl H264StreamEncoder {
 
     /// Push a raw RGB24 frame matching `(self.width, self.height)` and drain any ready Annex-B units.
     pub fn push_rgb_frame(&mut self, rgb_bytes: &[u8]) -> Result<Vec<EncodedH264Unit>> {
-        let expected = (self.width * self.height * 3) as usize;
+        let expected = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(3);
         if rgb_bytes.len() != expected {
             anyhow::bail!("unexpected rgb buffer size {} != {}", rgb_bytes.len(), expected);
         }
