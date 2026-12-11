@@ -13,7 +13,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp target/release/kestrel-desktop "$APP_DIR/Contents/MacOS/kestrel-desktop"
 chmod +x "$APP_DIR/Contents/MacOS/kestrel-desktop"
 
-if [ -f assets/kestrel-icon.png ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+if [ -f assets/kestrel.icns ]; then
+  cp assets/kestrel.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
+elif [ -f assets/kestrel-icon.png ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   ICONSET="$STAGE/AppIcon.iconset"
   mkdir -p "$ICONSET"
   for sz in 16 32 128 256 512; do

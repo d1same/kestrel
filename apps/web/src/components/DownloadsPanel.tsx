@@ -360,7 +360,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
               2. Kestrel Host Agent — Install on Your Computers You Want to Connect TO (24/7)
             </h2>
             <p className="text-xs text-[var(--k-text-muted)]">
-              Runs silently in the background (~20 MB RAM) and starts automatically at login/boot. Connects outbound over HTTPS with zero open router ports.
+              Runs silently in the background (~15–20 MB RAM) with a Windows system tray icon for settings, pause/resume, and automatic SHA-256 self-updates straight from this server whenever you update Kestrel Server.
             </p>
           </div>
         </div>

@@ -1220,6 +1220,37 @@ async fn api_download_helper(
     Path(filename): Path<String>,
     Query(q): Query<WsTokenQuery>,
 ) -> Response {
+    let base_url = resolve_public_base(&state, &headers);
+    let ws_url = base_url
+        .replace("https://", "wss://")
+        .replace("http://", "ws://")
+        + "/ws/agent";
+
+    if filename == "manifest.json" {
+        let mut entries = serde_json::Map::new();
+        for &bin in MANAGED_BINS {
+            let (available, size_bytes, sha256, source, _) = inspect_bin(&state, bin);
+            if available {
+                entries.insert(
+                    bin.to_string(),
+                    serde_json::json!({
+                        "filename": bin,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "size_bytes": size_bytes,
+                        "sha256": sha256,
+                        "source": source,
+                        "download_url": format!("{}/api/downloads/{}", base_url, bin),
+                    }),
+                );
+            }
+        }
+        return Json(serde_json::json!({
+            "server_version": env!("CARGO_PKG_VERSION"),
+            "artifacts": entries,
+        }))
+        .into_response();
+    }
+
     // Allowlist strictly safe filenames (zero path traversal)
     let allowed_bins = [
         "Kestrel-Console-Setup.exe",
@@ -1235,12 +1266,6 @@ async fn api_download_helper(
         "kestrel-agent-macos",
         "kestrel-agent-linux",
     ];
-
-    let base_url = resolve_public_base(&state, &headers);
-    let ws_url = base_url
-        .replace("https://", "wss://")
-        .replace("http://", "ws://")
-        + "/ws/agent";
 
     if allowed_bins.contains(&filename.as_str()) {
         let actual_name = match filename.as_str() {

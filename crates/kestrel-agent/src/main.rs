@@ -37,6 +37,10 @@ struct Cli {
     #[arg(long, env = "KESTREL_NO_TRAY")]
     no_tray: bool,
 
+    /// Disable automatic self-updates from the Kestrel Server
+    #[arg(long, env = "KESTREL_NO_AUTO_UPDATE")]
+    no_auto_update: bool,
+
     /// Custom path for persistent Ed25519 identity JSON
     #[arg(long, env = "KESTREL_IDENTITY_PATH")]
     identity: Option<PathBuf>,
@@ -92,6 +96,10 @@ fn detach_windows_console() {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    if cli.no_auto_update {
+        std::env::set_var("KESTREL_NO_AUTO_UPDATE", "1");
+    }
 
     #[cfg(windows)]
     if cli.background {

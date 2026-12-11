@@ -5,6 +5,7 @@ pub mod files;
 pub mod input;
 pub mod shell;
 pub mod tray;
+pub mod updater;
 pub mod video_hw;
 
 use anyhow::Result;
@@ -64,6 +65,7 @@ pub struct AgentControl {
     pub paused: Arc<AtomicBool>,
     pub disconnect_tx: watch::Sender<bool>,
     pub reload_tx: watch::Sender<u64>,
+    pub update_check_tx: watch::Sender<u64>,
     pub chat_out_tx: mpsc::UnboundedSender<String>,
 }
 
@@ -75,6 +77,11 @@ impl AgentControl {
     pub fn trigger_reload(&self) {
         let next = self.reload_tx.borrow().wrapping_add(1);
         let _ = self.reload_tx.send(next);
+    }
+
+    pub fn trigger_update_check(&self) {
+        let next = self.update_check_tx.borrow().wrapping_add(1);
+        let _ = self.update_check_tx.send(next);
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -293,6 +300,7 @@ pub fn create_control(
 ) {
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
     let (reload_tx, _reload_rx) = watch::channel(0u64);
+    let (update_check_tx, _update_check_rx) = watch::channel(0u64);
     let (chat_out_tx, chat_out_rx) = mpsc::unbounded_channel();
     let control = AgentControl {
         capabilities: Arc::new(Mutex::new(config.capabilities)),
@@ -308,6 +316,7 @@ pub fn create_control(
         paused: Arc::new(AtomicBool::new(false)),
         disconnect_tx,
         reload_tx,
+        update_check_tx,
         chat_out_tx,
     };
     (control, disconnect_rx, chat_out_rx)
@@ -321,6 +330,7 @@ pub async fn run_agent(
     mut chat_out_rx: mpsc::UnboundedReceiver<String>,
 ) -> Result<()> {
     init_tls_provider();
+    updater::cleanup_old_binary();
 
     if config.access_mode == AccessMode::QuickOneTime && config.pairing_code.is_none() {
         let code = generate_pairing_code();
@@ -329,6 +339,12 @@ pub async fn run_agent(
     }
     *control.live_config.lock().unwrap() = config.clone();
     let mut reload_rx = control.reload_tx.subscribe();
+
+    if config.access_mode == AccessMode::Permanent
+        && std::env::var("KESTREL_NO_AUTO_UPDATE").is_err()
+    {
+        updater::spawn_auto_updater(control.clone());
+    }
 
     let mut backoff_secs = 1u64;
     loop {

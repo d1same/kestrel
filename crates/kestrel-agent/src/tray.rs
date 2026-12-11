@@ -54,6 +54,7 @@ mod win32_tray {
     const ID_MENU_SETTINGS: usize = 2002;
     const ID_MENU_PAUSE: usize = 2003;
     const ID_MENU_RECONNECT: usize = 2004;
+    const ID_MENU_UPDATE: usize = 2007;
     const ID_MENU_OPEN_DIR: usize = 2005;
     const ID_MENU_QUIT: usize = 2006;
 
@@ -374,6 +375,9 @@ mod win32_tray {
         let reconn_txt = wide("Reconnect Now");
         AppendMenuW(menu, MF_STRING, ID_MENU_RECONNECT, reconn_txt.as_ptr());
 
+        let update_txt = wide("Check for Update Now");
+        AppendMenuW(menu, MF_STRING, ID_MENU_UPDATE, update_txt.as_ptr());
+
         let dir_txt = wide("Open Config Folder");
         AppendMenuW(menu, MF_STRING, ID_MENU_OPEN_DIR, dir_txt.as_ptr());
 
@@ -445,6 +449,17 @@ mod win32_tray {
                     ID_MENU_RECONNECT => {
                         if let Some(ctx) = TRAY_CTX.get() {
                             ctx.control.set_paused(false);
+                            update_tray_tooltip(hwnd);
+                        }
+                        return 0;
+                    }
+                    ID_MENU_UPDATE => {
+                        if let Some(ctx) = TRAY_CTX.get() {
+                            {
+                                let mut st = ctx.control.status.lock().unwrap();
+                                st.status_text = "Checking for updates...".into();
+                            }
+                            ctx.control.trigger_update_check();
                             update_tray_tooltip(hwnd);
                         }
                         return 0;
