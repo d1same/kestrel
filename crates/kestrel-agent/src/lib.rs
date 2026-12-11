@@ -3,6 +3,7 @@ pub mod capture;
 pub mod diagnostics;
 pub mod files;
 pub mod input;
+pub mod privacy;
 pub mod shell;
 pub mod tray;
 pub mod updater;
@@ -279,6 +280,8 @@ struct PeerSession {
     stream_cfg: Arc<Mutex<StreamSettings>>,
     stop_tx: watch::Sender<bool>,
     audio_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    privacy: privacy::PrivacyController,
+    last_clipboard: Arc<Mutex<String>>,
 }
 
 #[derive(Clone)]
@@ -689,6 +692,7 @@ async fn run_connection_once(
                         let cipher = Arc::new(Mutex::new(cipher));
                         let granted_arc = Arc::new(Mutex::new(granted_caps));
                         let stream_cfg = Arc::new(Mutex::new(StreamSettings::default()));
+                        let last_clipboard = Arc::new(Mutex::new(String::new()));
                         let (stop_tx, stop_rx) = watch::channel(false);
 
                         let monitors = capture::list_monitors();
@@ -708,6 +712,18 @@ async fn run_connection_once(
                                 Arc::clone(&stream_cfg),
                                 Arc::clone(&granted_arc),
                                 Arc::clone(&control.capabilities),
+                                out_tx.clone(),
+                                stop_rx.clone(),
+                            );
+                        }
+
+                        if granted_caps.clipboard {
+                            spawn_clipboard_watcher(
+                                session_id.clone(),
+                                Arc::clone(&cipher),
+                                Arc::clone(&granted_arc),
+                                Arc::clone(&control.capabilities),
+                                Arc::clone(&last_clipboard),
                                 out_tx.clone(),
                                 stop_rx,
                             );
@@ -729,6 +745,8 @@ async fn run_connection_once(
                                 stream_cfg,
                                 stop_tx,
                                 audio_stop_tx: Arc::new(Mutex::new(None)),
+                                privacy: privacy::PrivacyController::new(),
+                                last_clipboard,
                             },
                         );
                     }
@@ -872,6 +890,59 @@ fn send_binary_video_frame(
     pkt.extend_from_slice(&ct);
 
     let _ = out_tx.send(AgentOutbound::Binary(pkt));
+}
+
+/// Lightweight host-to-client clipboard watcher (runs only during an active session).
+/// Polls every 600ms and sends E2EE `ClipboardSync` when the remote host's clipboard text changes.
+fn spawn_clipboard_watcher(
+    session_id: String,
+    cipher: Arc<Mutex<SessionCipher>>,
+    granted_caps: Arc<Mutex<Capabilities>>,
+    live_host_caps: Arc<Mutex<Capabilities>>,
+    last_clipboard: Arc<Mutex<String>>,
+    out_tx: mpsc::UnboundedSender<AgentOutbound>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    std::thread::spawn(move || {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(initial) = cb.get_text() {
+                *last_clipboard.lock().unwrap() = initial;
+            }
+        }
+        while !*stop_rx.borrow() {
+            std::thread::sleep(Duration::from_millis(600));
+            if *stop_rx.borrow() {
+                break;
+            }
+            let eff = granted_caps
+                .lock()
+                .unwrap()
+                .intersect(*live_host_caps.lock().unwrap());
+            if !eff.clipboard {
+                continue;
+            }
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Ok(text) = cb.get_text() {
+                    if text.is_empty() || text.len() > 256 * 1024 {
+                        continue;
+                    }
+                    let mut last = last_clipboard.lock().unwrap();
+                    if *last != text {
+                        *last = text.clone();
+                        drop(last);
+                        let payload = E2eePayload::ClipboardSync { text };
+                        send_encrypted_payload(
+                            &session_id,
+                            ChannelId::Clipboard,
+                            &payload,
+                            &cipher,
+                            &out_tx,
+                        );
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn spawn_video_streamer(
@@ -1117,10 +1188,29 @@ fn handle_e2ee_payload(
         E2eePayload::TextInput { text } if caps.input_control => {
             input_ctrl.text_input(&text);
         }
+        E2eePayload::PrivacyCurtain { enabled } if caps.privacy_curtain => {
+            let msg = sess.privacy.set_curtain(enabled);
+            let resp = E2eePayload::PluginMessage {
+                plugin_id: "system-inspector".into(),
+                action: "action_result".into(),
+                payload_json: serde_json::json!({ "ok": true, "message": msg }).to_string(),
+            };
+            send_encrypted_payload(session_id, ChannelId::Plugin, &resp, &sess.cipher, out_tx);
+        }
+        E2eePayload::BlockRemoteInput { enabled } if caps.privacy_curtain && caps.input_control => {
+            let msg = sess.privacy.set_block_input(enabled);
+            let resp = E2eePayload::PluginMessage {
+                plugin_id: "system-inspector".into(),
+                action: "action_result".into(),
+                payload_json: serde_json::json!({ "ok": true, "message": msg }).to_string(),
+            };
+            send_encrypted_payload(session_id, ChannelId::Plugin, &resp, &sess.cipher, out_tx);
+        }
         E2eePayload::SpecialAction { action } if caps.input_control => {
             input_ctrl.special_action(action);
         }
         E2eePayload::ClipboardSync { text } if caps.clipboard => {
+            *sess.last_clipboard.lock().unwrap() = text.clone();
             if let Ok(mut cb) = arboard::Clipboard::new() {
                 let _ = cb.set_text(text);
             }

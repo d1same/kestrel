@@ -228,6 +228,7 @@ export type E2eePayload =
     }
   | { kind: 'request_keyframe' }
   | { kind: 'privacy_curtain'; enabled: boolean }
+  | { kind: 'block_remote_input'; enabled: boolean }
   | { kind: 'special_action'; action: 'ctrl_alt_del' | 'lock_screen' | 'win_key' | 'alt_tab' | 'task_manager' }
   | {
       kind: 'audio_pcm';

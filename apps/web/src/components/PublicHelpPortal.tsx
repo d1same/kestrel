@@ -116,19 +116,14 @@ export const PublicHelpPortal: React.FC<PublicHelpPortalProps> = ({ token }) => 
               </div>
             </div>
 
-            <div className="p-4 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] space-y-2 text-xs text-[var(--k-text-muted)]">
-              <div className="font-medium text-[var(--k-text)] mb-1">Your Safety Guarantees</div>
+            <div className="p-3.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] space-y-2 text-xs text-[var(--k-text-muted)]">
               <div className="flex items-start gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-                <span>
-                  <strong className="text-[var(--k-text)]">Zero installation:</strong> Quick One-Time mode requires no admin rights and deletes its ephemeral key the moment you disconnect.
-                </span>
+                <span>Nothing is installed — closes cleanly when you finish.</span>
               </div>
               <div className="flex items-start gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-                <span>
-                  <strong className="text-[var(--k-text)]">Full control:</strong> Toggle screen, clipboard, or file transfer live and hit the red <em>Disconnect & Revoke</em> button anytime.
-                </span>
+                <span>You can pause permissions or hit Disconnect anytime.</span>
               </div>
             </div>
           </div>

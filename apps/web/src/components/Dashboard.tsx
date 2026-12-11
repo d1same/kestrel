@@ -1,30 +1,33 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Monitor,
-  Wrench,
-  FileText,
-  Puzzle,
+  MonitorPlay,
+  MonitorOff,
+  MousePointerClick,
+  LifeBuoy,
+  ScrollText,
+  SlidersHorizontal,
   Settings,
   Download,
   Search,
-  ShieldCheck,
   Plus,
   Terminal,
   FolderOpen,
-  Lock,
+  Clipboard,
+  Volume2,
+  MessageSquare,
   Trash2,
   Power,
   LogOut,
   Copy,
   Check,
-  Radio,
   Laptop,
   Server,
   RefreshCw,
   Sun,
   Moon,
   Cpu,
-  StickyNote,
+  Pencil,
   KeyRound,
 } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
@@ -314,10 +317,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
           {(
             [
               { id: 'devices', label: 'Devices', icon: Monitor },
-              { id: 'quick_support', label: 'Quick Support', icon: Wrench },
-              { id: 'downloads', label: 'Apps & Installers', icon: Download },
-              { id: 'audit', label: 'Audit Logs', icon: FileText },
-              { id: 'plugins', label: 'Capabilities', icon: Puzzle },
+              { id: 'quick_support', label: 'Quick Support', icon: LifeBuoy },
+              { id: 'downloads', label: 'Installers', icon: Download },
+              { id: 'audit', label: 'Activity', icon: ScrollText },
+              { id: 'plugins', label: 'Permissions', icon: SlidersHorizontal },
               { id: 'settings', label: 'Settings', icon: Settings },
             ] as const
           ).map(({ id, label, icon: Icon }) => (
@@ -422,18 +425,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <div className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 text-[11px] font-medium">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              E2EE X25519 + AES-256
-            </div>
-
             <button
               onClick={() => {
                 setQuickJoinCode('');
                 setQuickJoinOpen(true);
               }}
               className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
-              title="Join a friend's Quick Support session using their 6-digit code"
+              title="Join a Quick Support session with a 6-digit code"
             >
               <KeyRound className="w-3.5 h-3.5" />
               Join Code
@@ -444,7 +442,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               className="px-3 py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
             >
               <Plus className="w-3.5 h-3.5" />
-              Create Support Link
+              Support Link
             </button>
           </div>
         </header>
@@ -475,40 +473,38 @@ export const Dashboard: React.FC<DashboardProps> = ({
               </div>
 
               {filteredDevices.length === 0 ? (
-                <div className="p-7 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] text-center space-y-4">
-                  <Server className="w-8 h-8 text-[var(--k-text-muted)] mx-auto" />
+                <div className="p-8 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] text-center space-y-4">
+                  <Monitor className="w-8 h-8 text-[var(--k-text-muted)] mx-auto" />
                   <div>
-                    <h2 className="text-sm font-semibold">No Devices Connected Yet</h2>
-                    <p className="text-xs text-[var(--k-text-muted)] mt-1 max-w-md mx-auto">
-                      Install <code className="text-[var(--k-text)]">kestrel-agent</code> from the{' '}
-                      <button
-                        onClick={() => setNav('downloads')}
-                        className="underline underline-offset-2 text-[var(--k-text)]"
-                      >
-                        Apps & Agents
-                      </button>{' '}
-                      tab on Windows, macOS, or Linux, or run the command below:
+                    <h2 className="text-sm font-semibold">No Devices Yet</h2>
+                    <p className="text-xs text-[var(--k-text-muted)] mt-1">
+                      Install Kestrel Host Agent on any computer you want to access remotely.
                     </p>
                   </div>
-                  <div className="max-w-2xl mx-auto p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex items-center justify-between gap-2 text-left">
-                    <code className="text-[11px] text-[var(--k-text)] break-all">{agentEnrollCmd}</code>
+                  <div className="flex items-center justify-center gap-2">
+                    <button
+                      onClick={() => setNav('downloads')}
+                      className="px-4 py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs inline-flex items-center gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download Host Agent
+                    </button>
                     <button
                       onClick={async () => {
                         if (await copyText(agentEnrollCmd)) {
                           setCopiedCmd(true);
-                          showToast('Enrollment command copied');
+                          showToast('CLI command copied');
                           setTimeout(() => setCopiedCmd(false), 2000);
                         }
                       }}
-                      aria-label="Copy enrollment command"
-                      title="Copy enrollment command"
-                      className="p-1.5 rounded-md bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)] hover:text-[var(--k-text)] shrink-0"
+                      className="px-3 py-2 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1.5"
                     >
                       {copiedCmd ? (
                         <Check className="w-3.5 h-3.5 text-emerald-500" />
                       ) : (
                         <Copy className="w-3.5 h-3.5" />
                       )}
+                      Copy CLI
                     </button>
                   </div>
                 </div>
@@ -530,7 +526,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-1.5 min-w-0">
+                          <div className="flex items-center gap-2 min-w-0" title={d.device_id}>
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${
+                                d.online ? 'bg-emerald-500' : 'bg-zinc-600'
+                              }`}
+                            />
                             <span className="font-semibold text-sm truncate">{d.name}</span>
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--k-bg)] border border-[var(--k-border)] text-[var(--k-text-muted)] capitalize shrink-0">
                               {d.os}
@@ -551,21 +552,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 })
                               }
                               aria-label={`Edit notes for ${d.name}`}
-                              title="Edit Device Notes & Tags"
-                              className="text-[var(--k-text-subtle)] hover:text-[var(--k-text)]"
+                              title="Notes & Tags"
+                              className="p-1 rounded text-[var(--k-text-subtle)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
                             >
-                              <StickyNote className="w-3.5 h-3.5" />
+                              <Pencil className="w-3.5 h-3.5" />
                             </button>
-                            <Lock
-                              className={`w-3.5 h-3.5 ${
-                                d.online ? 'text-emerald-500' : 'text-[var(--k-text-subtle)]'
-                              }`}
-                            />
                             <button
                               onClick={() => handleRevokeDevice(d)}
-                              aria-label={`Revoke ${d.name}`}
-                              title="Revoke Device"
-                              className="text-[var(--k-text-subtle)] hover:text-red-400"
+                              aria-label={`Remove ${d.name}`}
+                              title="Remove Device"
+                              className="p-1 rounded text-[var(--k-text-subtle)] hover:text-red-400 hover:bg-red-500/10"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -581,8 +577,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             />
                           ) : (
                             <div className="flex flex-col items-center gap-1 text-[var(--k-text-subtle)] text-xs">
-                              <Laptop className="w-6 h-6" />
-                              <span>{d.online ? 'Waiting for preview...' : 'Offline'}</span>
+                              {d.os === 'linux' ? (
+                                <Server className="w-6 h-6" />
+                              ) : d.os === 'macos' ? (
+                                <Laptop className="w-6 h-6" />
+                              ) : (
+                                <Monitor className="w-6 h-6" />
+                              )}
+                              <span>{d.online ? 'Ready to connect' : 'Offline'}</span>
                             </div>
                           )}
                           {d.pairing_code_active && (
@@ -592,37 +594,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           )}
                         </div>
 
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between text-[11px]">
-                            <span
-                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border tabular-nums ${
-                                d.online
-                                  ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-500'
-                                  : 'bg-[var(--k-surface-2)] border-[var(--k-border)] text-[var(--k-text-muted)]'
-                              }`}
-                            >
-                              <Radio className="w-3 h-3" />
-                              {d.online
-                                ? `${d.latency_ms ?? 8} ms • ${d.connection_path}`
-                                : 'Offline'}
-                            </span>
-                            <span className="font-mono text-[10px] text-[var(--k-text-subtle)]">
-                              {d.device_id}
-                            </span>
-                          </div>
-
-                          <div className="flex items-center justify-between text-xs font-mono text-[var(--k-text-muted)] tabular-nums">
-                            <span>
-                              CPU <strong className="text-[var(--k-text)]">{cpu.toFixed(0)}%</strong> • RAM{' '}
-                              <strong className="text-[var(--k-text)]">{ramPct}%</strong>
-                            </span>
-                            <div className="w-20 h-1.5 rounded-full bg-[var(--k-bg)] overflow-hidden">
-                              <div
-                                className="h-full bg-emerald-500 rounded-full"
-                                style={{ width: `${Math.min(100, Math.max(6, cpu))}%` }}
-                              />
-                            </div>
-                          </div>
+                        <div className="flex items-center justify-between text-[11px] font-mono text-[var(--k-text-muted)] tabular-nums">
+                          <span>
+                            {d.online ? `${d.latency_ms ?? 8} ms` : 'Offline'}
+                          </span>
+                          <span>
+                            CPU <strong className="text-[var(--k-text)]">{cpu.toFixed(0)}%</strong> • RAM{' '}
+                            <strong className="text-[var(--k-text)]">{ramPct}%</strong>
+                          </span>
                         </div>
 
                         {(d.notes || (d.tags && d.tags.length > 0)) && (
@@ -652,8 +631,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             <>
                               <button
                                 onClick={() => startConnect(d)}
-                                className="py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs transition"
+                                className="py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs inline-flex items-center justify-center gap-1 transition"
                               >
+                                <MonitorPlay className="w-3.5 h-3.5" />
                                 Connect
                               </button>
                               <button
@@ -835,80 +815,81 @@ export const Dashboard: React.FC<DashboardProps> = ({
           )}
 
           {nav === 'plugins' && (
-            <div className="space-y-4">
+            <div className="space-y-4 max-w-5xl">
               <div>
-                <h1 className="text-base font-semibold">Capabilities & Modular Channels</h1>
+                <h1 className="text-base font-semibold">Default Permissions</h1>
                 <p className="text-xs text-[var(--k-text-muted)]">
-                  Toggle default E2EE capability policies across your fleet. Each module runs over an isolated encrypted channel.
+                  Choose which features are allowed by default when connecting to your computers.
                 </p>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                 {(
                   [
                     {
-                      ch: '0x01',
                       key: 'view_screen',
-                      name: 'Adaptive 4:4:4 & HW H.264 Video',
-                      desc: 'Raw binary E2EE frames, 60 FPS WebCodecs H.264, and automatic lossless PNG photo-edit sharpen pass.',
+                      icon: Monitor,
+                      name: 'Screen Viewing',
+                      desc: 'High-speed H.264 video and crisp 4:4:4 photo/video editing frames.',
                     },
                     {
-                      ch: '0x02',
                       key: 'input_control',
-                      name: 'Native Input & Touch Trackpad',
-                      desc: 'Cross-platform Enigo keyboard/mouse injection + Android virtual trackpad.',
+                      icon: MousePointerClick,
+                      name: 'Mouse & Keyboard',
+                      desc: 'Remote pointer, keyboard, voice dictation, and mobile trackpad.',
                     },
                     {
-                      ch: '0x03',
                       key: 'clipboard',
-                      name: 'Clipboard Sync',
-                      desc: 'Push clipboard text directly into remote sessions with manual public-PC guard.',
+                      icon: Clipboard,
+                      name: 'Two-Way Clipboard',
+                      desc: 'Copy and paste seamlessly between your device and the remote PC.',
                     },
                     {
-                      ch: '0x04',
                       key: 'file_transfer',
-                      name: 'BLAKE3 Encrypted File Vault',
-                      desc: 'Chunked resumable file upload/download with cryptographic BLAKE3 verification.',
+                      icon: FolderOpen,
+                      name: 'File Transfer',
+                      desc: 'Encrypted upload and download with integrity checks.',
                     },
                     {
-                      ch: '0x05',
                       key: 'shell',
-                      name: 'Headless PTY Shell',
-                      desc: 'Interactive PowerShell/Bash/Zsh terminal over E2EE (<100 KB bandwidth).',
+                      icon: Terminal,
+                      name: 'Background Shell',
+                      desc: 'PowerShell / Bash terminal without opening the remote screen.',
                     },
                     {
-                      ch: '0x06',
                       key: 'audio',
-                      name: '48kHz Stereo System Audio',
-                      desc: 'Low-latency synced remote audio stream for video editing timelines.',
+                      icon: Volume2,
+                      name: 'System Audio',
+                      desc: 'Stream remote stereo audio during video editing or playback.',
                     },
                     {
-                      ch: '0x07',
                       key: 'privacy_curtain',
-                      name: 'Privacy Curtain Mode',
-                      desc: 'Blank remote physical monitor while working privately from another location.',
+                      icon: MonitorOff,
+                      name: 'Screen Blank & Input Lock',
+                      desc: 'Black out physical monitors and disable remote mouse/keyboard.',
                     },
                     {
-                      ch: '0x08',
                       key: 'annotation',
-                      name: 'Support Laser Annotation & Chat',
-                      desc: 'Encrypted support chat and on-screen pointer guidance for friends & family.',
+                      icon: MessageSquare,
+                      name: 'Chat & Laser Pointer',
+                      desc: 'Encrypted chat and on-screen pointer during support sessions.',
                     },
                   ] as const
                 ).map((item) => {
                   const enabled = policies ? policies.default_capabilities[item.key] : true;
+                  const CapIcon = item.icon;
                   return (
                     <div
-                      key={item.ch}
+                      key={item.key}
                       className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] flex flex-col justify-between gap-3"
                     >
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between">
-                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--k-bg)] border border-[var(--k-border)] text-[var(--k-text-muted)]">
-                            CH {item.ch}
-                          </span>
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="w-8 h-8 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] flex items-center justify-center">
+                            <CapIcon className="w-4 h-4 text-[var(--k-text)]" />
+                          </div>
                           <button
                             onClick={() => togglePolicyCap(item.key)}
-                            className={`px-2 py-0.5 rounded-md text-[11px] font-medium border transition ${
+                            className={`px-2.5 py-0.5 rounded-md text-[11px] font-medium border transition ${
                               enabled
                                 ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/25'
                                 : 'bg-[var(--k-bg)] text-[var(--k-text-subtle)] border-[var(--k-border)]'
@@ -918,7 +899,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           </button>
                         </div>
                         <div className="font-semibold text-sm">{item.name}</div>
-                        <p className="text-xs text-[var(--k-text-muted)] leading-relaxed">{item.desc}</p>
+                        <p className="text-xs text-[var(--k-text-muted)] leading-snug">{item.desc}</p>
                       </div>
                     </div>
                   );

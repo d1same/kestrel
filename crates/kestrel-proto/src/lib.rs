@@ -281,6 +281,9 @@ pub enum E2eePayload {
     PrivacyCurtain {
         enabled: bool,
     },
+    BlockRemoteInput {
+        enabled: bool,
+    },
     SpecialAction {
         action: SpecialActionKind,
     },

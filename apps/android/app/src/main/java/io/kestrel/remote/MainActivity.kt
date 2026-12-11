@@ -113,12 +113,13 @@ class MainActivity : AppCompatActivity() {
                 override fun onPermissionRequest(request: PermissionRequest) {
                     val reqOrigin = extractOrigin(request.origin?.toString())
                     val pinned = allowedOrigin
-                    val onlyVideo = request.resources.filter {
-                        it == PermissionRequest.RESOURCE_VIDEO_CAPTURE
+                    val allowedResources = request.resources.filter {
+                        it == PermissionRequest.RESOURCE_VIDEO_CAPTURE ||
+                            it == PermissionRequest.RESOURCE_AUDIO_CAPTURE
                     }.toTypedArray()
                     runOnUiThread {
-                        if (pinned != null && reqOrigin == pinned && onlyVideo.isNotEmpty()) {
-                            request.grant(onlyVideo)
+                        if (pinned != null && reqOrigin == pinned && allowedResources.isNotEmpty()) {
+                            request.grant(allowedResources)
                         } else {
                             request.deny()
                         }
@@ -217,15 +218,12 @@ class MainActivity : AppCompatActivity() {
 <body>
   <div class="card">
     <h1>Kestrel Console</h1>
-    <p>Enter your private Kestrel server URL (Pangolin HTTPS tunnel or Tailscale/WireGuard VPN).</p>
+    <p>Enter your Kestrel server address to connect.</p>
     <form id="f">
       <label for="u">Server URL</label>
       <input id="u" type="url" placeholder="https://remote.example.com" required />
       <button type="submit">Connect</button>
     </form>
-    <div class="hint">
-      End-to-end encrypted (X25519 + AES-256-GCM). Includes Virtual Trackpad, Quick-Key toolbar, and Public-PC QR approval.
-    </div>
   </div>
   <script>
     document.getElementById('f').addEventListener('submit', function(e) {

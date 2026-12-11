@@ -216,15 +216,12 @@ const LAUNCHER_HTML: &str = r#"<!doctype html>
 <body>
   <div class="card">
     <h1>Kestrel Console</h1>
-    <p>Native desktop app to pick and control your remote computers — connects over Pangolin, Tailscale/WireGuard VPN, or LAN.</p>
+    <p>Enter your Kestrel server address to connect.</p>
     <form id="f">
-      <label for="u">Kestrel Server URL</label>
-      <input id="u" type="text" placeholder="https://remote.example.com or http://192.0.2.10:8443" autofocus required />
-      <button type="submit">Connect to Server</button>
+      <label for="u">Server URL</label>
+      <input id="u" type="text" placeholder="https://remote.example.com" autofocus required />
+      <button type="submit">Connect</button>
     </form>
-    <div class="hint">
-      <strong>Photo &amp; Video Editing Ready:</strong> Native WebView2 hardware WebCodecs decoding without browser tabs stealing Ctrl+W / Ctrl+N / Alt+Tab shortcuts.
-    </div>
     <div class="keys">
       <span>F11: Fullscreen</span>
       <span>Ctrl+Shift+L: Switch Server</span>
@@ -296,12 +293,17 @@ fn main() -> anyhow::Result<()> {
     let ipc_allowed_origin = Arc::clone(&allowed_origin);
     let nav_launcher_active = Arc::clone(&launcher_active);
     let nav_allowed_origin = Arc::clone(&allowed_origin);
+    let popup_allowed_origin = Arc::clone(&allowed_origin);
 
     let mut web_context = WebContext::new(Some(webview_data_dir()));
 
     let mut builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((9, 9, 11, 255))
         .with_initialization_script(DESKTOP_INIT_SCRIPT)
+        .with_new_window_req_handler(move |target_url| {
+            let allowed = popup_allowed_origin.lock().unwrap().clone();
+            is_navigation_allowed(&target_url, false, allowed.as_deref())
+        })
         .with_navigation_handler(move |target_url| {
             let is_launcher = nav_launcher_active.load(Ordering::SeqCst);
             let mut guard = nav_allowed_origin.lock().unwrap();

@@ -4,12 +4,13 @@ import {
   QrCode,
   ShieldCheck,
   KeyRound,
+  Lock,
+  MonitorSmartphone,
   RefreshCw,
   Copy,
   Check,
   Trash2,
   Globe,
-  Network,
   Camera,
   X,
 } from 'lucide-react';
@@ -170,34 +171,28 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         </p>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Connectivity & Zero-Port Transport Summary */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 max-w-5xl">
+        {/* Server Address */}
         <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3">
           <div className="flex items-center gap-2">
             <Globe className="w-4 h-4 text-[var(--k-text-muted)]" />
-            <h2 className="text-sm font-semibold">Transport & Zero-Port Connectivity</h2>
+            <h2 className="text-sm font-semibold">Server Address</h2>
           </div>
           <div className="space-y-2 text-xs">
             <div className="flex items-center justify-between p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)]">
-              <span className="text-[var(--k-text-muted)]">Public / Tunnel URL</span>
-              <span className="font-mono text-[11px]">{publicUrl || 'Not set (Using current host)'}</span>
+              <span className="text-[var(--k-text-muted)]">Public URL</span>
+              <span className="font-mono text-[11px]">{publicUrl || 'Current host'}</span>
             </div>
             <div className="flex items-center justify-between p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)]">
-              <span className="text-[var(--k-text-muted)]">Agent WebSocket Endpoint</span>
+              <span className="text-[var(--k-text-muted)]">Agent Endpoint</span>
               <span className="font-mono text-[11px] truncate max-w-[230px]" title={wsUrl}>
                 {wsUrl}
               </span>
             </div>
           </div>
-          <div className="p-3 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[11px] text-[var(--k-text-muted)] space-y-1">
-            <div className="font-medium text-[var(--k-text)] flex items-center gap-1.5">
-              <Network className="w-3.5 h-3.5" />
-              Works with Pangolin, Tailscale/WireGuard VPN, or LAN
-            </div>
-            <p>
-              <strong>No Pangolin?</strong> Set <code className="text-[var(--k-text)]">KESTREL_PUBLIC_URL</code> to your Tailscale MagicDNS URL or WireGuard VPN IP (e.g. <code className="text-[var(--k-text)]">http://100.64.0.10:8449</code>) — still 0 router ports open and full E2EE.
-            </p>
-          </div>
+          <p className="text-[11px] text-[var(--k-text-muted)]">
+            Works over Pangolin, Tailscale/WireGuard VPN, or LAN with zero open router ports.
+          </p>
         </div>
 
         {/* Enroll Permanent Device + Token Rotation */}
@@ -383,9 +378,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           )}
         </div>
 
-        {/* Change Vault Password */}
+        {/* Change Password */}
         <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3">
-          <h2 className="text-sm font-semibold">Change Vault Password</h2>
+          <div className="flex items-center gap-2">
+            <Lock className="w-4 h-4 text-[var(--k-text-muted)]" />
+            <h2 className="text-sm font-semibold">Change Password</h2>
+          </div>
           <form onSubmit={handleChangePassword} className="space-y-2.5">
             <input
               type="password"
@@ -419,7 +417,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         {/* Active Login Sessions Manager */}
         <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">Active Login Sessions ({sessions.length})</h2>
+            <div className="flex items-center gap-2">
+              <MonitorSmartphone className="w-4 h-4 text-[var(--k-text-muted)]" />
+              <h2 className="text-sm font-semibold">Active Sessions ({sessions.length})</h2>
+            </div>
             <button
               onClick={async () => {
                 const res = await api.revokeAllOtherSessions();

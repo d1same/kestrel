@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { ShieldCheck, Lock, QrCode, KeyRound, Eye, EyeOff, Laptop } from 'lucide-react';
+import { Lock, QrCode, KeyRound, Eye, EyeOff, Laptop } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
 
 interface AuthGateProps {
@@ -106,18 +106,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   return (
     <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text)] flex items-center justify-center p-4">
       <div className="w-full max-w-[400px] bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-6 shadow-sm">
-        <div className="flex items-center justify-between mb-6 pb-4 border-b border-[var(--k-border)]">
-          <div className="flex items-center gap-2.5">
-            <img src="/icon-192.png" alt="Kestrel" className="w-8 h-8 rounded-lg" />
-            <div>
-              <h1 className="text-base font-semibold tracking-tight leading-tight">Kestrel</h1>
-              <p className="text-[11px] text-[var(--k-text-muted)]">Private E2EE Remote Access</p>
-            </div>
+        <div className="flex items-center gap-2.5 mb-5 pb-4 border-b border-[var(--k-border)]">
+          <img src="/icon-192.png" alt="Kestrel" className="w-8 h-8 rounded-lg" />
+          <div>
+            <h1 className="text-base font-semibold tracking-tight leading-tight">Kestrel</h1>
+            <p className="text-xs text-[var(--k-text-muted)]">Private Remote Access</p>
           </div>
-          <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
-            <ShieldCheck className="w-3 h-3" />
-            Zero-Knowledge
-          </span>
         </div>
 
         {initialized && (
@@ -150,9 +144,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         )}
 
         {!initialized && (
-          <div className="mb-5 p-3 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs text-[var(--k-text-muted)]">
-            <strong className="block text-[var(--k-text)] mb-0.5">First-Time Vault Setup</strong>
-            Create your administrator account (Argon2id hashed). Session encryption keys are negotiated peer-to-peer and never stored on the relay.
+          <div className="mb-4 p-3 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs text-[var(--k-text-muted)]">
+            <strong className="block text-[var(--k-text)] mb-0.5">Create Admin Account</strong>
+            Set up your username and password to secure this Kestrel server.
           </div>
         )}
 
@@ -234,10 +228,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               <div className="text-xs leading-snug">
                 <span className="text-[var(--k-text)] font-medium flex items-center gap-1.5">
                   <Laptop className="w-3.5 h-3.5 text-[var(--k-text-muted)]" />
-                  Public Computer Mode (RAM-Only)
+                  Public Computer Mode
                 </span>
                 <span className="text-[var(--k-text-muted)] block mt-0.5 text-[11px]">
-                  Zero localStorage or disk writes; session clears on tab close.
+                  Don&apos;t save login on this device; clears when closed.
                 </span>
               </div>
             </label>
