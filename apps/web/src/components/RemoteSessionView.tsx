@@ -1,0 +1,1292 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Terminal as XTerm } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import {
+  ShieldCheck,
+  Monitor,
+  EyeOff,
+  Video,
+  Volume2,
+  VolumeX,
+  ExternalLink,
+  PanelRight,
+  FolderOpen,
+  Terminal,
+  Wrench,
+  MessageSquare,
+  Upload,
+  Download,
+  Lock,
+  Command,
+  Clipboard,
+  Send,
+  Smartphone,
+  Cpu,
+  ChevronRight,
+  ArrowUp,
+  RefreshCw,
+} from 'lucide-react';
+import { E2eeRemoteSession } from '../lib/session';
+import { blake3Hex, fromBase64, toBase64 } from '../lib/crypto';
+import {
+  isWebCodecsH264Supported,
+  LowLatencyAudioPlayer,
+  WebCodecsH264Player,
+} from '../lib/media';
+import {
+  Capabilities,
+  ChannelId,
+  DeviceSummary,
+  E2eePayload,
+  FileEntry,
+  MonitorInfo,
+} from '../lib/types';
+
+interface RemoteSessionViewProps {
+  device: DeviceSummary;
+  username: string;
+  initialTab?: 'files' | 'terminal' | 'tools' | 'chat';
+  initialMonitor?: number;
+  pairingCode?: string;
+  onExit: () => void;
+}
+
+const QUALITY_PRESETS = {
+  studio_lossless: {
+    label: 'Studio 4:4:4 Lossless',
+    fps: 24,
+    quality: 92,
+    scale: 1.0,
+    lossless_sharpen: true,
+    native_res: true,
+  },
+  video_60: {
+    label: '60 FPS Video Edit',
+    fps: 60,
+    quality: 80,
+    scale: 1.0,
+    lossless_sharpen: true,
+    native_res: true,
+  },
+  crisp_4k: {
+    label: 'Crisp Native',
+    fps: 18,
+    quality: 88,
+    scale: 1.0,
+    lossless_sharpen: true,
+    native_res: true,
+  },
+  balanced: {
+    label: 'Balanced',
+    fps: 24,
+    quality: 74,
+    scale: 0.85,
+    lossless_sharpen: true,
+    native_res: false,
+  },
+  low: {
+    label: 'Low Bandwidth',
+    fps: 10,
+    quality: 48,
+    scale: 0.55,
+    lossless_sharpen: false,
+    native_res: false,
+  },
+} as const;
+
+type QualityKey = keyof typeof QUALITY_PRESETS;
+
+export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
+  device,
+  username,
+  initialTab,
+  initialMonitor = 0,
+  pairingCode,
+  onExit,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sessionRef = useRef<E2eeRemoteSession | null>(null);
+  const h264PlayerRef = useRef<WebCodecsH264Player | null>(null);
+  const audioPlayerRef = useRef<LowLatencyAudioPlayer | null>(null);
+  const termContainerRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<XTerm | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const shellIdRef = useRef<string>('sh_main');
+  const shellOpenedRef = useRef<boolean>(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const downloadsRef = useRef<Map<string, { filename: string; chunks: Uint8Array[]; total: number }>>(
+    new Map()
+  );
+
+  const [status, setStatus] = useState<'connecting' | 'connected' | 'error'>('connecting');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [grantedCaps, setGrantedCaps] = useState<Capabilities>(device.capabilities);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>(device.telemetry?.monitors || []);
+  const [monitorIdx, setMonitorIdx] = useState<number>(initialMonitor);
+  const [quality, setQuality] = useState<QualityKey>('studio_lossless');
+  const [fps, setFps] = useState<number>(0);
+  const [latencyMs, setLatencyMs] = useState<number>(device.latency_ms ?? 12);
+  const [frameSize, setFrameSize] = useState<{ w: number; h: number }>({ w: 1920, h: 1080 });
+  const [isLosslessFrame, setIsLosslessFrame] = useState<boolean>(false);
+  const [activeCodecLabel, setActiveCodecLabel] = useState<string>('4:4:4');
+  const [pixelMode, setPixelMode] = useState<'fit' | 'native'>('fit');
+  const [audioEnabled, setAudioEnabled] = useState<boolean>(false);
+  const [viewOnly, setViewOnly] = useState<boolean>(false);
+  const [curtain, setCurtain] = useState<boolean>(false);
+  const [clipboardSync, setClipboardSync] = useState<boolean>(true);
+  const [recording, setRecording] = useState<boolean>(false);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(Boolean(initialTab));
+  const [drawerTab, setDrawerTab] = useState<'files' | 'terminal' | 'tools' | 'chat'>(
+    initialTab || 'files'
+  );
+  const [mobilePadOpen, setMobilePadOpen] = useState<boolean>(
+    typeof window !== 'undefined' && window.innerWidth < 768
+  );
+
+  // Files state
+  const [currentPath, setCurrentPath] = useState<string>('~');
+  const [files, setFiles] = useState<FileEntry[]>([]);
+  const [fileStatus, setFileStatus] = useState<string | null>(null);
+
+  // Chat state
+  const [chatMessages, setChatMessages] = useState<Array<{ sender: string; text: string }>>([]);
+  const [chatInput, setChatInput] = useState<string>('');
+
+  // Plugin Inspector state
+  const [inspectorData, setInspectorData] = useState<{
+    host?: string;
+    kernel?: string;
+    processes?: Array<{ pid: number; name: string; memory_mb: number; cpu: number }>;
+  } | null>(null);
+
+  // Mobile trackpad cursor state
+  const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  const lastTouchRef = useRef<{ x: number; y: number } | null>(null);
+  const frameCounterRef = useRef<number>(0);
+
+  // FPS counter tick
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      setFps(frameCounterRef.current);
+      frameCounterRef.current = 0;
+    }, 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  // Multi-monitor instant hotkeys (Ctrl+Alt+1..4)
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.altKey && ['1', '2', '3', '4'].includes(e.key)) {
+        const idx = Number(e.key) - 1;
+        if (idx >= 0 && idx < monitors.length) {
+          e.preventDefault();
+          applyStreamSettings(idx, quality);
+        }
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [monitors.length, quality]);
+
+  // Connect E2EE session + initialize WebCodecs H.264 & Audio engines
+  useEffect(() => {
+    const h264Player = new WebCodecsH264Player((vframe) => {
+      const canvas = canvasRef.current;
+      if (canvas) {
+        if (canvas.width !== vframe.displayWidth || canvas.height !== vframe.displayHeight) {
+          canvas.width = vframe.displayWidth;
+          canvas.height = vframe.displayHeight;
+        }
+        const ctx = canvas.getContext('2d');
+        ctx?.drawImage(vframe, 0, 0);
+      }
+      vframe.close();
+    });
+    const audioPlayer = new LowLatencyAudioPlayer();
+    h264PlayerRef.current = h264Player;
+    audioPlayerRef.current = audioPlayer;
+
+    const sess = new E2eeRemoteSession(
+      device,
+      username,
+      {
+        onAccepted: ({ grantedCaps: caps, monitors: mons }) => {
+          setGrantedCaps(caps);
+          if (mons.length > 0) setMonitors(mons);
+          setStatus('connected');
+          const preset = QUALITY_PRESETS[quality];
+          sess.sendPayload(ChannelId.Control, {
+            kind: 'stream_config',
+            monitor_id: initialMonitor,
+            fps: preset.fps,
+            quality: preset.quality,
+            scale: preset.scale,
+            paused: false,
+            lossless_sharpen: preset.lossless_sharpen,
+            native_res: preset.native_res,
+            prefer_hw_h264: quality === 'video_60' && isWebCodecsH264Supported(),
+            audio_enabled: false,
+          });
+          if (caps.file_transfer) {
+            sess.sendPayload(ChannelId.Files, {
+              kind: 'file_list_req',
+              req_id: 'init',
+              path: '~',
+            });
+          }
+        },
+        onLatency: (ms) => setLatencyMs(ms),
+        onPayload: (_channel, payload) => handleIncomingPayload(payload),
+        onClosed: (reason) => {
+          setStatus('error');
+          setErrorMsg(`Session ended: ${reason}`);
+        },
+        onError: (msg) => {
+          setStatus('error');
+          setErrorMsg(msg);
+        },
+      },
+      pairingCode
+    );
+    sessionRef.current = sess;
+    sess.connect();
+
+    return () => {
+      sess.close('component_unmount');
+      sessionRef.current = null;
+      h264Player.close();
+      audioPlayer.close();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [device.device_id]);
+
+  // Initialize xterm.js when Terminal tab is opened
+  useEffect(() => {
+    if (!drawerOpen || drawerTab !== 'terminal' || status !== 'connected') return;
+    if (!termContainerRef.current) return;
+
+    if (!termRef.current) {
+      const term = new XTerm({
+        cursorBlink: true,
+        fontSize: 12,
+        fontFamily: 'JetBrains Mono, Consolas, monospace',
+        theme: {
+          background: '#0B0E14',
+          foreground: '#E2E8F0',
+          cursor: '#22D3EE',
+          selectionBackground: '#22D3EE44',
+        },
+      });
+      const fit = new FitAddon();
+      term.loadAddon(fit);
+      term.open(termContainerRef.current);
+      fit.fit();
+      termRef.current = term;
+      fitRef.current = fit;
+
+      term.onData((data) => {
+        const bytes = new TextEncoder().encode(data);
+        sessionRef.current?.sendPayload(ChannelId.Shell, {
+          kind: 'shell_input',
+          shell_id: shellIdRef.current,
+          data_b64: toBase64(bytes),
+        });
+      });
+
+      if (!shellOpenedRef.current && grantedCaps.shell) {
+        shellOpenedRef.current = true;
+        sessionRef.current?.sendPayload(ChannelId.Shell, {
+          kind: 'shell_open',
+          shell_id: shellIdRef.current,
+          cols: term.cols || 80,
+          rows: term.rows || 24,
+        });
+      }
+    } else {
+      setTimeout(() => fitRef.current?.fit(), 50);
+    }
+  }, [drawerOpen, drawerTab, status, grantedCaps.shell]);
+
+  const handleIncomingPayload = (payload: E2eePayload) => {
+    switch (payload.kind) {
+      case 'video_frame': {
+        frameCounterRef.current += 1;
+        setFrameSize({ w: payload.width, h: payload.height });
+        setIsLosslessFrame(Boolean(payload.is_lossless_sharpen || payload.codec === 'png_lossless'));
+        const bytes =
+          payload.raw_bytes ?? (payload.data_b64 ? fromBase64(payload.data_b64) : null);
+        if (!bytes) break;
+
+        if (payload.codec === 'h264') {
+          setActiveCodecLabel('H264 HW');
+          h264PlayerRef.current?.decodeAnnexB(bytes, payload.is_keyframe);
+          break;
+        }
+
+        setActiveCodecLabel(payload.codec === 'png_lossless' ? '4:4:4 LOSSLESS' : 'BIN-E2EE');
+        const mime = payload.codec === 'png_lossless' ? 'image/png' : 'image/jpeg';
+        const blob = new Blob([bytes], { type: mime });
+        createImageBitmap(blob)
+          .then((bmp) => {
+            const canvas = canvasRef.current;
+            if (!canvas) {
+              bmp.close();
+              return;
+            }
+            if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+              canvas.width = bmp.width;
+              canvas.height = bmp.height;
+            }
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.drawImage(bmp, 0, 0);
+            }
+            bmp.close();
+          })
+          .catch(() => {});
+        break;
+      }
+      case 'audio_pcm': {
+        audioPlayerRef.current?.playPcm16(
+          payload.pcm_bytes,
+          payload.sample_rate,
+          payload.channels
+        );
+        break;
+      }
+      case 'file_list_resp': {
+        setCurrentPath(payload.path);
+        setFiles(payload.entries);
+        if (payload.error) setFileStatus(`Error: ${payload.error}`);
+        else setFileStatus(null);
+        break;
+      }
+      case 'file_chunk': {
+        const map = downloadsRef.current;
+        let rec = map.get(payload.transfer_id);
+        if (!rec) {
+          rec = { filename: payload.filename, chunks: [], total: payload.total_size };
+          map.set(payload.transfer_id, rec);
+        }
+        const chunkBytes = payload.data_b64 ? fromBase64(payload.data_b64) : new Uint8Array(0);
+        rec.chunks.push(chunkBytes);
+        setFileStatus(`Downloading ${payload.filename}...`);
+        if (payload.is_last) {
+          const totalLen = rec.chunks.reduce((acc, c) => acc + c.length, 0);
+          const merged = new Uint8Array(totalLen);
+          let off = 0;
+          for (const c of rec.chunks) {
+            merged.set(c, off);
+            off += c.length;
+          }
+          const verified = !payload.blake3_hex || blake3Hex(merged) === payload.blake3_hex;
+          map.delete(payload.transfer_id);
+          if (!verified) {
+            setFileStatus(`Integrity error (BLAKE3 mismatch) on ${payload.filename}`);
+            return;
+          }
+          const url = URL.createObjectURL(new Blob([merged]));
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = rec.filename;
+          a.click();
+          URL.revokeObjectURL(url);
+          setFileStatus(`Downloaded ${rec.filename} (BLAKE3 verified)`);
+        }
+        break;
+      }
+      case 'file_transfer_ack': {
+        setFileStatus(payload.ok ? `OK: ${payload.message}` : `Failed: ${payload.message}`);
+        if (payload.ok) {
+          sessionRef.current?.sendPayload(ChannelId.Files, {
+            kind: 'file_list_req',
+            req_id: `refresh_${Date.now()}`,
+            path: currentPath,
+          });
+        }
+        break;
+      }
+      case 'shell_output': {
+        const bytes = fromBase64(payload.data_b64);
+        termRef.current?.write(bytes);
+        break;
+      }
+      case 'chat_message': {
+        setChatMessages((prev) => [...prev, { sender: payload.sender, text: payload.text }]);
+        break;
+      }
+      case 'plugin_message': {
+        if (payload.plugin_id === 'system-inspector' && payload.action === 'summary_result') {
+          try {
+            setInspectorData(JSON.parse(payload.payload_json));
+          } catch {
+            // ignore
+          }
+        }
+        break;
+      }
+    }
+  };
+
+  const applyStreamSettings = (
+    nextMon: number,
+    nextQual: QualityKey,
+    nextAudio: boolean = audioEnabled
+  ) => {
+    setMonitorIdx(nextMon);
+    setQuality(nextQual);
+    setAudioEnabled(nextAudio);
+    if (nextAudio) {
+      audioPlayerRef.current?.enable();
+    }
+    const preset = QUALITY_PRESETS[nextQual];
+    sessionRef.current?.sendPayload(ChannelId.Control, {
+      kind: 'stream_config',
+      monitor_id: nextMon,
+      fps: preset.fps,
+      quality: preset.quality,
+      scale: preset.scale,
+      paused: false,
+      lossless_sharpen: preset.lossless_sharpen,
+      native_res: preset.native_res,
+      prefer_hw_h264: nextQual === 'video_60' && isWebCodecsH264Supported(),
+      audio_enabled: nextAudio,
+    });
+  };
+
+  const normCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const y = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+    cursorPosRef.current = { x, y };
+    return { x, y };
+  };
+
+  const mapMouseBtn = (btn: number): 'left' | 'right' | 'middle' =>
+    btn === 2 ? 'right' : btn === 1 ? 'middle' : 'left';
+
+  const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (viewOnly || !grantedCaps.input_control) return;
+    const { x, y } = normCoords(e);
+    sessionRef.current?.sendPayload(ChannelId.Input, { kind: 'mouse_move', x, y });
+  };
+
+  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (viewOnly || !grantedCaps.input_control) return;
+    e.currentTarget.focus();
+    const { x, y } = normCoords(e);
+    sessionRef.current?.sendPayload(ChannelId.Input, {
+      kind: 'mouse_button',
+      button: mapMouseBtn(e.button),
+      pressed: true,
+      x,
+      y,
+    });
+  };
+
+  const handleCanvasMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (viewOnly || !grantedCaps.input_control) return;
+    const { x, y } = normCoords(e);
+    sessionRef.current?.sendPayload(ChannelId.Input, {
+      kind: 'mouse_button',
+      button: mapMouseBtn(e.button),
+      pressed: false,
+      x,
+      y,
+    });
+  };
+
+  const handleCanvasWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (viewOnly || !grantedCaps.input_control) return;
+    sessionRef.current?.sendPayload(ChannelId.Input, {
+      kind: 'mouse_wheel',
+      dx: Math.sign(e.deltaX),
+      dy: Math.sign(e.deltaY) * 2,
+    });
+  };
+
+  const handleCanvasKey = (e: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
+    if (viewOnly || !grantedCaps.input_control) return;
+    e.preventDefault();
+    sessionRef.current?.sendPayload(ChannelId.Input, {
+      kind: 'key_event',
+      code: e.code,
+      key: e.key,
+      pressed,
+      ctrl: e.ctrlKey,
+      alt: e.altKey,
+      shift: e.shiftKey,
+      meta: e.metaKey,
+    });
+  };
+
+  const handleFileUpload = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0 || !sessionRef.current) return;
+    const file = fileList[0];
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const transferId = `up_${Date.now()}`;
+    const digest = blake3Hex(buf);
+    setFileStatus(`Encrypting & uploading ${file.name}...`);
+    sessionRef.current.sendPayload(ChannelId.Files, {
+      kind: 'file_upload_start',
+      transfer_id: transferId,
+      dest_dir: currentPath,
+      filename: file.name,
+      total_size: buf.length,
+    });
+
+    const chunkSize = 160 * 1024;
+    for (let off = 0; off < buf.length || (buf.length === 0 && off === 0); off += chunkSize) {
+      const slice = buf.subarray(off, Math.min(buf.length, off + chunkSize));
+      const isLast = off + chunkSize >= buf.length;
+      sessionRef.current.sendPayload(ChannelId.Files, {
+        kind: 'file_chunk',
+        transfer_id: transferId,
+        filename: file.name,
+        offset: off,
+        total_size: buf.length,
+        data_b64: toBase64(slice),
+        blake3_hex: isLast ? digest : null,
+        is_last: isLast,
+      });
+      if (buf.length === 0) break;
+    }
+  };
+
+  const handlePushClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        sessionRef.current?.sendPayload(ChannelId.Clipboard, { kind: 'clipboard_sync', text });
+      }
+    } catch {
+      // Clipboard API requires user gesture/permission
+    }
+  };
+
+  const toggleRecording = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    if (!recording) {
+      try {
+        const stream = canvas.captureStream(20);
+        const rec = new MediaRecorder(stream, { mimeType: 'video/webm' });
+        recordedChunksRef.current = [];
+        rec.ondataavailable = (ev) => {
+          if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+        };
+        rec.onstop = () => {
+          const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `kestrel-${device.name}-${Date.now()}.webm`;
+          a.click();
+          URL.revokeObjectURL(url);
+        };
+        rec.start();
+        mediaRecorderRef.current = rec;
+        setRecording(true);
+      } catch {
+        setRecording(false);
+      }
+    } else {
+      mediaRecorderRef.current?.stop();
+      mediaRecorderRef.current = null;
+      setRecording(false);
+    }
+  };
+
+  const sendChat = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chatInput.trim()) return;
+    const text = chatInput.trim();
+    sessionRef.current?.sendPayload(ChannelId.Chat, {
+      kind: 'chat_message',
+      sender: username,
+      text,
+      timestamp: Math.floor(Date.now() / 1000),
+    });
+    setChatMessages((prev) => [...prev, { sender: 'You', text }]);
+    setChatInput('');
+  };
+
+  const sendMobileQuickKey = (code: string, key: string) => {
+    sessionRef.current?.sendPayload(ChannelId.Input, {
+      kind: 'key_event',
+      code,
+      key,
+      pressed: true,
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    sessionRef.current?.sendPayload(ChannelId.Input, {
+      kind: 'key_event',
+      code,
+      key,
+      pressed: false,
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 bg-[#080B10] flex flex-col overflow-hidden select-none">
+      {/* Top-Center Floating Translucent Pill HUD */}
+      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 w-max max-w-[96vw]">
+        <div className="flex flex-nowrap items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-[#131822]/95 backdrop-blur-md border border-[#1F2937] shadow-2xl overflow-x-auto">
+          <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold shrink-0 whitespace-nowrap">
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            <span>{device.name}</span>
+          </div>
+
+          <span className="text-[11px] font-mono text-slate-300 px-1 shrink-0 whitespace-nowrap hidden md:inline">
+            {fps} FPS • {latencyMs} ms • {frameSize.w}×{frameSize.h}
+          </span>
+
+          {(isLosslessFrame || activeCodecLabel === 'H264 HW') && (
+            <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 shrink-0 whitespace-nowrap hidden xl:inline">
+              {isLosslessFrame ? '4:4:4 LOSSLESS' : activeCodecLabel}
+            </span>
+          )}
+
+          {monitors.length > 0 && (
+            <div className="flex items-center gap-1 shrink-0">
+              <select
+                value={monitorIdx}
+                onChange={(e) => applyStreamSettings(Number(e.target.value), quality)}
+                className="bg-[#0B0E14] border border-[#1F2937] rounded-lg px-2 py-1 text-xs text-slate-200 focus:outline-none shrink-0 whitespace-nowrap"
+                title="Switch Display (Ctrl+Alt+1..4)"
+              >
+                {monitors.map((m, i) => (
+                  <option key={m.id} value={i}>
+                    Display {i + 1}/{monitors.length} • {m.width}×{m.height}
+                  </option>
+                ))}
+              </select>
+              <button
+                onClick={() => {
+                  const nextMon = monitors.length > 1 ? (monitorIdx + 1) % monitors.length : monitorIdx;
+                  window.open(
+                    `/?popout=${encodeURIComponent(device.device_id)}&monitor=${nextMon}`,
+                    `kestrel-mon-${device.device_id}-${nextMon}`,
+                    'width=1280,height=780'
+                  );
+                }}
+                className="p-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-slate-300 hover:text-cyan-300 shrink-0"
+                title="Pop Out Display in Separate Window (for Dual-Monitor Desks)"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <select
+            value={quality}
+            onChange={(e) => applyStreamSettings(monitorIdx, e.target.value as QualityKey)}
+            className="bg-[#0B0E14] border border-[#1F2937] rounded-lg px-2 py-1 text-xs text-slate-200 focus:outline-none shrink-0 whitespace-nowrap"
+            title="Stream Quality & Color Mode"
+          >
+            {Object.entries(QUALITY_PRESETS).map(([k, v]) => (
+              <option key={k} value={k}>
+                {v.label}
+              </option>
+            ))}
+          </select>
+
+          <button
+            onClick={() => setPixelMode((m) => (m === 'fit' ? 'native' : 'fit'))}
+            className={`px-2 py-1 rounded-lg border text-[11px] font-mono shrink-0 whitespace-nowrap transition ${
+              pixelMode === 'native'
+                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+            }`}
+            title="Toggle Fit-to-Window vs 1:1 Native Pixels (for 4K photo editing)"
+          >
+            {pixelMode === 'native' ? '1:1' : 'Fit'}
+          </button>
+
+          <button
+            onClick={() => applyStreamSettings(monitorIdx, quality, !audioEnabled)}
+            className={`p-1.5 rounded-lg border shrink-0 transition ${
+              audioEnabled
+                ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+            }`}
+            title={audioEnabled ? 'Mute Remote Audio' : 'Stream Remote System Audio (Stereo 48kHz)'}
+          >
+            {audioEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+          </button>
+
+          <button
+            onClick={() => {
+              const next = !curtain;
+              setCurtain(next);
+              sessionRef.current?.sendPayload(ChannelId.Control, {
+                kind: 'privacy_curtain',
+                enabled: next,
+              });
+            }}
+            className={`p-1.5 rounded-lg border transition ${
+              curtain
+                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+            }`}
+            title="Privacy Curtain Mode"
+          >
+            <EyeOff className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={toggleRecording}
+            className={`p-1.5 rounded-lg border transition ${
+              recording
+                ? 'bg-red-500/20 border-red-500/50 text-red-400 animate-pulse'
+                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+            }`}
+            title={recording ? 'Stop Recording (Saves WebM)' : 'Record Session (Local WebM)'}
+          >
+            <Video className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={() => setMobilePadOpen((v) => !v)}
+            className={`p-1.5 rounded-lg border transition ${
+              mobilePadOpen
+                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+            }`}
+            title="Toggle Mobile Touch Trackpad & Quick Keys"
+          >
+            <Smartphone className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={() => setDrawerOpen((v) => !v)}
+            className={`p-1.5 rounded-lg border transition ${
+              drawerOpen
+                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+            }`}
+            title="Toggle Files / Terminal / Tools Drawer"
+          >
+            <PanelRight className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={() => {
+              sessionRef.current?.close('user_disconnect');
+              onExit();
+            }}
+            className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold shrink-0 transition"
+          >
+            Disconnect
+          </button>
+        </div>
+      </div>
+
+      {/* Main Content Area: Remote Desktop Canvas + Collapsible Glass Drawer */}
+      <div className="flex-1 flex min-h-0 relative">
+        <div
+          className={`flex-1 flex bg-[#06080D] relative p-2 pt-16 ${
+            pixelMode === 'native'
+              ? 'items-start justify-start overflow-auto'
+              : 'items-center justify-center overflow-hidden'
+          }`}
+        >
+          {status === 'connecting' && (
+            <div className="text-center space-y-3">
+              <div className="w-10 h-10 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin mx-auto" />
+              <div className="text-sm font-medium text-white">
+                Negotiating X25519 + Ed25519 E2EE Handshake...
+              </div>
+              <div className="text-xs text-slate-400">
+                Verifying host public key fingerprint (Relay-Blind)
+              </div>
+            </div>
+          )}
+
+          {status === 'error' && (
+            <div className="max-w-md p-6 rounded-2xl bg-[#131822] border border-red-500/30 text-center space-y-3">
+              <div className="text-red-400 font-semibold">{errorMsg || 'Connection closed'}</div>
+              <button
+                onClick={onExit}
+                className="px-4 py-2 rounded-xl bg-cyan-400 text-[#0B0E14] text-xs font-semibold"
+              >
+                Return to Fleet Dashboard
+              </button>
+            </div>
+          )}
+
+          <canvas
+            ref={canvasRef}
+            tabIndex={0}
+            onContextMenu={(e) => e.preventDefault()}
+            onMouseMove={handleCanvasMouseMove}
+            onMouseDown={handleCanvasMouseDown}
+            onMouseUp={handleCanvasMouseUp}
+            onWheel={handleCanvasWheel}
+            onKeyDown={(e) => handleCanvasKey(e, true)}
+            onKeyUp={(e) => handleCanvasKey(e, false)}
+            className={`rounded-lg border border-[#1F2937] shadow-2xl focus:outline-none focus:ring-1 focus:ring-cyan-400/50 ${
+              pixelMode === 'native' ? 'shrink-0' : 'max-w-full max-h-full object-contain'
+            } ${status === 'connected' ? 'block' : 'hidden'}`}
+          />
+
+          {/* Bottom-Left Zero-Trust E2EE Watermark */}
+          <div className="absolute bottom-3 left-3 pointer-events-none hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#131822]/85 backdrop-blur border border-[#1F2937] text-[11px] text-slate-300">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Zero-Trust E2EE • Relay-Blind Session</span>
+          </div>
+        </div>
+
+        {/* Right-Edge Collapsible Glass Drawer */}
+        {drawerOpen && (
+          <aside className="w-80 max-w-[90vw] bg-[#131822] border-l border-[#1F2937] flex flex-col pt-14 z-20">
+            <div className="grid grid-cols-4 gap-1 p-2 border-b border-[#1F2937]">
+              {(
+                [
+                  { id: 'files', label: 'Files', icon: FolderOpen },
+                  { id: 'terminal', label: 'Terminal', icon: Terminal },
+                  { id: 'tools', label: 'Tools', icon: Wrench },
+                  { id: 'chat', label: 'Chat', icon: MessageSquare },
+                ] as const
+              ).map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  onClick={() => setDrawerTab(id)}
+                  className={`flex flex-col items-center gap-1 py-1.5 rounded-lg text-[11px] font-medium transition ${
+                    drawerTab === id
+                      ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3">
+              {drawerTab === 'files' && (
+                <div className="space-y-3">
+                  <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                    Encrypted File Transfer
+                  </div>
+                  <label className="block p-4 rounded-xl border border-dashed border-[#334155] hover:border-cyan-400/60 bg-[#0B0E14] text-center cursor-pointer transition">
+                    <Upload className="w-5 h-5 text-cyan-400 mx-auto mb-1" />
+                    <span className="text-xs text-slate-300 block">Drop or click for E2EE upload</span>
+                    <span className="text-[10px] text-slate-500">BLAKE3 verified chunked transfer</span>
+                    <input
+                      type="file"
+                      className="hidden"
+                      onChange={(e) => handleFileUpload(e.target.files)}
+                    />
+                  </label>
+
+                  {fileStatus && (
+                    <div className="p-2 rounded-lg bg-cyan-500/10 border border-cyan-500/20 text-[11px] text-cyan-200 break-words">
+                      {fileStatus}
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => {
+                        const parent = currentPath.replace(/[\\/][^\\/]+[\\/]?$/, '') || '~';
+                        sessionRef.current?.sendPayload(ChannelId.Files, {
+                          kind: 'file_list_req',
+                          req_id: `up_${Date.now()}`,
+                          path: parent,
+                        });
+                      }}
+                      className="p-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-slate-300 hover:text-white"
+                      title="Parent Directory"
+                    >
+                      <ArrowUp className="w-3.5 h-3.5" />
+                    </button>
+                    <input
+                      value={currentPath}
+                      onChange={(e) => setCurrentPath(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          sessionRef.current?.sendPayload(ChannelId.Files, {
+                            kind: 'file_list_req',
+                            req_id: `go_${Date.now()}`,
+                            path: currentPath,
+                          });
+                        }
+                      }}
+                      className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-[#0B0E14] border border-[#1F2937] font-mono text-[11px] text-slate-200"
+                    />
+                    <button
+                      onClick={() =>
+                        sessionRef.current?.sendPayload(ChannelId.Files, {
+                          kind: 'file_list_req',
+                          req_id: `ref_${Date.now()}`,
+                          path: currentPath,
+                        })
+                      }
+                      className="p-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-slate-300 hover:text-white"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1 max-h-80 overflow-y-auto">
+                    {files.map((f) => (
+                      <div
+                        key={f.path}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800/70 border border-[#1F2937]/60 text-xs"
+                      >
+                        <button
+                          onClick={() => {
+                            if (f.is_dir) {
+                              sessionRef.current?.sendPayload(ChannelId.Files, {
+                                kind: 'file_list_req',
+                                req_id: `nav_${Date.now()}`,
+                                path: f.path,
+                              });
+                            }
+                          }}
+                          className="flex items-center gap-1.5 truncate text-left text-slate-200"
+                        >
+                          {f.is_dir ? (
+                            <ChevronRight className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                          ) : (
+                            <span className="w-3.5 h-3.5 inline-block shrink-0" />
+                          )}
+                          <span className="truncate">{f.name}</span>
+                        </button>
+                        {!f.is_dir && (
+                          <button
+                            onClick={() =>
+                              sessionRef.current?.sendPayload(ChannelId.Files, {
+                                kind: 'file_download_req',
+                                transfer_id: `dl_${Date.now()}`,
+                                path: f.path,
+                              })
+                            }
+                            className="p-1 rounded text-cyan-400 hover:bg-cyan-500/15 shrink-0"
+                            title="Download Encrypted"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {files.length === 0 && (
+                      <div className="text-xs text-slate-500 text-center py-4">
+                        {grantedCaps.file_transfer
+                          ? 'Empty folder or loading...'
+                          : 'File Transfer disabled by host consent toggle'}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {drawerTab === 'terminal' && (
+                <div className="h-full flex flex-col">
+                  <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-2">
+                    Headless E2EE PTY Shell
+                  </div>
+                  {!grantedCaps.shell ? (
+                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200">
+                      Remote Shell is disabled in Quick One-Time mode for safety.
+                    </div>
+                  ) : (
+                    <div
+                      ref={termContainerRef}
+                      className="flex-1 min-h-[360px] rounded-xl overflow-hidden border border-[#1F2937] bg-[#0B0E14] p-1"
+                    />
+                  )}
+                </div>
+              )}
+
+              {drawerTab === 'tools' && (
+                <div className="space-y-4">
+                  <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                    Quick Tools
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      onClick={() =>
+                        sessionRef.current?.sendPayload(ChannelId.Control, {
+                          kind: 'special_action',
+                          action: 'ctrl_alt_del',
+                        })
+                      }
+                      className="p-3 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-[#1F2937] text-xs text-slate-200 flex flex-col items-center gap-1.5"
+                    >
+                      <Command className="w-4 h-4 text-cyan-400" />
+                      Ctrl+Alt+Del
+                    </button>
+                    <button
+                      onClick={() =>
+                        sessionRef.current?.sendPayload(ChannelId.Control, {
+                          kind: 'special_action',
+                          action: 'lock_screen',
+                        })
+                      }
+                      className="p-3 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-[#1F2937] text-xs text-slate-200 flex flex-col items-center gap-1.5"
+                    >
+                      <Lock className="w-4 h-4 text-cyan-400" />
+                      Lock Screen
+                    </button>
+                    <button
+                      onClick={() =>
+                        sessionRef.current?.sendPayload(ChannelId.Control, {
+                          kind: 'special_action',
+                          action: 'win_key',
+                        })
+                      }
+                      className="p-3 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-[#1F2937] text-xs text-slate-200 flex flex-col items-center gap-1.5"
+                    >
+                      <Monitor className="w-4 h-4 text-cyan-400" />
+                      Win / Cmd
+                    </button>
+                    <button
+                      onClick={handlePushClipboard}
+                      className="p-3 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-[#1F2937] text-xs text-slate-200 flex flex-col items-center gap-1.5"
+                    >
+                      <Clipboard className="w-4 h-4 text-cyan-400" />
+                      Send Clipboard
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between p-3 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-xs">
+                    <span className="text-slate-200">Clipboard Sync</span>
+                    <button
+                      onClick={() => setClipboardSync((v) => !v)}
+                      className={`px-2.5 py-0.5 rounded-full font-semibold ${
+                        clipboardSync
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {clipboardSync ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 p-1 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-xs">
+                    <button
+                      onClick={() => setViewOnly(true)}
+                      className={`py-1.5 rounded-lg font-medium ${
+                        viewOnly ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400'
+                      }`}
+                    >
+                      View-Only
+                    </button>
+                    <button
+                      onClick={() => setViewOnly(false)}
+                      className={`py-1.5 rounded-lg font-medium ${
+                        !viewOnly ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400'
+                      }`}
+                    >
+                      Full Control
+                    </button>
+                  </div>
+
+                  {/* Built-in Extensible Plugin Demo: System Inspector */}
+                  <div className="pt-2 border-t border-[#1F2937] space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold flex items-center gap-1.5">
+                        <Cpu className="w-3.5 h-3.5 text-cyan-400" />
+                        Plugin: System Inspector
+                      </span>
+                      <button
+                        onClick={() =>
+                          sessionRef.current?.sendPayload(ChannelId.Plugin, {
+                            kind: 'plugin_message',
+                            plugin_id: 'system-inspector',
+                            action: 'summary',
+                            payload_json: '{}',
+                          })
+                        }
+                        className="text-[11px] text-cyan-400 hover:text-cyan-300"
+                      >
+                        Fetch
+                      </button>
+                    </div>
+                    {inspectorData?.processes && (
+                      <div className="space-y-1 max-h-48 overflow-y-auto font-mono text-[10px]">
+                        {inspectorData.processes.map((p) => (
+                          <div
+                            key={p.pid}
+                            className="flex justify-between px-2 py-1 rounded bg-[#0B0E14] text-slate-300"
+                          >
+                            <span className="truncate max-w-[140px]">{p.name}</span>
+                            <span className="text-cyan-400">{p.memory_mb} MB</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {drawerTab === 'chat' && (
+                <div className="h-full flex flex-col justify-between gap-2">
+                  <div className="space-y-2 overflow-y-auto max-h-96">
+                    {chatMessages.length === 0 && (
+                      <div className="text-xs text-slate-500 text-center py-6">
+                        End-to-end encrypted support chat with {device.name}.
+                      </div>
+                    )}
+                    {chatMessages.map((m, idx) => (
+                      <div
+                        key={idx}
+                        className={`p-2.5 rounded-xl text-xs ${
+                          m.sender === 'You'
+                            ? 'bg-cyan-500/15 border border-cyan-500/30 text-cyan-100 ml-6'
+                            : 'bg-[#0B0E14] border border-[#1F2937] text-slate-200 mr-6'
+                        }`}
+                      >
+                        <div className="text-[10px] text-slate-400 mb-0.5">{m.sender}</div>
+                        <div>{m.text}</div>
+                      </div>
+                    ))}
+                  </div>
+                  <form onSubmit={sendChat} className="flex gap-1.5">
+                    <input
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      placeholder="Message remote user..."
+                      className="flex-1 px-3 py-2 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-xs text-white focus:outline-none focus:border-cyan-400"
+                    />
+                    <button
+                      type="submit"
+                      className="p-2 rounded-xl bg-cyan-400 text-[#0B0E14] hover:bg-cyan-300"
+                    >
+                      <Send className="w-4 h-4" />
+                    </button>
+                  </form>
+                </div>
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {/* Responsive Android / Mobile Virtual Trackpad + Quick-Key Bar */}
+      {mobilePadOpen && (
+        <div className="bg-[#131822]/95 border-t border-[#1F2937] p-3 space-y-2.5 z-30">
+          <div className="grid grid-cols-5 sm:grid-cols-8 gap-1.5 text-[11px]">
+            {[
+              { label: 'Esc', code: 'Escape', key: 'Escape' },
+              { label: 'Ctrl', code: 'ControlLeft', key: 'Control' },
+              { label: 'Alt', code: 'AltLeft', key: 'Alt' },
+              { label: 'Win', code: 'MetaLeft', key: 'Meta' },
+              { label: 'Tab', code: 'Tab', key: 'Tab' },
+            ].map((k) => (
+              <button
+                key={k.label}
+                onClick={() => sendMobileQuickKey(k.code, k.key)}
+                className="py-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-slate-200 font-medium active:bg-cyan-500/20"
+              >
+                {k.label}
+              </button>
+            ))}
+            <button
+              onClick={handlePushClipboard}
+              className="py-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-cyan-300 font-medium"
+            >
+              Paste
+            </button>
+            <button
+              onClick={() => sessionRef.current?.requestKeyframe()}
+              className="py-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-slate-200 font-medium"
+            >
+              Sync
+            </button>
+            <button
+              onClick={() => setMobilePadOpen(false)}
+              className="py-1.5 rounded-lg bg-slate-800 text-slate-300 font-medium"
+            >
+              Hide
+            </button>
+          </div>
+
+          <div
+            onTouchStart={(e) => {
+              const t = e.touches[0];
+              lastTouchRef.current = { x: t.clientX, y: t.clientY };
+            }}
+            onTouchMove={(e) => {
+              const t = e.touches[0];
+              if (!lastTouchRef.current) return;
+              const dx = (t.clientX - lastTouchRef.current.x) / 360;
+              const dy = (t.clientY - lastTouchRef.current.y) / 240;
+              lastTouchRef.current = { x: t.clientX, y: t.clientY };
+              const nx = Math.min(1, Math.max(0, cursorPosRef.current.x + dx));
+              const ny = Math.min(1, Math.max(0, cursorPosRef.current.y + dy));
+              cursorPosRef.current = { x: nx, y: ny };
+              sessionRef.current?.sendPayload(ChannelId.Input, { kind: 'mouse_move', x: nx, y: ny });
+            }}
+            onTouchEnd={() => {
+              lastTouchRef.current = null;
+            }}
+            className="h-28 rounded-xl bg-[#0B0E14] border border-[#1F2937] flex flex-col justify-between overflow-hidden touch-none"
+          >
+            <div className="flex-1 flex items-center justify-center text-[11px] text-slate-500">
+              Precision Virtual Trackpad — Slide to move cursor
+            </div>
+            <div className="grid grid-cols-2 border-t border-[#1F2937] h-9">
+              <button
+                onClick={() => {
+                  const { x, y } = cursorPosRef.current;
+                  sessionRef.current?.sendPayload(ChannelId.Input, {
+                    kind: 'mouse_button',
+                    button: 'left',
+                    pressed: true,
+                    x,
+                    y,
+                  });
+                  sessionRef.current?.sendPayload(ChannelId.Input, {
+                    kind: 'mouse_button',
+                    button: 'left',
+                    pressed: false,
+                    x,
+                    y,
+                  });
+                }}
+                className="border-r border-[#1F2937] text-xs text-slate-300 active:bg-cyan-500/20"
+              >
+                Left Click
+              </button>
+              <button
+                onClick={() => {
+                  const { x, y } = cursorPosRef.current;
+                  sessionRef.current?.sendPayload(ChannelId.Input, {
+                    kind: 'mouse_button',
+                    button: 'right',
+                    pressed: true,
+                    x,
+                    y,
+                  });
+                  sessionRef.current?.sendPayload(ChannelId.Input, {
+                    kind: 'mouse_button',
+                    button: 'right',
+                    pressed: false,
+                    x,
+                    y,
+                  });
+                }}
+                className="text-xs text-slate-300 active:bg-cyan-500/20"
+              >
+                Right Click
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

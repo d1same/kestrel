@@ -1,0 +1,18 @@
+[package]
+name = "kestrel-crypto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kestrel-proto = { path = "../kestrel-proto" }
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+aes-gcm.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+blake3.workspace = true
+base64.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+serde.workspace = true

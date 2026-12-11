@@ -1,0 +1,259 @@
+import { getAuthToken } from './api';
+import {
+  BrowserSessionCipher,
+  ClientEphemeralKeyPair,
+  handshakeTranscript,
+  verifyHostSignature,
+} from './crypto';
+import {
+  Capabilities,
+  ChannelId,
+  DeviceSummary,
+  E2eePayload,
+  FULL_CAPABILITIES,
+  MonitorInfo,
+} from './types';
+
+export interface SessionCallbacks {
+  onAccepted: (info: { grantedCaps: Capabilities; monitors: MonitorInfo[] }) => void;
+  onPayload: (channel: number, payload: E2eePayload) => void;
+  onLatency: (ms: number) => void;
+  onClosed: (reason: string) => void;
+  onError: (msg: string) => void;
+}
+
+export class E2eeRemoteSession {
+  readonly sessionId: string;
+  private ws: WebSocket | null = null;
+  private eph: ClientEphemeralKeyPair | null = null;
+  private cipher: BrowserSessionCipher | null = null;
+  private pingTimer: number | null = null;
+  private pingSentAt = 0;
+
+  constructor(
+    private readonly device: DeviceSummary,
+    private readonly controllerName: string,
+    private readonly callbacks: SessionCallbacks,
+    private readonly pairingCode?: string
+  ) {
+    this.sessionId = `sess_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  }
+
+  connect(): void {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const token = getAuthToken();
+    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    const wsUrl = `${proto}//${window.location.host}/ws/client${qs}`;
+
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+    this.eph = new ClientEphemeralKeyPair();
+
+    ws.onopen = () => {
+      ws.send(
+        JSON.stringify({
+          type: 'session_request',
+          session_id: this.sessionId,
+          target_device_id: this.device.device_id,
+          controller_name: this.controllerName,
+          client_eph_pub_b64: this.eph!.publicB64,
+          requested_caps: FULL_CAPABILITIES,
+          pairing_code: this.pairingCode || null,
+        })
+      );
+      this.pingTimer = window.setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          this.pingSentAt = performance.now();
+          ws.send(JSON.stringify({ type: 'ping', nonce: Date.now() }));
+        }
+      }, 3000);
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        // Fast-path: Raw Binary E2EE Video Frame (zero Base64, zero JSON overhead!)
+        if (ev.data instanceof ArrayBuffer) {
+          if (!this.cipher) return;
+          const buf = new Uint8Array(ev.data);
+          if (buf.length < 13 || buf[0] !== 0x4b) return;
+          const sidLen = buf[1];
+          const hdrEnd = 2 + sidLen + 1 + 8;
+          if (buf.length <= hdrEnd) return;
+          const channel = buf[2 + sidLen];
+          const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+          const seq = Number(view.getBigUint64(3 + sidLen, false));
+          const ciphertext = buf.subarray(hdrEnd);
+          const pt = this.cipher.decryptBytes(channel, seq, ciphertext);
+          if (channel === ChannelId.Video && pt.length > 24) {
+            const pv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+            const frameId = Number(pv.getBigUint64(0, false));
+            const monitorId = pv.getUint32(8, false);
+            const width = pv.getUint32(12, false);
+            const height = pv.getUint32(16, false);
+            const codecByte = pt[20];
+            const flags = pt[21];
+            const captureMs = pv.getUint16(22, false);
+            const rawSlice = new Uint8Array(new ArrayBuffer(pt.length - 24));
+            rawSlice.set(pt.subarray(24));
+            const codec =
+              codecByte === 1
+                ? 'png_lossless'
+                : codecByte === 2
+                  ? 'webp'
+                  : codecByte === 3
+                    ? 'h264'
+                    : codecByte === 4
+                      ? 'av1'
+                      : 'jpeg';
+            this.callbacks.onPayload(channel, {
+              kind: 'video_frame',
+              frame_id: frameId,
+              monitor_id: monitorId,
+              width,
+              height,
+              codec,
+              is_keyframe: (flags & 1) !== 0,
+              is_lossless_sharpen: (flags & 2) !== 0,
+              raw_bytes: rawSlice,
+              capture_ms: captureMs,
+            });
+          } else if (channel === ChannelId.Audio && pt.length > 6) {
+            const pv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+            const sampleRate = pv.getUint32(0, false);
+            const channels = pt[4];
+            const pcmSlice = new Uint8Array(new ArrayBuffer(pt.length - 6));
+            pcmSlice.set(pt.subarray(6));
+            this.callbacks.onPayload(channel, {
+              kind: 'audio_pcm',
+              sample_rate: sampleRate,
+              channels,
+              pcm_bytes: pcmSlice,
+            });
+          }
+          return;
+        }
+
+        const msg = JSON.parse(String(ev.data));
+        switch (msg.type) {
+          case 'session_accept': {
+            if (!this.eph) return;
+            // Verify pinned Ed25519 identity key matches device record (prevents compromised-relay MITM!)
+            if (msg.host_identity_pub_b64 !== this.device.public_key_b64) {
+              this.callbacks.onError('SECURITY ALERT: Host Ed25519 identity mismatch! Aborting session.');
+              this.close('identity_mismatch');
+              return;
+            }
+            const transcript = handshakeTranscript(
+              this.sessionId,
+              this.eph.publicB64,
+              msg.host_eph_pub_b64,
+              msg.granted_caps
+            );
+            const ok = verifyHostSignature(
+              msg.host_identity_pub_b64,
+              transcript,
+              msg.transcript_sig_b64
+            );
+            if (!ok) {
+              this.callbacks.onError('SECURITY ALERT: Invalid host handshake signature! Aborting session.');
+              this.close('invalid_signature');
+              return;
+            }
+            this.cipher = this.eph.deriveSession(msg.host_eph_pub_b64, this.sessionId);
+            this.eph = null;
+            this.callbacks.onAccepted({
+              grantedCaps: msg.granted_caps,
+              monitors: msg.monitors || [],
+            });
+            break;
+          }
+          case 'session_reject': {
+            this.callbacks.onError(msg.reason || 'Host rejected session');
+            this.cleanup();
+            break;
+          }
+          case 'relay_ciphertext': {
+            if (!this.cipher) return;
+            const payload = this.cipher.decryptJson<E2eePayload>(
+              msg.channel,
+              msg.seq,
+              msg.ciphertext_b64
+            );
+            this.callbacks.onPayload(msg.channel, payload);
+            break;
+          }
+          case 'session_close': {
+            this.callbacks.onClosed(msg.reason || 'Session closed');
+            this.cleanup();
+            break;
+          }
+          case 'pong': {
+            if (this.pingSentAt > 0) {
+              this.callbacks.onLatency(Math.max(1, Math.round(performance.now() - this.pingSentAt)));
+            }
+            break;
+          }
+          case 'error': {
+            this.callbacks.onError(msg.message || 'Server error');
+            break;
+          }
+        }
+      } catch (e) {
+        this.callbacks.onError(e instanceof Error ? e.message : 'E2EE decryption error');
+      }
+    };
+
+    ws.onerror = () => {
+      this.callbacks.onError('WebSocket transport error');
+    };
+
+    ws.onclose = () => {
+      this.cleanup();
+    };
+  }
+
+  sendPayload(channel: number, payload: E2eePayload): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.cipher) return;
+    const { seq, ciphertext_b64 } = this.cipher.encryptJson(channel, payload);
+    this.ws.send(
+      JSON.stringify({
+        type: 'relay_ciphertext',
+        session_id: this.sessionId,
+        channel,
+        seq,
+        ciphertext_b64,
+      })
+    );
+  }
+
+  requestKeyframe(): void {
+    this.sendPayload(ChannelId.Control, { kind: 'request_keyframe' });
+  }
+
+  close(reason = 'controller_disconnect'): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: 'session_close',
+          session_id: this.sessionId,
+          reason,
+        })
+      );
+      this.ws.close();
+    }
+    this.cleanup();
+  }
+
+  private cleanup(): void {
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.cipher) {
+      this.cipher.destroy();
+      this.cipher = null;
+    }
+    this.ws = null;
+  }
+}

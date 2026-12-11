@@ -1,0 +1,194 @@
+export interface Capabilities {
+  view_screen: boolean;
+  input_control: boolean;
+  clipboard: boolean;
+  file_transfer: boolean;
+  shell: boolean;
+  audio: boolean;
+  privacy_curtain: boolean;
+  annotation: boolean;
+}
+
+export const FULL_CAPABILITIES: Capabilities = {
+  view_screen: true,
+  input_control: true,
+  clipboard: true,
+  file_transfer: true,
+  shell: true,
+  audio: true,
+  privacy_curtain: true,
+  annotation: true,
+};
+
+export function capabilitiesBitmask(caps: Capabilities): number {
+  let mask = 0;
+  if (caps.view_screen) mask |= 1 << 0;
+  if (caps.input_control) mask |= 1 << 1;
+  if (caps.clipboard) mask |= 1 << 2;
+  if (caps.file_transfer) mask |= 1 << 3;
+  if (caps.shell) mask |= 1 << 4;
+  if (caps.audio) mask |= 1 << 5;
+  if (caps.privacy_curtain) mask |= 1 << 6;
+  if (caps.annotation) mask |= 1 << 7;
+  return mask;
+}
+
+export const ChannelId = {
+  Control: 0x00,
+  Video: 0x01,
+  Input: 0x02,
+  Clipboard: 0x03,
+  Files: 0x04,
+  Shell: 0x05,
+  Audio: 0x06,
+  Telemetry: 0x07,
+  Annotation: 0x08,
+  Chat: 0x09,
+  Plugin: 0x80,
+} as const;
+
+export interface MonitorInfo {
+  id: number;
+  name: string;
+  width: number;
+  height: number;
+  is_primary: boolean;
+}
+
+export interface DeviceTelemetry {
+  cpu_percent: number;
+  ram_used_mb: number;
+  ram_total_mb: number;
+  uptime_secs: number;
+  monitors: MonitorInfo[];
+  mac_addresses: string[];
+  preview_jpeg_b64?: string | null;
+}
+
+export interface DeviceSummary {
+  device_id: string;
+  name: string;
+  os: 'windows' | 'macos' | 'linux' | 'other';
+  os_version: string;
+  arch: string;
+  public_key_b64: string;
+  access_mode: 'permanent' | 'quick_one_time';
+  online: boolean;
+  latency_ms?: number | null;
+  connection_path: string;
+  capabilities: Capabilities;
+  last_seen: string;
+  telemetry?: DeviceTelemetry | null;
+  pairing_code_active: boolean;
+}
+
+export interface SupportLinkRecord {
+  token: string;
+  label: string;
+  allow_permanent: boolean;
+  created_at: string;
+  expires_at: string;
+  used_count: number;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  timestamp: string;
+  actor: string;
+  event_type: string;
+  device_id?: string | null;
+  remote_ip?: string | null;
+  details: string;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  modified?: number | null;
+}
+
+export interface AuthStatus {
+  initialized: boolean;
+  authenticated: boolean;
+  username?: string | null;
+  ephemeral: boolean;
+  pangolin_proxy_detected: boolean;
+  enroll_token?: string | null;
+  server_version: string;
+}
+
+export type E2eePayload =
+  | {
+      kind: 'stream_config';
+      monitor_id: number;
+      fps: number;
+      quality: number;
+      scale: number;
+      paused: boolean;
+      lossless_sharpen?: boolean;
+      native_res?: boolean;
+      prefer_hw_h264?: boolean;
+      audio_enabled?: boolean;
+    }
+  | { kind: 'request_keyframe' }
+  | { kind: 'privacy_curtain'; enabled: boolean }
+  | { kind: 'special_action'; action: 'ctrl_alt_del' | 'lock_screen' | 'win_key' | 'alt_tab' | 'task_manager' }
+  | {
+      kind: 'audio_pcm';
+      sample_rate: number;
+      channels: number;
+      pcm_bytes: Uint8Array<ArrayBuffer>;
+    }
+  | {
+      kind: 'video_frame';
+      frame_id: number;
+      monitor_id: number;
+      width: number;
+      height: number;
+      codec: 'jpeg' | 'png_lossless' | 'webp' | 'h264' | 'av1';
+      is_keyframe: boolean;
+      is_lossless_sharpen?: boolean;
+      data_b64?: string;
+      raw_bytes?: Uint8Array<ArrayBuffer>;
+      capture_ms: number;
+    }
+  | { kind: 'mouse_move'; x: number; y: number }
+  | { kind: 'mouse_button'; button: 'left' | 'right' | 'middle'; pressed: boolean; x: number; y: number }
+  | { kind: 'mouse_wheel'; dx: number; dy: number }
+  | {
+      kind: 'key_event';
+      code: string;
+      key: string;
+      pressed: boolean;
+      ctrl: boolean;
+      alt: boolean;
+      shift: boolean;
+      meta: boolean;
+    }
+  | { kind: 'text_input'; text: string }
+  | { kind: 'clipboard_sync'; text: string }
+  | { kind: 'file_list_req'; req_id: string; path: string }
+  | { kind: 'file_list_resp'; req_id: string; path: string; entries: FileEntry[]; error?: string | null }
+  | { kind: 'file_download_req'; transfer_id: string; path: string }
+  | {
+      kind: 'file_chunk';
+      transfer_id: string;
+      filename: string;
+      offset: number;
+      total_size: number;
+      data_b64: string;
+      blake3_hex?: string | null;
+      is_last: boolean;
+    }
+  | { kind: 'file_upload_start'; transfer_id: string; dest_dir: string; filename: string; total_size: number }
+  | { kind: 'file_transfer_ack'; transfer_id: string; ok: boolean; message: string }
+  | { kind: 'shell_open'; shell_id: string; cols: number; rows: number }
+  | { kind: 'shell_input'; shell_id: string; data_b64: string }
+  | { kind: 'shell_output'; shell_id: string; data_b64: string }
+  | { kind: 'shell_resize'; shell_id: string; cols: number; rows: number }
+  | { kind: 'shell_close'; shell_id: string }
+  | { kind: 'chat_message'; sender: string; text: string; timestamp: number }
+  | { kind: 'annotation_point'; x: number; y: number; color: string; clear: boolean }
+  | { kind: 'plugin_message'; plugin_id: string; action: string; payload_json: string };

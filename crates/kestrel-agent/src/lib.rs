@@ -1,0 +1,1042 @@
+pub mod audio;
+pub mod capture;
+pub mod files;
+pub mod input;
+pub mod shell;
+pub mod video_hw;
+
+use anyhow::Result;
+use chrono::Utc;
+use directories::ProjectDirs;
+use futures_util::{SinkExt, StreamExt};
+use kestrel_crypto::{
+    generate_pairing_code, handshake_transcript, DeviceIdentity, EphemeralKeyPair, SessionCipher,
+};
+use kestrel_proto::{
+    AccessMode, Capabilities, ChannelId, DeviceOs, DeviceTelemetry, E2eePayload, SignalMessage,
+    PROTOCOL_VERSION,
+};
+use std::collections::HashMap;
+use std::net::UdpSocket;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use sysinfo::{Networks, System};
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tracing::{error, info, warn};
+
+#[derive(Debug, Clone)]
+pub enum AgentOutbound {
+    Signal(SignalMessage),
+    Binary(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub server_ws_url: String,
+    pub enroll_token: Option<String>,
+    pub device_name: String,
+    pub access_mode: AccessMode,
+    pub capabilities: Capabilities,
+    pub pairing_code: Option<String>,
+    pub identity_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentRuntimeStatus {
+    pub connected: bool,
+    pub device_id: String,
+    pub pairing_code: Option<String>,
+    pub active_controller: Option<String>,
+    pub status_text: String,
+    pub chat_messages: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+pub struct AgentControl {
+    pub capabilities: Arc<Mutex<Capabilities>>,
+    pub status: Arc<Mutex<AgentRuntimeStatus>>,
+    pub disconnect_tx: watch::Sender<bool>,
+    pub chat_out_tx: mpsc::UnboundedSender<String>,
+}
+
+impl AgentControl {
+    pub fn trigger_panic_disconnect(&self) {
+        let _ = self.disconnect_tx.send(true);
+    }
+}
+
+pub fn current_os() -> DeviceOs {
+    #[cfg(target_os = "windows")]
+    {
+        DeviceOs::Windows
+    }
+    #[cfg(target_os = "macos")]
+    {
+        DeviceOs::Macos
+    }
+    #[cfg(target_os = "linux")]
+    {
+        DeviceOs::Linux
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        DeviceOs::Other
+    }
+}
+
+pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Result<DeviceIdentity> {
+    if ephemeral {
+        return Ok(DeviceIdentity::generate());
+    }
+    let file_path = match path {
+        Some(p) => p.clone(),
+        None => {
+            let dirs = ProjectDirs::from("io", "kestrel", "kestrel-agent")
+                .map(|d| d.config_dir().to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            std::fs::create_dir_all(&dirs)?;
+            dirs.join("identity.json")
+        }
+    };
+    if let Ok(raw) = std::fs::read_to_string(&file_path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(sec) = v.get("secret_b64").and_then(|s| s.as_str()) {
+                if let Ok(id) = DeviceIdentity::from_secret_b64(sec) {
+                    return Ok(id);
+                }
+            }
+        }
+    }
+    let id = DeviceIdentity::generate();
+    if let Some(parent) = file_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::json!({
+        "device_id": id.device_id(),
+        "public_key_b64": id.public_key_b64(),
+        "secret_b64": id.secret_b64(),
+    });
+    std::fs::write(&file_path, serde_json::to_string_pretty(&payload)?)?;
+    Ok(id)
+}
+
+fn collect_telemetry(sys: &mut System, include_preview: bool) -> DeviceTelemetry {
+    sys.refresh_cpu_usage();
+    sys.refresh_memory();
+    let cpu = sys.global_cpu_usage();
+    let ram_used = sys.used_memory() / (1024 * 1024);
+    let ram_total = sys.total_memory() / (1024 * 1024);
+    let uptime = System::uptime();
+    let networks = Networks::new_with_refreshed_list();
+    let macs: Vec<String> = networks
+        .values()
+        .map(|n| n.mac_address().to_string())
+        .filter(|m| m != "00:00:00:00:00:00")
+        .collect();
+    let preview = if include_preview {
+        capture::capture_thumbnail_b64()
+    } else {
+        None
+    };
+    DeviceTelemetry {
+        cpu_percent: (cpu * 10.0).round() / 10.0,
+        ram_used_mb: ram_used,
+        ram_total_mb: ram_total,
+        uptime_secs: uptime,
+        monitors: capture::list_monitors(),
+        mac_addresses: macs,
+        preview_jpeg_b64: preview,
+    }
+}
+
+fn send_wol_local(mac_str: &str) {
+    let parts: Result<Vec<u8>, _> = mac_str
+        .split([':', '-'])
+        .filter(|s| !s.is_empty())
+        .map(|b| u8::from_str_radix(b, 16))
+        .collect();
+    let Ok(parts) = parts else { return };
+    if parts.len() != 6 {
+        return;
+    }
+    let mut packet = [0xFFu8; 102];
+    for i in 0..16 {
+        packet[6 + i * 6..12 + i * 6].copy_from_slice(&parts);
+    }
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        let _ = sock.set_broadcast(true);
+        let _ = sock.send_to(&packet, "255.255.255.255:9");
+    }
+}
+
+struct PeerSession {
+    session_id: String,
+    controller_name: String,
+    cipher: Arc<Mutex<SessionCipher>>,
+    granted_caps: Arc<Mutex<Capabilities>>,
+    stream_cfg: Arc<Mutex<StreamSettings>>,
+    stop_tx: watch::Sender<bool>,
+    audio_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+}
+
+#[derive(Clone)]
+struct StreamSettings {
+    monitor_id: u32,
+    fps: u8,
+    quality: u8,
+    scale: f32,
+    paused: bool,
+    lossless_sharpen: bool,
+    native_res: bool,
+    prefer_hw_h264: bool,
+    audio_enabled: bool,
+    force_keyframe: bool,
+}
+
+impl Default for StreamSettings {
+    fn default() -> Self {
+        Self {
+            monitor_id: 0,
+            fps: 24,
+            quality: 78,
+            scale: 1.0,
+            paused: false,
+            lossless_sharpen: true,
+            native_res: true,
+            prefer_hw_h264: false,
+            audio_enabled: false,
+            force_keyframe: true,
+        }
+    }
+}
+
+pub fn create_control(
+    config: &AgentConfig,
+    identity: &DeviceIdentity,
+) -> (
+    AgentControl,
+    watch::Receiver<bool>,
+    mpsc::UnboundedReceiver<String>,
+) {
+    let (disconnect_tx, disconnect_rx) = watch::channel(false);
+    let (chat_out_tx, chat_out_rx) = mpsc::unbounded_channel();
+    let control = AgentControl {
+        capabilities: Arc::new(Mutex::new(config.capabilities)),
+        status: Arc::new(Mutex::new(AgentRuntimeStatus {
+            connected: false,
+            device_id: identity.device_id(),
+            pairing_code: config.pairing_code.clone(),
+            active_controller: None,
+            status_text: "Connecting to Kestrel relay...".into(),
+            chat_messages: Vec::new(),
+        })),
+        disconnect_tx,
+        chat_out_tx,
+    };
+    (control, disconnect_rx, chat_out_rx)
+}
+
+pub async fn run_agent(
+    mut config: AgentConfig,
+    identity: DeviceIdentity,
+    control: AgentControl,
+    mut disconnect_rx: watch::Receiver<bool>,
+    mut chat_out_rx: mpsc::UnboundedReceiver<String>,
+) -> Result<()> {
+    if config.access_mode == AccessMode::QuickOneTime && config.pairing_code.is_none() {
+        let code = generate_pairing_code();
+        config.pairing_code = Some(code.clone());
+        control.status.lock().unwrap().pairing_code = Some(code);
+    }
+
+    let mut backoff_secs = 1u64;
+    loop {
+        if *disconnect_rx.borrow() {
+            info!("agent stopped by panic disconnect");
+            break;
+        }
+        match run_connection_once(
+            &config,
+            &identity,
+            &control,
+            &mut disconnect_rx,
+            &mut chat_out_rx,
+        )
+        .await
+        {
+            Ok(should_exit) => {
+                backoff_secs = 1;
+                if should_exit {
+                    break;
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "agent connection interrupted; reconnecting");
+                {
+                    let mut st = control.status.lock().unwrap();
+                    st.connected = false;
+                    st.active_controller = None;
+                    st.status_text = format!("Reconnecting in {}s...", backoff_secs);
+                }
+            }
+        }
+        if config.access_mode == AccessMode::QuickOneTime && *disconnect_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+            _ = disconnect_rx.changed() => {
+                if *disconnect_rx.borrow() {
+                    break;
+                }
+            }
+        }
+        backoff_secs = (backoff_secs * 2).min(15);
+    }
+    Ok(())
+}
+
+async fn run_connection_once(
+    config: &AgentConfig,
+    identity: &DeviceIdentity,
+    control: &AgentControl,
+    disconnect_rx: &mut watch::Receiver<bool>,
+    chat_out_rx: &mut mpsc::UnboundedReceiver<String>,
+) -> Result<bool> {
+    let (ws_stream, _) = connect_async(&config.server_ws_url).await?;
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<AgentOutbound>();
+
+    let writer = tokio::spawn(async move {
+        while let Some(out) = out_rx.recv().await {
+            let res = match out {
+                AgentOutbound::Signal(msg) => match serde_json::to_string(&msg) {
+                    Ok(text) => ws_tx.send(Message::Text(text.into())).await,
+                    Err(_) => continue,
+                },
+                AgentOutbound::Binary(bin) => ws_tx.send(Message::Binary(bin.into())).await,
+            };
+            if res.is_err() {
+                break;
+            }
+        }
+    });
+
+    let device_id = identity.device_id();
+    let timestamp = Utc::now().timestamp();
+    let sign_msg = format!("{}|{}", device_id, timestamp);
+    let signature_b64 = identity.sign_b64(sign_msg.as_bytes());
+    let caps = *control.capabilities.lock().unwrap();
+
+    let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::AgentHello {
+        protocol_version: PROTOCOL_VERSION,
+        device_id: device_id.clone(),
+        name: config.device_name.clone(),
+        os: current_os(),
+        os_version: System::long_os_version().unwrap_or_else(|| "Unknown OS".into()),
+        arch: std::env::consts::ARCH.to_string(),
+        public_key_b64: identity.public_key_b64(),
+        access_mode: config.access_mode,
+        enroll_token: config.enroll_token.clone(),
+        pairing_code: config.pairing_code.clone(),
+        capabilities: caps,
+        timestamp,
+        signature_b64,
+    }));
+
+    let mut sys = System::new_all();
+    let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(8));
+    let mut heartbeat_count = 0u64;
+
+    let mut sessions: HashMap<String, PeerSession> = HashMap::new();
+    let input_ctrl = Arc::new(Mutex::new(input::InputController::new()));
+    let file_mgr = Arc::new(Mutex::new(files::FileManager::new()));
+    let shell_mgr = Arc::new(Mutex::new(shell::ShellManager::new()));
+
+    let mut should_exit = false;
+
+    loop {
+        tokio::select! {
+            _ = disconnect_rx.changed() => {
+                if *disconnect_rx.borrow() {
+                    for (sid, sess) in sessions.drain() {
+                        let _ = sess.stop_tx.send(true);
+                        let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::SessionClose {
+                            session_id: sid,
+                            reason: "host user clicked Instant Disconnect & Revoke".into(),
+                        }));
+                    }
+                    should_exit = true;
+                    break;
+                }
+            }
+
+            Some(chat_text) = chat_out_rx.recv() => {
+                let payload = E2eePayload::ChatMessage {
+                    sender: config.device_name.clone(),
+                    text: chat_text.clone(),
+                    timestamp: Utc::now().timestamp(),
+                };
+                if let Ok(bytes) = serde_json::to_vec(&payload) {
+                    for sess in sessions.values() {
+                        if let Ok((seq, ct_b64)) = sess.cipher.lock().unwrap().encrypt_b64(ChannelId::Chat as u8, &bytes) {
+                            let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::RelayCiphertext {
+                                session_id: sess.session_id.clone(),
+                                channel: ChannelId::Chat as u8,
+                                seq,
+                                ciphertext_b64: ct_b64,
+                            }));
+                        }
+                    }
+                }
+                control.status.lock().unwrap().chat_messages.push(("You".into(), chat_text));
+            }
+
+            _ = heartbeat_tick.tick() => {
+                heartbeat_count += 1;
+                let include_preview = heartbeat_count == 1 || heartbeat_count % 3 == 0;
+                let telemetry = collect_telemetry(&mut sys, include_preview);
+                let live_caps = *control.capabilities.lock().unwrap();
+                let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
+                    device_id: device_id.clone(),
+                    telemetry,
+                    capabilities: live_caps,
+                }));
+            }
+
+            maybe_frame = ws_rx.next() => {
+                let Some(Ok(frame)) = maybe_frame else { break };
+                let text = match frame {
+                    Message::Text(t) => t.to_string(),
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
+                let Ok(msg) = serde_json::from_str::<SignalMessage>(&text) else {
+                    continue;
+                };
+
+                match msg {
+                    SignalMessage::AgentRegistered { .. } => {
+                        info!(device_id = %device_id, "registered with Kestrel server");
+                        {
+                            let mut st = control.status.lock().unwrap();
+                            st.connected = true;
+                            st.status_text = "Encrypted & Ready (0 open ports)".into();
+                        }
+                        let telemetry = collect_telemetry(&mut sys, true);
+                        let live_caps = *control.capabilities.lock().unwrap();
+                        let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
+                            device_id: device_id.clone(),
+                            telemetry,
+                            capabilities: live_caps,
+                        }));
+                    }
+
+                    SignalMessage::WakeOnLan { mac_address } => {
+                        info!(mac = %mac_address, "broadcasting LAN Wake-on-LAN magic packet");
+                        send_wol_local(&mac_address);
+                    }
+
+                    SignalMessage::SessionRequest {
+                        session_id,
+                        controller_name,
+                        client_eph_pub_b64,
+                        requested_caps,
+                        ..
+                    } => {
+                        let allowed_caps = *control.capabilities.lock().unwrap();
+                        let granted_caps = requested_caps.intersect(allowed_caps);
+
+                        let host_eph = EphemeralKeyPair::generate();
+                        let host_eph_pub_b64 = host_eph.public_b64();
+                        let transcript = handshake_transcript(
+                            &session_id,
+                            &client_eph_pub_b64,
+                            &host_eph_pub_b64,
+                            granted_caps,
+                        );
+                        let transcript_sig_b64 = identity.sign_b64(&transcript);
+
+                        let Ok(cipher) = host_eph.derive_session(&client_eph_pub_b64, &session_id, true) else {
+                            let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::SessionReject {
+                                session_id,
+                                reason: "E2EE key derivation failed".into(),
+                            }));
+                            continue;
+                        };
+
+                        let cipher = Arc::new(Mutex::new(cipher));
+                        let granted_arc = Arc::new(Mutex::new(granted_caps));
+                        let stream_cfg = Arc::new(Mutex::new(StreamSettings::default()));
+                        let (stop_tx, stop_rx) = watch::channel(false);
+
+                        let monitors = capture::list_monitors();
+                        let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::SessionAccept {
+                            session_id: session_id.clone(),
+                            host_eph_pub_b64,
+                            host_identity_pub_b64: identity.public_key_b64(),
+                            transcript_sig_b64,
+                            granted_caps,
+                            monitors,
+                        }));
+
+                        if granted_caps.view_screen {
+                            spawn_video_streamer(
+                                session_id.clone(),
+                                Arc::clone(&cipher),
+                                Arc::clone(&stream_cfg),
+                                out_tx.clone(),
+                                stop_rx,
+                            );
+                        }
+
+                        {
+                            let mut st = control.status.lock().unwrap();
+                            st.active_controller = Some(controller_name.clone());
+                            st.status_text = format!("Active E2EE Session: {}", controller_name);
+                        }
+
+                        sessions.insert(
+                            session_id.clone(),
+                            PeerSession {
+                                session_id,
+                                controller_name,
+                                cipher,
+                                granted_caps: granted_arc,
+                                stream_cfg,
+                                stop_tx,
+                                audio_stop_tx: Arc::new(Mutex::new(None)),
+                            },
+                        );
+                    }
+
+                    SignalMessage::RelayCiphertext {
+                        session_id,
+                        channel,
+                        seq,
+                        ciphertext_b64,
+                    } => {
+                        let Some(sess) = sessions.get(&session_id) else {
+                            continue;
+                        };
+                        let plaintext = {
+                            let mut c = sess.cipher.lock().unwrap();
+                            c.decrypt_b64(channel, seq, &ciphertext_b64)
+                        };
+                        let Ok(pt) = plaintext else {
+                            warn!(session_id = %session_id, "dropped invalid/tampered E2EE frame");
+                            continue;
+                        };
+                        let Ok(payload) = serde_json::from_slice::<E2eePayload>(&pt) else {
+                            continue;
+                        };
+                        let granted = *sess.granted_caps.lock().unwrap();
+                        let live_host_caps = *control.capabilities.lock().unwrap();
+                        let effective = granted.intersect(live_host_caps);
+
+                        handle_e2ee_payload(
+                            &session_id,
+                            payload,
+                            effective,
+                            sess,
+                            &input_ctrl,
+                            &file_mgr,
+                            &shell_mgr,
+                            &out_tx,
+                            control,
+                        );
+                    }
+
+                    SignalMessage::SessionClose { session_id, .. } => {
+                        if let Some(sess) = sessions.remove(&session_id) {
+                            let _ = sess.stop_tx.send(true);
+                            if let Some(atx) = sess.audio_stop_tx.lock().unwrap().take() {
+                                let _ = atx.send(true);
+                            }
+                            info!(controller = %sess.controller_name, "session closed");
+                        }
+                        if sessions.is_empty() {
+                            let mut st = control.status.lock().unwrap();
+                            st.active_controller = None;
+                            st.status_text = "Encrypted & Ready (0 open ports)".into();
+                        }
+                    }
+
+                    SignalMessage::Error { message } => {
+                        error!(msg = %message, "server returned error");
+                        control.status.lock().unwrap().status_text = format!("Error: {}", message);
+                        break;
+                    }
+
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for (_, sess) in sessions.drain() {
+        let _ = sess.stop_tx.send(true);
+    }
+    writer.abort();
+    Ok(should_exit)
+}
+
+fn send_encrypted_payload(
+    session_id: &str,
+    channel: ChannelId,
+    payload: &E2eePayload,
+    cipher: &Arc<Mutex<SessionCipher>>,
+    out_tx: &mpsc::UnboundedSender<AgentOutbound>,
+) {
+    if let Ok(bytes) = serde_json::to_vec(payload) {
+        if let Ok((seq, ct_b64)) = cipher.lock().unwrap().encrypt_b64(channel as u8, &bytes) {
+            let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::RelayCiphertext {
+                session_id: session_id.to_string(),
+                channel: channel as u8,
+                seq,
+                ciphertext_b64: ct_b64,
+            }));
+        }
+    }
+}
+
+/// Encrypt and transmit a raw binary E2EE video frame (ZERO Base64, ZERO JSON overhead).
+#[allow(clippy::too_many_arguments)]
+fn send_binary_video_frame(
+    session_id: &str,
+    frame_id: u64,
+    monitor_id: u32,
+    width: u32,
+    height: u32,
+    codec_byte: u8,
+    bytes: &[u8],
+    is_keyframe: bool,
+    is_lossless_sharpen: bool,
+    capture_ms: u16,
+    cipher: &Arc<Mutex<SessionCipher>>,
+    out_tx: &mpsc::UnboundedSender<AgentOutbound>,
+) {
+    let mut pt = Vec::with_capacity(24 + bytes.len());
+    pt.extend_from_slice(&frame_id.to_be_bytes());
+    pt.extend_from_slice(&monitor_id.to_be_bytes());
+    pt.extend_from_slice(&width.to_be_bytes());
+    pt.extend_from_slice(&height.to_be_bytes());
+    pt.push(codec_byte);
+    let flags = if is_keyframe { 0x01u8 } else { 0 }
+        | if is_lossless_sharpen { 0x02u8 } else { 0 };
+    pt.push(flags);
+    pt.extend_from_slice(&capture_ms.to_be_bytes());
+    pt.extend_from_slice(bytes);
+
+    let Ok((seq, ct)) = cipher
+        .lock()
+        .unwrap()
+        .encrypt(ChannelId::Video as u8, &pt)
+    else {
+        return;
+    };
+
+    let sid_bytes = session_id.as_bytes();
+    if sid_bytes.len() > 255 {
+        return;
+    }
+    let mut pkt = Vec::with_capacity(2 + sid_bytes.len() + 1 + 8 + ct.len());
+    pkt.push(0x4B); // 'K' binary frame magic
+    pkt.push(sid_bytes.len() as u8);
+    pkt.extend_from_slice(sid_bytes);
+    pkt.push(ChannelId::Video as u8);
+    pkt.extend_from_slice(&seq.to_be_bytes());
+    pkt.extend_from_slice(&ct);
+
+    let _ = out_tx.send(AgentOutbound::Binary(pkt));
+}
+
+fn spawn_video_streamer(
+    session_id: String,
+    cipher: Arc<Mutex<SessionCipher>>,
+    stream_cfg: Arc<Mutex<StreamSettings>>,
+    out_tx: mpsc::UnboundedSender<AgentOutbound>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    std::thread::spawn(move || {
+        let mut frame_id = 0u64;
+        let mut last_hash: Option<[u8; 32]> = None;
+        let mut last_change_at = Instant::now();
+        let mut sharpened_current = false;
+        let detected_hw = video_hw::detect_hw_encoder();
+        let mut hw_enc: Option<video_hw::H264StreamEncoder> = None;
+
+        if let Some(kind) = detected_hw {
+            info!(encoder = %kind.label(), "hardware/zero-latency H.264 encoder available");
+        }
+
+        while !*stop_rx.borrow() {
+            let cfg = stream_cfg.lock().unwrap().clone();
+            let interval_ms = (1000u64 / cfg.fps.clamp(2, 60) as u64).max(16);
+
+            if cfg.paused {
+                std::thread::sleep(Duration::from_millis(120));
+                continue;
+            }
+
+            let max_w = if cfg.native_res { None } else { Some(1920) };
+            let t0 = Instant::now();
+            match capture::capture_monitor_raw(cfg.monitor_id, cfg.scale, max_w) {
+                Ok(raw) => {
+                    let changed = last_hash.map(|h| h != raw.hash).unwrap_or(true);
+                    let force = {
+                        let mut lock = stream_cfg.lock().unwrap();
+                        let f = lock.force_keyframe;
+                        lock.force_keyframe = false;
+                        f
+                    };
+
+                    if changed || force {
+                        last_hash = Some(raw.hash);
+                        last_change_at = Instant::now();
+                        sharpened_current = false;
+
+                        let mut sent_h264 = false;
+                        if cfg.prefer_hw_h264 {
+                            if let Some(kind) = detected_hw {
+                                let even_w = (raw.width & !1).max(32);
+                                let even_h = (raw.height & !1).max(32);
+                                let need_spawn = match hw_enc {
+                                    Some(ref e) => e.width != even_w || e.height != even_h || force,
+                                    None => true,
+                                };
+                                if need_spawn {
+                                    let kbps = if cfg.quality >= 85 { 18_000 } else { 10_000 };
+                                    hw_enc = video_hw::H264StreamEncoder::spawn(
+                                        even_w, even_h, cfg.fps, kbps, kind,
+                                    )
+                                    .ok();
+                                }
+                                if let Some(ref mut enc) = hw_enc {
+                                    if raw.width == even_w && raw.height == even_h {
+                                        if let Ok(units) = enc.push_rgb_frame(raw.rgb.as_raw()) {
+                                            for u in units {
+                                                frame_id += 1;
+                                                let capture_ms =
+                                                    t0.elapsed().as_millis().min(65535) as u16;
+                                                send_binary_video_frame(
+                                                    &session_id,
+                                                    frame_id,
+                                                    cfg.monitor_id,
+                                                    even_w,
+                                                    even_h,
+                                                    3, // H.264 Annex-B for browser WebCodecs
+                                                    &u.bytes,
+                                                    u.is_keyframe,
+                                                    false,
+                                                    capture_ms,
+                                                    &cipher,
+                                                    &out_tx,
+                                                );
+                                                sent_h264 = true;
+                                            }
+                                        } else {
+                                            hw_enc = None;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            hw_enc = None;
+                        }
+
+                        if !sent_h264 {
+                            if let Ok(encoded) = capture::encode_jpeg(&raw, cfg.quality) {
+                                frame_id += 1;
+                                let capture_ms = t0.elapsed().as_millis().min(65535) as u16;
+                                send_binary_video_frame(
+                                    &session_id,
+                                    frame_id,
+                                    cfg.monitor_id,
+                                    encoded.width,
+                                    encoded.height,
+                                    encoded.codec_byte,
+                                    &encoded.bytes,
+                                    true,
+                                    false,
+                                    capture_ms,
+                                    &cipher,
+                                    &out_tx,
+                                );
+                            }
+                        }
+                    } else if cfg.lossless_sharpen
+                        && !sharpened_current
+                        && last_change_at.elapsed() >= Duration::from_millis(220)
+                    {
+                        // Motion stopped -> send ONE 100% pixel-exact lossless 4:4:4 PNG frame for photo/video grading!
+                        sharpened_current = true;
+                        if let Ok(encoded) = capture::encode_png_lossless(&raw) {
+                            frame_id += 1;
+                            let capture_ms = t0.elapsed().as_millis().min(65535) as u16;
+                            send_binary_video_frame(
+                                &session_id,
+                                frame_id,
+                                cfg.monitor_id,
+                                encoded.width,
+                                encoded.height,
+                                encoded.codec_byte,
+                                &encoded.bytes,
+                                true,
+                                true,
+                                capture_ms,
+                                &cipher,
+                                &out_tx,
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "video frame capture failed");
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+
+            let elapsed = t0.elapsed().as_millis() as u64;
+            if elapsed < interval_ms {
+                std::thread::sleep(Duration::from_millis(interval_ms - elapsed));
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_e2ee_payload(
+    session_id: &str,
+    payload: E2eePayload,
+    caps: Capabilities,
+    sess: &PeerSession,
+    input_ctrl: &Arc<Mutex<input::InputController>>,
+    file_mgr: &Arc<Mutex<files::FileManager>>,
+    shell_mgr: &Arc<Mutex<shell::ShellManager>>,
+    out_tx: &mpsc::UnboundedSender<AgentOutbound>,
+    control: &AgentControl,
+) {
+    match payload {
+        E2eePayload::StreamConfig {
+            monitor_id,
+            fps,
+            quality,
+            scale,
+            paused,
+            lossless_sharpen,
+            native_res,
+            prefer_hw_h264,
+            audio_enabled,
+        } => {
+            let mut cfg = sess.stream_cfg.lock().unwrap();
+            cfg.monitor_id = monitor_id;
+            cfg.fps = fps.clamp(2, 60);
+            cfg.quality = quality.clamp(30, 96);
+            cfg.scale = scale.clamp(0.25, 1.0);
+            cfg.paused = paused;
+            cfg.lossless_sharpen = lossless_sharpen;
+            cfg.native_res = native_res;
+            cfg.prefer_hw_h264 = prefer_hw_h264;
+            cfg.audio_enabled = audio_enabled;
+            cfg.force_keyframe = true;
+
+            let mut audio_slot = sess.audio_stop_tx.lock().unwrap();
+            if audio_enabled && caps.audio && audio_slot.is_none() {
+                let (atx, arx) = watch::channel(false);
+                audio::spawn_audio_streamer(
+                    session_id.to_string(),
+                    Arc::clone(&sess.cipher),
+                    out_tx.clone(),
+                    arx,
+                );
+                *audio_slot = Some(atx);
+            } else if (!audio_enabled || !caps.audio) && audio_slot.is_some() {
+                if let Some(atx) = audio_slot.take() {
+                    let _ = atx.send(true);
+                }
+            }
+        }
+        E2eePayload::RequestKeyframe => {
+            sess.stream_cfg.lock().unwrap().force_keyframe = true;
+        }
+        E2eePayload::MouseMove { x, y } if caps.input_control => {
+            let mon = sess.stream_cfg.lock().unwrap().monitor_id;
+            input_ctrl.lock().unwrap().mouse_move(mon, x, y);
+        }
+        E2eePayload::MouseButton {
+            button,
+            pressed,
+            x,
+            y,
+        } if caps.input_control => {
+            let mon = sess.stream_cfg.lock().unwrap().monitor_id;
+            input_ctrl
+                .lock()
+                .unwrap()
+                .mouse_button(mon, button, pressed, x, y);
+        }
+        E2eePayload::MouseWheel { dx, dy } if caps.input_control => {
+            input_ctrl.lock().unwrap().mouse_wheel(dx, dy);
+        }
+        E2eePayload::KeyEvent {
+            code,
+            key,
+            pressed,
+            ..
+        } if caps.input_control => {
+            input_ctrl.lock().unwrap().key_event(&code, &key, pressed);
+        }
+        E2eePayload::TextInput { text } if caps.input_control => {
+            input_ctrl.lock().unwrap().text_input(&text);
+        }
+        E2eePayload::SpecialAction { action } if caps.input_control => {
+            input_ctrl.lock().unwrap().special_action(action);
+        }
+        E2eePayload::ClipboardSync { text } if caps.clipboard => {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(text);
+            }
+        }
+        E2eePayload::FileListReq { req_id, path } if caps.file_transfer => {
+            let resp = file_mgr.lock().unwrap().list_dir(req_id, &path);
+            send_encrypted_payload(session_id, ChannelId::Files, &resp, &sess.cipher, out_tx);
+        }
+        E2eePayload::FileDownloadReq { transfer_id, path } if caps.file_transfer => {
+            let mgr = Arc::clone(file_mgr);
+            let cipher = Arc::clone(&sess.cipher);
+            let tx = out_tx.clone();
+            let sid = session_id.to_string();
+            std::thread::spawn(move || {
+                match mgr
+                    .lock()
+                    .unwrap()
+                    .read_file_chunks(transfer_id.clone(), &path)
+                {
+                    Ok(chunks) => {
+                        for chunk in chunks {
+                            send_encrypted_payload(&sid, ChannelId::Files, &chunk, &cipher, &tx);
+                        }
+                    }
+                    Err(e) => {
+                        let ack = E2eePayload::FileTransferAck {
+                            transfer_id,
+                            ok: false,
+                            message: e.to_string(),
+                        };
+                        send_encrypted_payload(&sid, ChannelId::Files, &ack, &cipher, &tx);
+                    }
+                }
+            });
+        }
+        E2eePayload::FileUploadStart {
+            transfer_id,
+            dest_dir,
+            filename,
+            ..
+        } if caps.file_transfer => {
+            let ack = file_mgr
+                .lock()
+                .unwrap()
+                .start_upload(transfer_id, &dest_dir, &filename);
+            send_encrypted_payload(session_id, ChannelId::Files, &ack, &sess.cipher, out_tx);
+        }
+        E2eePayload::FileChunk {
+            transfer_id,
+            data_b64,
+            blake3_hex,
+            is_last,
+            ..
+        } if caps.file_transfer => {
+            if let Some(ack) = file_mgr.lock().unwrap().write_upload_chunk(
+                transfer_id,
+                &data_b64,
+                blake3_hex.as_deref(),
+                is_last,
+            ) {
+                send_encrypted_payload(session_id, ChannelId::Files, &ack, &sess.cipher, out_tx);
+            }
+        }
+        E2eePayload::ShellOpen {
+            shell_id,
+            cols,
+            rows,
+        } if caps.shell => {
+            let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<E2eePayload>();
+            if shell_mgr
+                .lock()
+                .unwrap()
+                .open_shell(shell_id.clone(), cols, rows, sh_tx)
+                .is_ok()
+            {
+                let sid = session_id.to_string();
+                let cipher = Arc::clone(&sess.cipher);
+                let out = out_tx.clone();
+                tokio::spawn(async move {
+                    while let Some(ev) = sh_rx.recv().await {
+                        send_encrypted_payload(&sid, ChannelId::Shell, &ev, &cipher, &out);
+                    }
+                });
+            }
+        }
+        E2eePayload::ShellInput { shell_id, data_b64 } if caps.shell => {
+            shell_mgr.lock().unwrap().write_input(&shell_id, &data_b64);
+        }
+        E2eePayload::ShellResize {
+            shell_id,
+            cols,
+            rows,
+        } if caps.shell => {
+            shell_mgr.lock().unwrap().resize(&shell_id, cols, rows);
+        }
+        E2eePayload::ShellClose { shell_id } if caps.shell => {
+            shell_mgr.lock().unwrap().close(&shell_id);
+        }
+        E2eePayload::ChatMessage { sender, text, .. } => {
+            control
+                .status
+                .lock()
+                .unwrap()
+                .chat_messages
+                .push((sender, text));
+        }
+        E2eePayload::PluginMessage {
+            plugin_id,
+            action,
+            payload_json,
+        } => {
+            if plugin_id == "system-inspector" && action == "summary" {
+                let mut sys = System::new_all();
+                sys.refresh_all();
+                let top_procs: Vec<serde_json::Value> = sys
+                    .processes()
+                    .values()
+                    .take(15)
+                    .map(|p| {
+                        serde_json::json!({
+                            "pid": p.pid().as_u32(),
+                            "name": p.name().to_string_lossy(),
+                            "memory_mb": p.memory() / (1024 * 1024),
+                            "cpu": p.cpu_usage(),
+                        })
+                    })
+                    .collect();
+                let resp = E2eePayload::PluginMessage {
+                    plugin_id,
+                    action: "summary_result".into(),
+                    payload_json: serde_json::json!({
+                        "host": System::host_name().unwrap_or_default(),
+                        "kernel": System::kernel_version().unwrap_or_default(),
+                        "processes": top_procs,
+                        "echo": payload_json,
+                    })
+                    .to_string(),
+                };
+                send_encrypted_payload(session_id, ChannelId::Plugin, &resp, &sess.cipher, out_tx);
+            }
+        }
+        _ => {}
+    }
+}

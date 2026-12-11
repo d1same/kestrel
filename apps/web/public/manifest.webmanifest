@@ -1,0 +1,17 @@
+{
+  "name": "Kestrel Remote Desktop",
+  "short_name": "Kestrel",
+  "description": "Zero-port, relay-blind end-to-end encrypted remote access for Windows, macOS, Linux, and Android.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0E14",
+  "theme_color": "#0B0E14",
+  "icons": [
+    {
+      "src": "/kestrel.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

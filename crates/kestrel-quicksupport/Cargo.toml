@@ -1,0 +1,14 @@
+[package]
+name = "kestrel-quicksupport"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kestrel-proto = { path = "../kestrel-proto" }
+kestrel-crypto = { path = "../kestrel-crypto" }
+kestrel-agent = { path = "../kestrel-agent" }
+eframe = "0.31"
+tokio.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+sysinfo = "0.33"
+anyhow.workspace = true

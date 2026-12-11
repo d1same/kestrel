@@ -1,0 +1,431 @@
+use anyhow::Result;
+use chrono::Utc;
+use kestrel_proto::{AccessMode, AuditLogEntry, Capabilities, DeviceOs};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::sync::Mutex;
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredDevice {
+    pub device_id: String,
+    pub name: String,
+    pub os: DeviceOs,
+    pub os_version: String,
+    pub arch: String,
+    pub public_key_b64: String,
+    pub access_mode: AccessMode,
+    pub capabilities: Capabilities,
+    pub last_seen: String,
+    pub mac_addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SupportLinkRecord {
+    pub token: String,
+    pub label: String,
+    pub allow_permanent: bool,
+    pub created_at: String,
+    pub expires_at: String,
+    pub used_count: i64,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS devices (
+                device_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                os TEXT NOT NULL,
+                os_version TEXT NOT NULL,
+                arch TEXT NOT NULL,
+                public_key_b64 TEXT NOT NULL,
+                access_mode TEXT NOT NULL,
+                capabilities_json TEXT NOT NULL,
+                mac_addresses_json TEXT NOT NULL DEFAULT '[]',
+                last_seen TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS support_links (
+                token TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                allow_permanent INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                device_id TEXT,
+                remote_ip TEXT,
+                details TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn has_admin(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        Ok(count > 0)
+    }
+
+    pub fn create_admin(&self, username: &str, password_hash: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO users (username, password_hash, created_at) VALUES (?1, ?2, ?3)",
+            params![username, password_hash, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_user_hash(&self, username: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let hash = conn
+            .query_row(
+                "SELECT password_hash FROM users WHERE username = ?1",
+                params![username],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hash)
+    }
+
+    pub fn get_or_create_setting(&self, key: &str, default_val: &str) -> Result<String> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(val) = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(val);
+        }
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+            params![key, default_val],
+        )?;
+        Ok(default_val.to_string())
+    }
+
+    pub fn set_setting(&self, key: &str, val: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, val],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_device(&self, dev: &StoredDevice) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let os_str = serde_json::to_string(&dev.os)?;
+        let mode_str = serde_json::to_string(&dev.access_mode)?;
+        let caps_json = serde_json::to_string(&dev.capabilities)?;
+        let macs_json = serde_json::to_string(&dev.mac_addresses)?;
+        conn.execute(
+            "INSERT INTO devices (device_id, name, os, os_version, arch, public_key_b64, access_mode, capabilities_json, mac_addresses_json, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(device_id) DO UPDATE SET
+                name = excluded.name,
+                os = excluded.os,
+                os_version = excluded.os_version,
+                arch = excluded.arch,
+                public_key_b64 = excluded.public_key_b64,
+                access_mode = excluded.access_mode,
+                capabilities_json = excluded.capabilities_json,
+                mac_addresses_json = CASE WHEN excluded.mac_addresses_json = '[]' THEN devices.mac_addresses_json ELSE excluded.mac_addresses_json END,
+                last_seen = excluded.last_seen",
+            params![
+                dev.device_id,
+                dev.name,
+                os_str,
+                dev.os_version,
+                dev.arch,
+                dev.public_key_b64,
+                mode_str,
+                caps_json,
+                macs_json,
+                dev.last_seen,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_device(&self, device_id: &str) -> Result<Option<StoredDevice>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT device_id, name, os, os_version, arch, public_key_b64, access_mode, capabilities_json, mac_addresses_json, last_seen
+                 FROM devices WHERE device_id = ?1",
+                params![device_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        if let Some((
+            device_id,
+            name,
+            os_s,
+            os_version,
+            arch,
+            public_key_b64,
+            mode_s,
+            caps_s,
+            macs_s,
+            last_seen,
+        )) = row
+        {
+            Ok(Some(StoredDevice {
+                device_id,
+                name,
+                os: serde_json::from_str(&os_s).unwrap_or(DeviceOs::Other),
+                os_version,
+                arch,
+                public_key_b64,
+                access_mode: serde_json::from_str(&mode_s).unwrap_or(AccessMode::Permanent),
+                capabilities: serde_json::from_str(&caps_s)
+                    .unwrap_or_else(|_| Capabilities::full()),
+                mac_addresses: serde_json::from_str(&macs_s).unwrap_or_default(),
+                last_seen,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_devices(&self) -> Result<Vec<StoredDevice>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT device_id, name, os, os_version, arch, public_key_b64, access_mode, capabilities_json, mac_addresses_json, last_seen
+             FROM devices ORDER BY last_seen DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (
+                device_id,
+                name,
+                os_s,
+                os_version,
+                arch,
+                public_key_b64,
+                mode_s,
+                caps_s,
+                macs_s,
+                last_seen,
+            ) = item?;
+            out.push(StoredDevice {
+                device_id,
+                name,
+                os: serde_json::from_str(&os_s).unwrap_or(DeviceOs::Other),
+                os_version,
+                arch,
+                public_key_b64,
+                access_mode: serde_json::from_str(&mode_s).unwrap_or(AccessMode::Permanent),
+                capabilities: serde_json::from_str(&caps_s)
+                    .unwrap_or_else(|_| Capabilities::full()),
+                mac_addresses: serde_json::from_str(&macs_s).unwrap_or_default(),
+                last_seen,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_device(&self, device_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("DELETE FROM devices WHERE device_id = ?1", params![device_id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn create_support_link(
+        &self,
+        token: &str,
+        label: &str,
+        allow_permanent: bool,
+        expires_at: &str,
+    ) -> Result<SupportLinkRecord> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO support_links (token, label, allow_permanent, created_at, expires_at, used_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+            params![token, label, allow_permanent as i64, now, expires_at],
+        )?;
+        Ok(SupportLinkRecord {
+            token: token.to_string(),
+            label: label.to_string(),
+            allow_permanent,
+            created_at: now,
+            expires_at: expires_at.to_string(),
+            used_count: 0,
+        })
+    }
+
+    pub fn get_support_link(&self, token: &str) -> Result<Option<SupportLinkRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT token, label, allow_permanent, created_at, expires_at, used_count
+                 FROM support_links WHERE token = ?1",
+                params![token],
+                |r| {
+                    Ok(SupportLinkRecord {
+                        token: r.get(0)?,
+                        label: r.get(1)?,
+                        allow_permanent: r.get::<_, i64>(2)? != 0,
+                        created_at: r.get(3)?,
+                        expires_at: r.get(4)?,
+                        used_count: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_support_links(&self) -> Result<Vec<SupportLinkRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT token, label, allow_permanent, created_at, expires_at, used_count
+             FROM support_links ORDER BY created_at DESC LIMIT 50",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SupportLinkRecord {
+                token: r.get(0)?,
+                label: r.get(1)?,
+                allow_permanent: r.get::<_, i64>(2)? != 0,
+                created_at: r.get(3)?,
+                expires_at: r.get(4)?,
+                used_count: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_support_link(&self, token: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("DELETE FROM support_links WHERE token = ?1", params![token])?;
+        Ok(changed > 0)
+    }
+
+    pub fn increment_support_link_use(&self, token: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE support_links SET used_count = used_count + 1 WHERE token = ?1",
+            params![token],
+        )?;
+        Ok(())
+    }
+
+    pub fn append_audit(
+        &self,
+        actor: &str,
+        event_type: &str,
+        device_id: Option<&str>,
+        remote_ip: Option<&str>,
+        details: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO audit_logs (timestamp, actor, event_type, device_id, remote_ip, details)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                Utc::now().to_rfc3339(),
+                actor,
+                event_type,
+                device_id,
+                remote_ip,
+                details,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_audit_logs(&self, limit: usize) -> Result<Vec<AuditLogEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp, actor, event_type, device_id, remote_ip, details
+             FROM audit_logs ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(AuditLogEntry {
+                id: r.get(0)?,
+                timestamp: r.get(1)?,
+                actor: r.get(2)?,
+                event_type: r.get(3)?,
+                device_id: r.get(4)?,
+                remote_ip: r.get(5)?,
+                details: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}

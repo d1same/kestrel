@@ -1,0 +1,141 @@
+use crate::auth::AuthManager;
+use crate::db::{Database, StoredDevice};
+use dashmap::DashMap;
+use kestrel_proto::{AccessMode, Capabilities, DeviceOs, DeviceSummary, DeviceTelemetry, SignalMessage};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone)]
+pub enum OutgoingWs {
+    Signal(SignalMessage),
+    Binary(Vec<u8>),
+}
+
+pub type WsSender = mpsc::UnboundedSender<OutgoingWs>;
+
+#[derive(Clone)]
+pub struct ConnectedAgent {
+    pub device_id: String,
+    pub name: String,
+    pub os: DeviceOs,
+    pub os_version: String,
+    pub arch: String,
+    pub public_key_b64: String,
+    pub access_mode: AccessMode,
+    pub capabilities: Capabilities,
+    pub pairing_code: Option<String>,
+    pub telemetry: Option<DeviceTelemetry>,
+    pub latency_ms: Option<u32>,
+    pub remote_ip: String,
+    pub tx: WsSender,
+}
+
+#[derive(Clone)]
+pub struct ActiveSession {
+    pub device_id: String,
+    pub agent_tx: WsSender,
+    pub client_tx: WsSender,
+    pub frames_relayed: Arc<std::sync::atomic::AtomicU64>,
+}
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub auth: Arc<AuthManager>,
+    pub agents: DashMap<String, ConnectedAgent>,
+    pub sessions: DashMap<String, ActiveSession>,
+    pub enroll_token: String,
+    pub trust_proxy_header: Option<String>,
+    pub public_base_url: Option<String>,
+    pub bin_dir: std::path::PathBuf,
+}
+
+impl AppState {
+    pub fn list_device_summaries(&self) -> Vec<DeviceSummary> {
+        let mut by_id: std::collections::HashMap<String, DeviceSummary> =
+            std::collections::HashMap::new();
+
+        if let Ok(stored) = self.db.list_devices() {
+            for d in stored {
+                by_id.insert(
+                    d.device_id.clone(),
+                    DeviceSummary {
+                        device_id: d.device_id,
+                        name: d.name,
+                        os: d.os,
+                        os_version: d.os_version,
+                        arch: d.arch,
+                        public_key_b64: d.public_key_b64,
+                        access_mode: d.access_mode,
+                        online: false,
+                        latency_ms: None,
+                        connection_path: "Offline".into(),
+                        capabilities: d.capabilities,
+                        last_seen: d.last_seen,
+                        telemetry: None,
+                        pairing_code_active: false,
+                    },
+                );
+            }
+        }
+
+        for entry in self.agents.iter() {
+            let a = entry.value();
+            let path = if a.remote_ip.starts_with("127.")
+                || a.remote_ip.starts_with("192.168.")
+                || a.remote_ip.starts_with("10.")
+                || a.remote_ip.starts_with("172.")
+            {
+                "LAN Direct".to_string()
+            } else {
+                "Pangolin WSS Relay".to_string()
+            };
+
+            by_id.insert(
+                a.device_id.clone(),
+                DeviceSummary {
+                    device_id: a.device_id.clone(),
+                    name: a.name.clone(),
+                    os: a.os,
+                    os_version: a.os_version.clone(),
+                    arch: a.arch.clone(),
+                    public_key_b64: a.public_key_b64.clone(),
+                    access_mode: a.access_mode,
+                    online: true,
+                    latency_ms: a.latency_ms.or(Some(8)),
+                    connection_path: path,
+                    capabilities: a.capabilities,
+                    last_seen: chrono::Utc::now().to_rfc3339(),
+                    telemetry: a.telemetry.clone(),
+                    pairing_code_active: a.pairing_code.is_some(),
+                },
+            );
+        }
+
+        let mut list: Vec<DeviceSummary> = by_id.into_values().collect();
+        list.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
+        list
+    }
+
+    pub fn persist_connected_agent(&self, agent: &ConnectedAgent) {
+        if agent.access_mode == AccessMode::QuickOneTime {
+            return;
+        }
+        let macs = agent
+            .telemetry
+            .as_ref()
+            .map(|t| t.mac_addresses.clone())
+            .unwrap_or_default();
+        let _ = self.db.upsert_device(&StoredDevice {
+            device_id: agent.device_id.clone(),
+            name: agent.name.clone(),
+            os: agent.os,
+            os_version: agent.os_version.clone(),
+            arch: agent.arch.clone(),
+            public_key_b64: agent.public_key_b64.clone(),
+            access_mode: agent.access_mode,
+            capabilities: agent.capabilities,
+            mac_addresses: macs,
+            last_seen: chrono::Utc::now().to_rfc3339(),
+        });
+    }
+}

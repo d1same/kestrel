@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>kestrel-server</Name>
+  <Repository>ghcr.io/d1same/kestrel:latest</Repository>
+  <Registry>https://ghcr.io</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/d1same/kestrel</Support>
+  <Project>https://github.com/d1same/kestrel</Project>
+  <Overview>Ultra-lightweight (~20MB RAM), zero-open-port, relay-blind E2EE remote desktop server designed to run on Unraid behind Pangolin.</Overview>
+  <Category>Tools: Network:Management</Category>
+  <WebUI>http://[IP]:[PORT:8443]</WebUI>
+  <Icon>https://raw.githubusercontent.com/d1same/kestrel/main/apps/web/public/kestrel.svg</Icon>
+  <Config Name="Web &amp; WSS Relay Port (Internal LAN / Newt Target)" Target="8443" Default="8443" Mode="tcp" Type="Port" Display="always" Required="true">8443</Config>
+  <Config Name="AppData Directory (SQLite + Audit Logs)" Target="/data" Default="/mnt/user/appdata/kestrel/data" Mode="rw" Type="Path" Display="always" Required="true">/mnt/user/appdata/kestrel/data</Config>
+  <Config Name="Quick-Support Binaries Directory" Target="/bins" Default="/mnt/user/appdata/kestrel/bins" Mode="rw" Type="Path" Display="always" Required="false">/mnt/user/appdata/kestrel/bins</Config>
+  <Config Name="Public Pangolin HTTPS URL" Target="KESTREL_PUBLIC_URL" Default="https://remote.example.com" Mode="" Type="Variable" Display="always" Required="false">https://remote.example.com</Config>
+  <Config Name="Optional Fixed Enroll Token" Target="KESTREL_ENROLL_TOKEN" Default="" Mode="" Type="Variable" Display="advanced" Required="false"></Config>
+  <Config Name="Optional Pangolin Badger SSO Header" Target="KESTREL_TRUST_PROXY_USER_HEADER" Default="" Mode="" Type="Variable" Display="advanced" Required="false"></Config>
+</Container>

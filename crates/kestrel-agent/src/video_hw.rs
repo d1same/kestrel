@@ -1,0 +1,305 @@
+use anyhow::{Context, Result};
+use std::io::{Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
+
+/// Hardware-accelerated H.264 encoder backend detected on the host machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwEncoderKind {
+    Nvenc,
+    VideoToolbox,
+    Qsv,
+    Amf,
+    Vaapi,
+    Libx264,
+}
+
+impl HwEncoderKind {
+    pub fn ffmpeg_codec(self) -> &'static str {
+        match self {
+            Self::Nvenc => "h264_nvenc",
+            Self::VideoToolbox => "h264_videotoolbox",
+            Self::Qsv => "h264_qsv",
+            Self::Amf => "h264_amf",
+            Self::Vaapi => "h264_vaapi",
+            Self::Libx264 => "libx264",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nvenc => "H264 NVENC",
+            Self::VideoToolbox => "H264 VideoToolbox",
+            Self::Qsv => "H264 QuickSync",
+            Self::Amf => "H264 AMF",
+            Self::Vaapi => "H264 VAAPI",
+            Self::Libx264 => "H264 Zero-Latency",
+        }
+    }
+}
+
+/// Detect the fastest available H.264 encoder via `ffmpeg -encoders` (cached once per process).
+pub fn detect_hw_encoder() -> Option<HwEncoderKind> {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    #[cfg(target_os = "macos")]
+    {
+        if text.contains("h264_videotoolbox") {
+            return Some(HwEncoderKind::VideoToolbox);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if text.contains("h264_nvenc") {
+            return Some(HwEncoderKind::Nvenc);
+        }
+        if text.contains("h264_qsv") {
+            return Some(HwEncoderKind::Qsv);
+        }
+        if text.contains("h264_amf") {
+            return Some(HwEncoderKind::Amf);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if text.contains("h264_nvenc") {
+            return Some(HwEncoderKind::Nvenc);
+        }
+        if text.contains("h264_vaapi") {
+            return Some(HwEncoderKind::Vaapi);
+        }
+    }
+    if text.contains("libx264") {
+        return Some(HwEncoderKind::Libx264);
+    }
+    None
+}
+
+pub struct EncodedH264Unit {
+    pub bytes: Vec<u8>,
+    pub is_keyframe: bool,
+}
+
+/// Zero-latency Annex-B H.264 hardware/software streaming encoder backed by an `ffmpeg` subprocess.
+/// Pipes raw RGB24 frames in and extracts individual Annex-B Access Units for browser WebCodecs `VideoDecoder`.
+pub struct H264StreamEncoder {
+    pub width: u32,
+    pub height: u32,
+    pub kind: HwEncoderKind,
+    child: Child,
+    stdin: ChildStdin,
+    au_rx: mpsc::Receiver<EncodedH264Unit>,
+}
+
+impl H264StreamEncoder {
+    pub fn spawn(width: u32, height: u32, fps: u8, bitrate_kbps: u32, kind: HwEncoderKind) -> Result<Self> {
+        // H.264 requires even width/height
+        let w = (width & !1).max(32);
+        let h = (height & !1).max(32);
+        let fps_s = fps.clamp(10, 60).to_string();
+        let size_s = format!("{}x{}", w, h);
+        let br_s = format!("{}k", bitrate_kbps.clamp(1500, 45_000));
+        let max_s = format!("{}k", (bitrate_kbps * 3 / 2).clamp(2500, 60_000));
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            &size_s,
+            "-r",
+            &fps_s,
+            "-i",
+            "pipe:0",
+            "-an",
+            "-c:v",
+            kind.ffmpeg_codec(),
+            "-pix_fmt",
+            "yuv420p",
+            "-bf",
+            "0",
+            "-g",
+            &fps_s,
+            "-b:v",
+            &br_s,
+            "-maxrate",
+            &max_s,
+            "-bufsize",
+            &br_s,
+        ]);
+
+        match kind {
+            HwEncoderKind::Nvenc => {
+                cmd.args(["-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-repeat-headers", "1"]);
+            }
+            HwEncoderKind::Libx264 => {
+                cmd.args(["-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-x264-params", "repeat-headers=1"]);
+            }
+            HwEncoderKind::VideoToolbox => {
+                cmd.args(["-realtime", "true", "-allow_sw", "1"]);
+            }
+            _ => {}
+        }
+
+        cmd.args(["-f", "h264", "pipe:1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().context("spawn ffmpeg h264 encoder")?;
+        let stdin = child.stdin.take().context("ffmpeg stdin")?;
+        let mut stdout = child.stdout.take().context("ffmpeg stdout")?;
+
+        let (au_tx, au_rx) = mpsc::channel::<EncodedH264Unit>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 65536];
+            let mut acc: Vec<u8> = Vec::with_capacity(128 * 1024);
+            let mut pending_sps_pps: Vec<u8> = Vec::new();
+
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        acc.extend_from_slice(&buf[..n]);
+                        for nal in drain_annex_b_nals(&mut acc) {
+                            let nal_type = annex_b_nal_type(&nal);
+                            match nal_type {
+                                7 | 8 => {
+                                    // Buffer SPS / PPS to prepend cleanly to the next IDR keyframe for WebCodecs
+                                    pending_sps_pps.extend_from_slice(&nal);
+                                }
+                                5 => {
+                                    // IDR keyframe
+                                    let mut unit = Vec::with_capacity(pending_sps_pps.len() + nal.len());
+                                    unit.extend_from_slice(&pending_sps_pps);
+                                    unit.extend_from_slice(&nal);
+                                    pending_sps_pps.clear();
+                                    let _ = au_tx.send(EncodedH264Unit {
+                                        bytes: unit,
+                                        is_keyframe: true,
+                                    });
+                                }
+                                1 => {
+                                    // Delta P-frame
+                                    let _ = au_tx.send(EncodedH264Unit {
+                                        bytes: nal,
+                                        is_keyframe: false,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            width: w,
+            height: h,
+            kind,
+            child,
+            stdin,
+            au_rx,
+        })
+    }
+
+    /// Push a raw RGB24 frame matching `(self.width, self.height)` and drain any ready Annex-B units.
+    pub fn push_rgb_frame(&mut self, rgb_bytes: &[u8]) -> Result<Vec<EncodedH264Unit>> {
+        let expected = (self.width * self.height * 3) as usize;
+        if rgb_bytes.len() != expected {
+            anyhow::bail!("unexpected rgb buffer size {} != {}", rgb_bytes.len(), expected);
+        }
+        self.stdin.write_all(rgb_bytes)?;
+        self.stdin.flush()?;
+
+        let mut out = Vec::new();
+        while let Ok(unit) = self.au_rx.try_recv() {
+            out.push(unit);
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for H264StreamEncoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Extract completed Annex-B NAL units (`00 00 00 01` or `00 00 01`) from a streaming byte buffer.
+pub fn drain_annex_b_nals(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut starts = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < buf.len() {
+        if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1 {
+            starts.push(i);
+            i += 4;
+        } else if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 {
+            starts.push(i);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    if starts.len() < 2 {
+        return Vec::new();
+    }
+    let mut nals = Vec::with_capacity(starts.len() - 1);
+    for w in starts.windows(2) {
+        nals.push(buf[w[0]..w[1]].to_vec());
+    }
+    let last_start = *starts.last().unwrap();
+    let remaining = buf[last_start..].to_vec();
+    *buf = remaining;
+    nals
+}
+
+pub fn annex_b_nal_type(nal: &[u8]) -> u8 {
+    if nal.len() >= 5 && nal[0] == 0 && nal[1] == 0 && nal[2] == 0 && nal[3] == 1 {
+        nal[4] & 0x1F
+    } else if nal.len() >= 4 && nal[0] == 0 && nal[1] == 0 && nal[2] == 1 {
+        nal[3] & 0x1F
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_annex_b_nal_splitter() {
+        let mut stream = Vec::new();
+        // SPS (type 7)
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E]);
+        // PPS (type 8)
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+        // IDR (type 5)
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84]);
+        // Next frame start marker
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A]);
+
+        let nals = drain_annex_b_nals(&mut stream);
+        assert_eq!(nals.len(), 3);
+        assert_eq!(annex_b_nal_type(&nals[0]), 7);
+        assert_eq!(annex_b_nal_type(&nals[1]), 8);
+        assert_eq!(annex_b_nal_type(&nals[2]), 5);
+        assert_eq!(annex_b_nal_type(&stream), 1);
+    }
+}

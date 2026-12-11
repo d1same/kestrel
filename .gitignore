@@ -1,0 +1,10 @@
+/target
+/apps/web/node_modules
+/apps/web/dist
+/data
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+*.log
