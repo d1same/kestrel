@@ -47,6 +47,7 @@ pub struct AppState {
     pub trust_proxy_header: Option<String>,
     pub public_base_url: Option<String>,
     pub bin_dir: std::path::PathBuf,
+    pub bundled_bin_dir: std::path::PathBuf,
 }
 
 impl AppState {

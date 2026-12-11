@@ -28,7 +28,55 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
   const [artifacts, setArtifacts] = useState<DownloadArtifact[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const handleBulkUpload = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const known = new Set(artifacts.map((a) => a.filename));
+    const matched = Array.from(files).filter((f) => known.has(f.name));
+    if (matched.length === 0) {
+      onToast('No matching installer filenames selected');
+      return;
+    }
+    let okCount = 0;
+    const token = getAuthToken();
+    for (const file of matched) {
+      setUploading(file.name);
+      try {
+        const res = await fetch(`/api/downloads/upload/${encodeURIComponent(file.name)}`, {
+          method: 'POST',
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          body: file,
+        });
+        if (res.ok) okCount += 1;
+      } catch {
+        // continue uploading remaining files
+      }
+    }
+    setUploading(null);
+    onToast(`Uploaded ${okCount}/${matched.length} installers to /bins`);
+    load();
+  };
+
+  const handleSyncBundled = async () => {
+    setSyncing(true);
+    try {
+      const r = await api.syncBundledDownloads(true);
+      if (r.bundled_available === 0) {
+        onToast('No bundled installers in container image (dev mode)');
+      } else {
+        onToast(
+          `Synced ${r.bundled_available} bundled installers (${r.installed} installed, ${r.updated} updated, ${r.up_to_date} current)`
+        );
+      }
+      load();
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Sync failed');
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const handleUploadBin = async (filename: string, file: File | undefined) => {
     if (!file) return;
@@ -90,13 +138,37 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
             Install native Windows & Android controllers, unattended host agents, or Friends & Family Quick Support.
           </p>
         </div>
-        <button
-          onClick={load}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Rescan /bins
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium cursor-pointer">
+            <Upload className="w-3.5 h-3.5" />
+            {uploading ? `Uploading ${uploading}...` : 'Bulk Upload'}
+            <input
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                handleBulkUpload(e.target.files);
+                e.target.value = '';
+              }}
+            />
+          </label>
+          <button
+            onClick={handleSyncBundled}
+            disabled={syncing}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium disabled:opacity-50"
+            title="Sync or restore all official installers bundled inside this server version"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            Sync Bundled
+          </button>
+          <button
+            onClick={load}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Rescan /bins
+          </button>
+        </div>
       </div>
 
       {/* Quick Install Highlights: Windows + Android */}
@@ -151,11 +223,23 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
           >
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)]">
-                  {a.platform}
-                </span>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)]">
+                    {a.platform}
+                  </span>
+                  {a.available && a.source === 'bundled' && (
+                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
+                      Auto-Synced
+                    </span>
+                  )}
+                  {a.available && a.source === 'custom' && (
+                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-500 border border-amber-500/20">
+                      {a.bundled_update_available ? 'Custom (Update Ready)' : 'Custom'}
+                    </span>
+                  )}
+                </div>
                 <span
-                  className={`text-[11px] font-medium ${
+                  className={`text-[11px] font-medium shrink-0 ${
                     a.available ? 'text-emerald-500' : 'text-[var(--k-text-subtle)]'
                   }`}
                 >

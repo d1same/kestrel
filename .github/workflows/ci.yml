@@ -42,13 +42,156 @@ jobs:
           npm install
           npm run build
 
-  docker-unraid:
-    name: Publish Unraid Docker Image (GHCR)
-    needs: [web-build]
+  bundle-windows:
+    name: Bundle Windows Installer & Binaries
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p kestrel-desktop -p kestrel-agent -p kestrel-quicksupport
+      - name: Build Inno Setup Installer (KestrelSetup-x64.exe)
+        shell: pwsh
+        run: |
+          $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+          $iscc = if ($cmd) { $cmd.Source } else { $null }
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc packaging\windows\kestrel-setup.iss
+      - name: Optional Authenticode Signing
+        shell: pwsh
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_SIGN_CERT_B64 }}
+          CERT_PASS: ${{ secrets.WINDOWS_SIGN_CERT_PASS }}
+        run: |
+          if (-not $env:CERT_B64) { exit 0 }
+          $pfx = Join-Path $env:TEMP "kestrel-sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
+          $st = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Select-Object -Last 1 -ExpandProperty FullName
+          foreach ($f in @("target\release\kestrel-desktop.exe","target\release\kestrel-agent.exe","target\release\kestrel-quicksupport.exe","dist-installers\KestrelSetup-x64.exe")) {
+            & $st sign /fd SHA256 /f $pfx /p $env:CERT_PASS /tr http://timestamp.digicert.com /td SHA256 $f
+          }
+          Remove-Item -Force $pfx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-windows
+          retention-days: 7
+          path: |
+            dist-installers/KestrelSetup-x64.exe
+            target/release/kestrel-desktop.exe
+            target/release/kestrel-agent.exe
+            target/release/kestrel-quicksupport.exe
+
+  bundle-macos:
+    name: Bundle macOS Installer & Agent
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo build --release -p kestrel-agent -p kestrel-desktop
+          chmod +x packaging/macos/build-dmg.sh
+          ./packaging/macos/build-dmg.sh dist-installers
+          cp target/release/kestrel-agent dist-installers/kestrel-agent-macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-macos
+          retention-days: 7
+          path: |
+            dist-installers/Kestrel-macOS.dmg
+            dist-installers/kestrel-agent-macos
+
+  bundle-linux:
+    name: Bundle Linux .deb & Agent
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libpipewire-0.3-dev libclang-dev libgbm-dev libdrm-dev libxdo-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo build --release -p kestrel-agent
+          chmod +x packaging/linux/build-deb.sh
+          ./packaging/linux/build-deb.sh dist-installers
+          cp target/release/kestrel-agent dist-installers/kestrel-agent-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-linux
+          retention-days: 7
+          path: |
+            dist-installers/kestrel-agent_0.1.0_amd64.deb
+            dist-installers/kestrel-agent-linux
+
+  bundle-android:
+    name: Bundle Android APK
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - working-directory: apps/android
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/kestrel-release.jks
+            export ANDROID_KEYSTORE_PATH=/tmp/kestrel-release.jks
+          fi
+          gradle assembleRelease --no-daemon
+          rm -f /tmp/kestrel-release.jks
+          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/kestrel-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-android
+          retention-days: 7
+          path: |
+            apps/android/app/build/outputs/apk/release/kestrel-android.apk
+
+  docker-unraid:
+    name: Publish Unraid Docker Image (GHCR)
+    needs: [web-build, bundle-windows, bundle-macos, bundle-linux, bundle-android]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stage All 9 Platform Installers Into bundled-bins/
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          path: bundled-stage
+          merge-multiple: true
+      - name: Flatten & Verify Bundled Installers
+        run: |
+          mkdir -p bundled-bins
+          find bundled-stage -type f -exec mv -f {} bundled-bins/ \;
+          rm -rf bundled-stage
+          ls -lh bundled-bins/
+          test -f bundled-bins/KestrelSetup-x64.exe
+          test -f bundled-bins/Kestrel-macOS.dmg
+          test -f bundled-bins/kestrel-agent_0.1.0_amd64.deb
+          test -f bundled-bins/kestrel-android.apk
+          test -f bundled-bins/kestrel-desktop.exe
+          test -f bundled-bins/kestrel-agent.exe
+          test -f bundled-bins/kestrel-quicksupport.exe
+          test -f bundled-bins/kestrel-agent-macos
+          test -f bundled-bins/kestrel-agent-linux
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io

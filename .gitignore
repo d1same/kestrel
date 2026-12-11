@@ -1,6 +1,8 @@
 /target
 /dist-bins
 /dist-installers
+/bundled-bins/*
+!/bundled-bins/.gitkeep
 /apps/web/node_modules
 /apps/web/dist
 /data

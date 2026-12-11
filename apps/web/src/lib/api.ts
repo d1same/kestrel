@@ -178,5 +178,16 @@ export const api = {
       };
     }>(`/api/public/support/${encodeURIComponent(token)}`),
   listDownloads: () => req<DownloadArtifact[]>('/api/downloads'),
+  syncBundledDownloads: (force = true) =>
+    req<{
+      installed: number;
+      updated: number;
+      up_to_date: number;
+      preserved_custom: number;
+      bundled_available: number;
+    }>('/api/downloads/sync', {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
   listAuditLogs: () => req<AuditLogEntry[]>('/api/audit-logs'),
 };

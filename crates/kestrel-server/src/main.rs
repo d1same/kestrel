@@ -135,8 +135,44 @@ struct DownloadArtifact {
     available: bool,
     size_bytes: Option<u64>,
     sha256: Option<String>,
+    source: Option<String>,
+    bundled_update_available: bool,
     download_url: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BinMeta {
+    source: String,
+    sha256: String,
+    version: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct BinSyncReport {
+    installed: usize,
+    updated: usize,
+    up_to_date: usize,
+    preserved_custom: usize,
+    bundled_available: usize,
+}
+
+#[derive(Deserialize, Default)]
+struct SyncBinsReq {
+    #[serde(default)]
+    force: bool,
+}
+
+const MANAGED_BINS: &[&str] = &[
+    "KestrelSetup-x64.exe",
+    "Kestrel-macOS.dmg",
+    "kestrel-agent_0.1.0_amd64.deb",
+    "kestrel-desktop.exe",
+    "kestrel-agent.exe",
+    "kestrel-quicksupport.exe",
+    "kestrel-android.apk",
+    "kestrel-agent-macos",
+    "kestrel-agent-linux",
+];
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     let val = headers.get("authorization")?.to_str().ok()?;
@@ -899,7 +935,8 @@ async fn api_public_support_info(
         .replace("http://", "ws://")
         + "/ws/agent";
 
-    let exe_present = state.bin_dir.join("kestrel-quicksupport.exe").exists();
+    let exe_present = state.bin_dir.join("kestrel-quicksupport.exe").exists()
+        || state.bundled_bin_dir.join("kestrel-quicksupport.exe").exists();
 
     Json(serde_json::json!({
         "token": link.token,
@@ -918,14 +955,137 @@ async fn api_public_support_info(
     .into_response()
 }
 
-fn inspect_bin(bin_dir: &std::path::Path, filename: &str) -> (bool, Option<u64>, Option<String>) {
-    let p = bin_dir.join(filename);
-    let Ok(bytes) = std::fs::read(&p) else {
-        return (false, None, None);
-    };
+fn sha256_file(path: &std::path::Path) -> Option<(u64, String)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 1024 {
+        return None;
+    }
     let size = bytes.len() as u64;
     let hash = hex::encode(Sha256::digest(&bytes));
-    (true, Some(size), Some(hash))
+    Some((size, hash))
+}
+
+fn read_bin_meta(db: &Database, filename: &str) -> Option<BinMeta> {
+    let raw = db.get_setting(&format!("bin_meta:{}", filename)).ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_bin_meta(db: &Database, filename: &str, source: &str, sha256: &str) {
+    let meta = BinMeta {
+        source: source.to_string(),
+        sha256: sha256.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    if let Ok(json) = serde_json::to_string(&meta) {
+        let _ = db.set_setting(&format!("bin_meta:{}", filename), &json);
+    }
+}
+
+fn atomic_write_bin(dest_dir: &std::path::Path, filename: &str, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest_dir)?;
+    let tmp = dest_dir.join(format!(".{}.{}.tmp", filename, std::process::id()));
+    let dest = dest_dir.join(filename);
+    std::fs::write(&tmp, bytes)?;
+    if std::fs::rename(&tmp, &dest).is_err() {
+        let _ = std::fs::remove_file(&dest);
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn sync_bundled_bins(
+    bundled_dir: &std::path::Path,
+    bin_dir: &std::path::Path,
+    db: &Database,
+    force: bool,
+) -> BinSyncReport {
+    let mut report = BinSyncReport::default();
+    if !bundled_dir.exists() || bundled_dir == bin_dir {
+        return report;
+    }
+    let _ = std::fs::create_dir_all(bin_dir);
+
+    for &filename in MANAGED_BINS {
+        let src_path = bundled_dir.join(filename);
+        let Ok(src_bytes) = std::fs::read(&src_path) else {
+            continue;
+        };
+        if src_bytes.len() < 1024 {
+            continue;
+        }
+        report.bundled_available += 1;
+        let bundled_sha = hex::encode(Sha256::digest(&src_bytes));
+        let existing = sha256_file(&bin_dir.join(filename));
+        let meta = read_bin_meta(db, filename);
+
+        match existing {
+            None => {
+                if atomic_write_bin(bin_dir, filename, &src_bytes).is_ok() {
+                    write_bin_meta(db, filename, "bundled", &bundled_sha);
+                    report.installed += 1;
+                }
+            }
+            Some((_, cur_sha)) if cur_sha == bundled_sha => {
+                if meta.is_none() {
+                    write_bin_meta(db, filename, "bundled", &bundled_sha);
+                }
+                report.up_to_date += 1;
+            }
+            Some(_) => {
+                let is_custom = meta
+                    .as_ref()
+                    .map(|m| m.source == "custom")
+                    .unwrap_or(false);
+                if force || !is_custom {
+                    if atomic_write_bin(bin_dir, filename, &src_bytes).is_ok() {
+                        write_bin_meta(db, filename, "bundled", &bundled_sha);
+                        report.updated += 1;
+                    }
+                } else {
+                    report.preserved_custom += 1;
+                }
+            }
+        }
+    }
+    report
+}
+
+fn inspect_bin(
+    state: &AppState,
+    filename: &str,
+) -> (bool, Option<u64>, Option<String>, Option<String>, bool) {
+    let bundled = sha256_file(&state.bundled_bin_dir.join(filename));
+    if let Some((size, hash)) = sha256_file(&state.bin_dir.join(filename)) {
+        let meta = read_bin_meta(&state.db, filename);
+        let source = meta
+            .as_ref()
+            .map(|m| m.source.clone())
+            .unwrap_or_else(|| {
+                if bundled.as_ref().map(|(_, bh)| bh == &hash).unwrap_or(false) {
+                    "bundled".to_string()
+                } else {
+                    "custom".to_string()
+                }
+            });
+        let bundled_update_available = bundled
+            .as_ref()
+            .map(|(_, bh)| bh != &hash)
+            .unwrap_or(false);
+        return (
+            true,
+            Some(size),
+            Some(hash),
+            Some(source),
+            bundled_update_available,
+        );
+    }
+    if let Some((size, hash)) = bundled {
+        return (true, Some(size), Some(hash), Some("bundled".to_string()), false);
+    }
+    (false, None, None, None, false)
 }
 
 async fn api_list_downloads(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1000,7 +1160,8 @@ async fn api_list_downloads(State(state): State<Arc<AppState>>, headers: HeaderM
 
     let mut out = Vec::with_capacity(catalog.len());
     for &(id, label, platform, filename, description) in catalog {
-        let (available, size_bytes, sha256) = inspect_bin(&state.bin_dir, filename);
+        let (available, size_bytes, sha256, source, bundled_update_available) =
+            inspect_bin(&state, filename);
         out.push(DownloadArtifact {
             id,
             label,
@@ -1010,10 +1171,39 @@ async fn api_list_downloads(State(state): State<Arc<AppState>>, headers: HeaderM
             available,
             size_bytes,
             sha256,
+            source,
+            bundled_update_available,
             download_url: format!("/api/downloads/{}", filename),
         });
     }
     Json(out).into_response()
+}
+
+async fn api_sync_bundled_bins(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<SyncBinsReq>>,
+) -> Response {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let force = body.map(|b| b.0.force).unwrap_or(true);
+    let report = sync_bundled_bins(&state.bundled_bin_dir, &state.bin_dir, &state.db, force);
+    if report.installed + report.updated > 0 {
+        let ip = extract_client_ip(&headers, addr);
+        let _ = state.db.append_audit(
+            &user,
+            "bins_synced",
+            None,
+            Some(&ip),
+            &format!(
+                "Synced bundled installers (installed={}, updated={}, up_to_date={}, force={})",
+                report.installed, report.updated, report.up_to_date, force
+            ),
+        );
+    }
+    Json(report).into_response()
 }
 
 async fn api_download_helper(
@@ -1049,7 +1239,11 @@ async fn api_download_helper(
             filename.as_str()
         };
         let candidate = state.bin_dir.join(actual_name);
-        if let Ok(bytes) = tokio::fs::read(&candidate).await {
+        let bytes_res = match tokio::fs::read(&candidate).await {
+            Ok(b) if b.len() >= 1024 => Ok(b),
+            _ => tokio::fs::read(state.bundled_bin_dir.join(actual_name)).await,
+        };
+        if let Ok(bytes) = bytes_res {
             let content_type = if actual_name.ends_with(".apk") {
                 "application/vnd.android.package-archive"
             } else {
@@ -1180,18 +1374,7 @@ async fn api_upload_binary(
     let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let allowed = [
-        "KestrelSetup-x64.exe",
-        "Kestrel-macOS.dmg",
-        "kestrel-agent_0.1.0_amd64.deb",
-        "kestrel-desktop.exe",
-        "kestrel-agent.exe",
-        "kestrel-quicksupport.exe",
-        "kestrel-android.apk",
-        "kestrel-agent-macos",
-        "kestrel-agent-linux",
-    ];
-    if !allowed.contains(&filename.as_str()) {
+    if !MANAGED_BINS.contains(&filename.as_str()) {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "unsupported binary filename" })),
@@ -1205,21 +1388,15 @@ async fn api_upload_binary(
         )
             .into_response();
     }
-    if let Err(e) = tokio::fs::create_dir_all(&state.bin_dir).await {
+    if let Err(e) = atomic_write_bin(&state.bin_dir, &filename, &body) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response();
     }
-    let dest = state.bin_dir.join(&filename);
-    if let Err(e) = tokio::fs::write(&dest, &body).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response();
-    }
+    let sha = hex::encode(Sha256::digest(&body));
+    write_bin_meta(&state.db, &filename, "custom", &sha);
     let ip = extract_client_ip(&headers, addr);
     let _ = state.db.append_audit(
         &user,
@@ -1283,6 +1460,10 @@ async fn main() -> anyhow::Result<()> {
     let data_dir = PathBuf::from(std::env::var("KESTREL_DATA_DIR").unwrap_or_else(|_| "./data".into()));
     let web_dir = PathBuf::from(std::env::var("KESTREL_WEB_DIR").unwrap_or_else(|_| "./apps/web/dist".into()));
     let bin_dir = PathBuf::from(std::env::var("KESTREL_BIN_DIR").unwrap_or_else(|_| "./target/release".into()));
+    let bundled_bin_dir = PathBuf::from(
+        std::env::var("KESTREL_BUNDLED_BIN_DIR")
+            .unwrap_or_else(|_| "/opt/kestrel/bundled-bins".into()),
+    );
     let trust_proxy_header = std::env::var("KESTREL_TRUST_PROXY_USER_HEADER")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -1291,6 +1472,32 @@ async fn main() -> anyhow::Result<()> {
         .filter(|s| !s.trim().is_empty());
 
     let db = Arc::new(Database::open(&data_dir.join("kestrel.db"))?);
+    let sync_report = sync_bundled_bins(&bundled_bin_dir, &bin_dir, &db, false);
+    if sync_report.bundled_available > 0 {
+        info!(
+            installed = sync_report.installed,
+            updated = sync_report.updated,
+            up_to_date = sync_report.up_to_date,
+            preserved_custom = sync_report.preserved_custom,
+            "Auto-synced bundled platform installers into /bins"
+        );
+        if sync_report.installed + sync_report.updated > 0 {
+            let _ = db.append_audit(
+                "system",
+                "bins_auto_synced",
+                None,
+                None,
+                &format!(
+                    "Auto-synced bundled installers v{} (installed={}, updated={}, up_to_date={}, preserved_custom={})",
+                    env!("CARGO_PKG_VERSION"),
+                    sync_report.installed,
+                    sync_report.updated,
+                    sync_report.up_to_date,
+                    sync_report.preserved_custom
+                ),
+            );
+        }
+    }
     let default_enroll = format!("ksl_enroll_{}", AuthManager::random_token(16));
     let enroll_token = std::env::var("KESTREL_ENROLL_TOKEN")
         .ok()
@@ -1313,6 +1520,7 @@ async fn main() -> anyhow::Result<()> {
         trust_proxy_header,
         public_base_url,
         bin_dir,
+        bundled_bin_dir,
     });
 
     let api_router = Router::new()
@@ -1344,6 +1552,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/support-links/{token}", delete(api_delete_support_link))
         .route("/api/public/support/{token}", get(api_public_support_info))
         .route("/api/downloads", get(api_list_downloads))
+        .route("/api/downloads/sync", post(api_sync_bundled_bins))
         .route("/api/downloads/{filename}", get(api_download_helper))
         .route(
             "/api/downloads/upload/{filename}",
@@ -1377,4 +1586,60 @@ async fn main() -> anyhow::Result<()> {
     .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_bins_auto_install_auto_update_and_preserve_custom() {
+        let base = std::env::temp_dir().join(format!(
+            "kestrel_sync_test_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let bundled = base.join("bundled");
+        let bins = base.join("bins");
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::create_dir_all(&bins).unwrap();
+        let db = Database::open(&base.join("test.db")).unwrap();
+
+        // 1. Fresh install: empty /bins auto-populates from bundled image
+        let v1 = vec![0x4Du8; 2048];
+        std::fs::write(bundled.join("KestrelSetup-x64.exe"), &v1).unwrap();
+        let r1 = sync_bundled_bins(&bundled, &bins, &db, false);
+        assert_eq!(r1.installed, 1);
+        assert_eq!(r1.updated, 0);
+        assert_eq!(std::fs::read(bins.join("KestrelSetup-x64.exe")).unwrap(), v1);
+
+        // 2. Server image update: newer bundled bytes auto-update /bins
+        let v2 = vec![0x5Au8; 2048];
+        std::fs::write(bundled.join("KestrelSetup-x64.exe"), &v2).unwrap();
+        let r2 = sync_bundled_bins(&bundled, &bins, &db, false);
+        assert_eq!(r2.updated, 1);
+        assert_eq!(std::fs::read(bins.join("KestrelSetup-x64.exe")).unwrap(), v2);
+
+        // 3. User custom-uploads their own signed binary -> preserved on normal restart
+        let custom = vec![0x99u8; 2048];
+        atomic_write_bin(&bins, "KestrelSetup-x64.exe", &custom).unwrap();
+        write_bin_meta(
+            &db,
+            "KestrelSetup-x64.exe",
+            "custom",
+            &hex::encode(Sha256::digest(&custom)),
+        );
+        let v3 = vec![0x77u8; 2048];
+        std::fs::write(bundled.join("KestrelSetup-x64.exe"), &v3).unwrap();
+        let r3 = sync_bundled_bins(&bundled, &bins, &db, false);
+        assert_eq!(r3.preserved_custom, 1);
+        assert_eq!(std::fs::read(bins.join("KestrelSetup-x64.exe")).unwrap(), custom);
+
+        // 4. Explicit force sync restores bundled binary
+        let r4 = sync_bundled_bins(&bundled, &bins, &db, true);
+        assert_eq!(r4.updated, 1);
+        assert_eq!(std::fs::read(bins.join("KestrelSetup-x64.exe")).unwrap(), v3);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
