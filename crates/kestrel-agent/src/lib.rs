@@ -36,6 +36,8 @@ use tracing::{error, info, warn};
 pub enum AgentOutbound {
     Signal(SignalMessage),
     Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
 }
 
 #[derive(Debug, Clone)]
@@ -467,7 +469,7 @@ async fn run_connection_once(
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<AgentOutbound>();
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(out) = out_rx.recv().await {
             let res = match out {
                 AgentOutbound::Signal(msg) => match serde_json::to_string(&msg) {
@@ -475,6 +477,8 @@ async fn run_connection_once(
                     Err(_) => continue,
                 },
                 AgentOutbound::Binary(bin) => ws_tx.send(Message::Binary(bin.into())).await,
+                AgentOutbound::Ping(data) => ws_tx.send(Message::Ping(data.into())).await,
+                AgentOutbound::Pong(data) => ws_tx.send(Message::Pong(data.into())).await,
             };
             if res.is_err() {
                 break;
@@ -506,6 +510,10 @@ async fn run_connection_once(
 
     let mut sys = System::new_all();
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(8));
+    let mut keepalive_tick = tokio::time::interval(Duration::from_secs(15));
+    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_server_activity = Instant::now();
+    let mut ping_nonce = 0u64;
     let mut heartbeat_count = 0u64;
 
     let mut sessions: HashMap<String, PeerSession> = HashMap::new();
@@ -521,6 +529,22 @@ async fn run_connection_once(
 
     loop {
         tokio::select! {
+            _ = &mut writer => {
+                warn!("agent websocket writer exited; reconnecting");
+                break;
+            }
+
+            _ = keepalive_tick.tick() => {
+                // Detect half-open/dead TCP sockets behind NAT, Pangolin, or OS sleep/wake
+                if last_server_activity.elapsed() > Duration::from_secs(45) {
+                    warn!("no pong/activity from server for >45s; reconnecting");
+                    break;
+                }
+                ping_nonce = ping_nonce.wrapping_add(1);
+                let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::Ping { nonce: ping_nonce }));
+                let _ = out_tx.send(AgentOutbound::Ping(ping_nonce.to_be_bytes().to_vec()));
+            }
+
             _ = reload_rx.changed() => {
                 for (sid, sess) in sessions.drain() {
                     let _ = sess.stop_tx.send(true);
@@ -588,8 +612,14 @@ async fn run_connection_once(
 
             maybe_frame = ws_rx.next() => {
                 let Some(Ok(frame)) = maybe_frame else { break };
+                last_server_activity = Instant::now();
                 let text = match frame {
                     Message::Text(t) => t.to_string(),
+                    Message::Ping(p) => {
+                        let _ = out_tx.send(AgentOutbound::Pong(p.to_vec()));
+                        continue;
+                    }
+                    Message::Pong(_) => continue,
                     Message::Close(_) => break,
                     _ => continue,
                 };

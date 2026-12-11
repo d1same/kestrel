@@ -15,6 +15,7 @@ pub type WsSender = mpsc::UnboundedSender<OutgoingWs>;
 
 #[derive(Clone)]
 pub struct ConnectedAgent {
+    pub conn_id: u64,
     pub device_id: String,
     pub name: String,
     pub os: DeviceOs,

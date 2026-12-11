@@ -11,6 +11,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+static NEXT_AGENT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Extract session_id from a raw binary E2EE frame header: [0x4B][sid_len][session_id_utf8]...
 fn extract_binary_session_id(data: &[u8]) -> Option<&str> {
     if data.len() < 13 || data[0] != 0x4B {
@@ -33,6 +35,7 @@ fn is_valid_session_id(sid: &str) -> bool {
 
 /// Handle outbound WebSocket connection from a Host Agent (`kestrel-agent` or `kestrel-quicksupport`).
 pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip: String) {
+    let conn_id = NEXT_AGENT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<OutgoingWs>();
 
@@ -215,6 +218,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             .map(|_| Utc::now() + Duration::minutes(10));
 
                         let agent = ConnectedAgent {
+                            conn_id,
                             device_id: device_id.clone(),
                             name: name.clone(),
                             os,
@@ -263,11 +267,18 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             break;
                         }
                         if let Some(mut entry) = state.agents.get_mut(my_dev_id) {
+                            if entry.conn_id != conn_id {
+                                // A newer connection for this device has already taken over.
+                                break;
+                            }
                             entry.telemetry = Some(telemetry);
                             entry.capabilities = capabilities;
                             let snapshot = entry.clone();
                             drop(entry);
                             state.persist_connected_agent(&snapshot);
+                        } else {
+                            // Server slot was cleared (e.g. device revoked); close so agent re-registers cleanly.
+                            break;
                         }
                     }
 
@@ -317,29 +328,38 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
     }
 
     if let Some(dev_id) = registered_device_id {
-        state.agents.remove(&dev_id);
-        let to_close: Vec<String> = state
-            .sessions
-            .iter()
-            .filter(|e| e.value().device_id == dev_id)
-            .map(|e| e.key().clone())
-            .collect();
-        for sid in to_close {
-            if let Some((_, sess)) = state.sessions.remove(&sid) {
-                let _ = sess.client_tx.send(OutgoingWs::Signal(SignalMessage::SessionClose {
-                    session_id: sid,
-                    reason: "host agent disconnected".into(),
-                }));
+        // Only remove the device and tear down sessions if this socket is STILL the active connection.
+        // Prevents a slow-closing previous TCP socket from wiping out a freshly reconnected agent!
+        let removed_active = state
+            .agents
+            .remove_if(&dev_id, |_, a| a.conn_id == conn_id)
+            .is_some();
+        if removed_active {
+            let to_close: Vec<String> = state
+                .sessions
+                .iter()
+                .filter(|e| e.value().device_id == dev_id)
+                .map(|e| e.key().clone())
+                .collect();
+            for sid in to_close {
+                if let Some((_, sess)) = state.sessions.remove(&sid) {
+                    let _ = sess.client_tx.send(OutgoingWs::Signal(SignalMessage::SessionClose {
+                        session_id: sid,
+                        reason: "host agent disconnected".into(),
+                    }));
+                }
             }
+            let _ = state.db.append_audit(
+                &dev_id,
+                "agent_disconnected",
+                Some(&dev_id),
+                Some(&remote_ip),
+                "socket closed",
+            );
+            info!(device_id = %dev_id, conn_id, "agent disconnected");
+        } else {
+            info!(device_id = %dev_id, conn_id, "superseded agent socket closed (newer connection stays online)");
         }
-        let _ = state.db.append_audit(
-            &dev_id,
-            "agent_disconnected",
-            Some(&dev_id),
-            Some(&remote_ip),
-            "socket closed",
-        );
-        info!(device_id = %dev_id, "agent disconnected");
     }
 
     writer.abort();
