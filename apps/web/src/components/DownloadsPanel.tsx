@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Download,
+  Upload,
   Monitor,
   Smartphone,
   Terminal,
@@ -26,7 +27,31 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
 }) => {
   const [artifacts, setArtifacts] = useState<DownloadArtifact[]>([]);
   const [loading, setLoading] = useState(true);
+  const [uploading, setUploading] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const handleUploadBin = async (filename: string, file: File | undefined) => {
+    if (!file) return;
+    setUploading(filename);
+    try {
+      const token = getAuthToken();
+      const res = await fetch(`/api/downloads/upload/${encodeURIComponent(filename)}`, {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: file,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || `HTTP ${res.status}`);
+      }
+      onToast(`Uploaded ${filename} cleanly to /bins`);
+      load();
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : 'Upload failed');
+    } finally {
+      setUploading(null);
+    }
+  };
 
   const load = () => {
     setLoading(true);
@@ -149,19 +174,36 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
               )}
             </div>
 
-            {a.available ? (
-              <a
-                href={a.download_url}
-                className="w-full py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center justify-center gap-1.5 transition"
+            <div className="flex gap-1.5">
+              {a.available ? (
+                <a
+                  href={a.download_url}
+                  className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center justify-center gap-1.5 transition"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download
+                </a>
+              ) : (
+                <div className="flex-1 py-2 px-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-[11px] text-[var(--k-text-subtle)] text-center font-mono truncate">
+                  Not uploaded
+                </div>
+              )}
+              <label
+                className="px-3 py-2 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
+                title={`Upload ${a.filename} to server /bins`}
               >
-                <Download className="w-3.5 h-3.5" />
-                Download {a.filename}
-              </a>
-            ) : (
-              <div className="w-full py-2 px-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-[11px] text-[var(--k-text-subtle)] text-center font-mono">
-                Drop {a.filename} into /bins
-              </div>
-            )}
+                <Upload className="w-3.5 h-3.5" />
+                {uploading === a.filename ? '...' : a.available ? 'Replace' : 'Upload'}
+                <input
+                  type="file"
+                  className="hidden"
+                  onChange={(e) => {
+                    handleUploadBin(a.filename, e.target.files?.[0]);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
           </div>
         ))}
       </div>

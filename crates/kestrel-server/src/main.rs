@@ -8,7 +8,8 @@ use crate::auth::AuthManager;
 use crate::db::Database;
 use crate::state::{AppState, OutgoingWs};
 use axum::{
-    extract::{ConnectInfo, Path, Query, State, WebSocketUpgrade},
+    body::Bytes,
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -1038,8 +1039,8 @@ async fn api_download_helper(
 
     if filename.ends_with(".cmd") {
         let script = format!(
-            "@echo off\r\ntitle Kestrel Quick Support\r\necho Starting Kestrel Quick Support (Zero-Install E2EE)...\r\nset KESTREL_SERVER={}\r\nset KESTREL_TOKEN={}\r\nif exist kestrel-quicksupport.exe (\r\n  kestrel-quicksupport.exe --server \"%KESTREL_SERVER%\" --token \"%KESTREL_TOKEN%\"\r\n) else (\r\n  echo Downloading Kestrel Quick Support...\r\n  curl -L -o \"%TEMP%\\KestrelQuickSupport.exe\" \"{}/api/downloads/kestrel-quicksupport.exe?token={}\"\r\n  \"%TEMP%\\KestrelQuickSupport.exe\" --server \"%KESTREL_SERVER%\" --token \"%KESTREL_TOKEN%\"\r\n)\r\n",
-            ws_url, token, base_url, token
+            "@echo off\r\nsetlocal\r\ntitle Kestrel Quick Support\r\necho Starting Kestrel Quick Support (Zero-Install E2EE)...\r\nset KESTREL_SERVER={}\r\nset KESTREL_TOKEN={}\r\nset \"BIN=%TEMP%\\KestrelQuickSupport.exe\"\r\nif exist kestrel-quicksupport.exe (\r\n  kestrel-quicksupport.exe --server \"%KESTREL_SERVER%\" --token \"%KESTREL_TOKEN%\"\r\n  exit /b %errorlevel%\r\n)\r\necho Downloading KestrelQuickSupport.exe from {} ...\r\ncurl -fSL -o \"%BIN%\" \"{}/api/downloads/kestrel-quicksupport.exe?token={}\"\r\nif errorlevel 1 (\r\n  del /q \"%BIN%\" 2>nul\r\n  echo.\r\n  echo [ERROR] Could not download KestrelQuickSupport.exe.\r\n  echo Make sure kestrel-quicksupport.exe is uploaded in Apps ^& Agents (/bins)\r\n  echo and /api/downloads/* is allowed through Pangolin/proxy.\r\n  pause\r\n  exit /b 1\r\n)\r\npowershell -NoProfile -Command \"$b=[IO.File]::ReadAllBytes('%BIN%'); if ($b.Length -lt 1024 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) {{ exit 1 }}\"\r\nif errorlevel 1 (\r\n  del /q \"%BIN%\" 2>nul\r\n  echo.\r\n  echo [ERROR] Downloaded file was not a valid Windows executable (likely blocked by SSO login page).\r\n  echo Add a Pangolin bypass rule for /api/downloads/*, /api/public/*, /help/*, and /ws/agent.\r\n  pause\r\n  exit /b 1\r\n)\r\n\"%BIN%\" --server \"%KESTREL_SERVER%\" --token \"%KESTREL_TOKEN%\"\r\n",
+            ws_url, token, base_url, base_url, token
         );
         return (
             StatusCode::OK,
@@ -1071,6 +1072,69 @@ async fn api_download_helper(
         sh_script,
     )
         .into_response()
+}
+
+async fn api_upload_binary(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(filename): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let allowed = [
+        "kestrel-desktop.exe",
+        "kestrel-agent.exe",
+        "kestrel-quicksupport.exe",
+        "kestrel-android.apk",
+        "kestrel-agent-macos",
+        "kestrel-agent-linux",
+    ];
+    if !allowed.contains(&filename.as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "unsupported binary filename" })),
+        )
+            .into_response();
+    }
+    if body.len() < 1024 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "file too small to be a valid binary" })),
+        )
+            .into_response();
+    }
+    if let Err(e) = tokio::fs::create_dir_all(&state.bin_dir).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    let dest = state.bin_dir.join(&filename);
+    if let Err(e) = tokio::fs::write(&dest, &body).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    let ip = extract_client_ip(&headers, addr);
+    let _ = state.db.append_audit(
+        &user,
+        "binary_uploaded",
+        None,
+        Some(&ip),
+        &format!("Uploaded {} ({} bytes) to /bins", filename, body.len()),
+    );
+    Json(serde_json::json!({
+        "ok": true,
+        "filename": filename,
+        "size_bytes": body.len(),
+    }))
+    .into_response()
 }
 
 async fn api_audit_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1181,6 +1245,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/public/support/{token}", get(api_public_support_info))
         .route("/api/downloads", get(api_list_downloads))
         .route("/api/downloads/{filename}", get(api_download_helper))
+        .route(
+            "/api/downloads/upload/{filename}",
+            post(api_upload_binary).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/audit-logs", get(api_audit_logs))
         .route("/ws/agent", get(ws_agent_upgrade))
         .route("/ws/client", get(ws_client_upgrade))

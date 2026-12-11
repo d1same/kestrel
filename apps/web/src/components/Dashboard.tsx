@@ -24,7 +24,7 @@ import {
   Sun,
   Moon,
 } from 'lucide-react';
-import { api, setAuthToken } from '../lib/api';
+import { api, ApiError, setAuthToken } from '../lib/api';
 import { buildAgentWsUrl, buildPublicBaseUrl, copyText } from '../lib/clipboard';
 import {
   AuditLogEntry,
@@ -130,8 +130,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
     try {
       const list = await api.listDevices();
       setDevices(list);
-    } catch {
-      // ignore transient poll errors
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthToken(null, true);
+        onLogout();
+      }
     } finally {
       if (manual) setTimeout(() => setRefreshing(false), 300);
     }
