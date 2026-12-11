@@ -40,8 +40,41 @@ class MainActivity : AppCompatActivity() {
         val scheme = uri.scheme?.lowercase() ?: return null
         if (scheme != "https" && scheme != "http") return null
         val host = uri.host?.lowercase() ?: return null
-        val port = if (uri.port != -1) ":${uri.port}" else ""
+        val defaultPort = if (scheme == "https") 443 else 80
+        val port = if (uri.port != -1 && uri.port != defaultPort) ":${uri.port}" else ""
         return "$scheme://$host$port"
+    }
+
+    private fun sameParentDomain(a: String, b: String): Boolean {
+        if (a == b) return true
+        val ipRegex = Regex("""^\d+\.\d+\.\d+\.\d+$""")
+        if (ipRegex.matches(a) || ipRegex.matches(b) || a.contains(':') || b.contains(':')) return false
+        val ap = a.split('.')
+        val bp = b.split('.')
+        if (ap.size < 2 || bp.size < 2) return false
+        return ap[ap.size - 1] == bp[bp.size - 1] && ap[ap.size - 2] == bp[bp.size - 2]
+    }
+
+    private fun isAllowedNavigation(targetUrl: String): Boolean {
+        val targetOrigin = extractOrigin(targetUrl) ?: return false
+        if (targetOrigin == "https://kestrel.local" && launcherActive) {
+            return true
+        }
+        val pinned = allowedOrigin ?: return false
+        if (targetOrigin == pinned) return true
+        val targetUri = Uri.parse(targetUrl)
+        val pinnedUri = Uri.parse(pinned)
+        val tScheme = targetUri.scheme?.lowercase() ?: return false
+        val pScheme = pinnedUri.scheme?.lowercase() ?: return false
+        val tHost = targetUri.host?.lowercase() ?: return false
+        val pHost = pinnedUri.host?.lowercase() ?: return false
+        // Allow automatic HTTP -> HTTPS upgrade on same host
+        if (pScheme == "http" && tScheme == "https" && tHost == pHost) {
+            allowedOrigin = targetOrigin
+            return true
+        }
+        // Allow HTTPS SSO / Pangolin portal redirects on sibling subdomains of same parent domain
+        return tScheme == "https" && sameParentDomain(pHost, tHost)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -72,13 +105,7 @@ class MainActivity : AppCompatActivity() {
                     view: WebView,
                     request: WebResourceRequest
                 ): Boolean {
-                    val targetOrigin = extractOrigin(request.url.toString())
-                    val pinned = allowedOrigin
-                    if (targetOrigin == "https://kestrel.local" && launcherActive) {
-                        return false
-                    }
-                    // Block navigation to any external/untrusted origin
-                    return pinned == null || targetOrigin != pinned
+                    return !isAllowedNavigation(request.url.toString())
                 }
             }
 

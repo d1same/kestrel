@@ -14,7 +14,7 @@ use tao::{
     event_loop::{ControlFlow, EventLoopBuilder},
     window::{Fullscreen, Icon, WindowBuilder},
 };
-use wry::WebViewBuilder;
+use wry::{WebContext, WebViewBuilder};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -85,16 +85,110 @@ fn normalize_url(raw: &str) -> Option<String> {
     }
 }
 
-fn origin_key(url: &str) -> Option<String> {
-    let rest = url
+fn webview_data_dir() -> PathBuf {
+    let base = ProjectDirs::from("io", "kestrel", "kestrel-desktop")
+        .map(|d| d.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("kestrel-desktop"));
+    let dir = base.join("webview2");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn origin_parts(url: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = url
         .strip_prefix("https://")
         .map(|r| ("https", r))
         .or_else(|| url.strip_prefix("http://").map(|r| ("http", r)))?;
-    let host_port = rest.1.split(['/', '?', '#']).next()?;
-    if host_port.is_empty() {
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
         return None;
     }
-    Some(format!("{}://{}", rest.0, host_port.to_ascii_lowercase()))
+    // Strip optional userinfo if ever present
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(stripped) = host_port.strip_prefix('[') {
+        // IPv6 literal [::1]:8443
+        let end = stripped.find(']')?;
+        let h = &host_port[..=end + 1];
+        let p = host_port[end + 2..]
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (h.to_ascii_lowercase(), p)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        let p = p_str.parse::<u16>().ok()?;
+        (h.to_ascii_lowercase(), p)
+    } else {
+        (host_port.to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme.to_string(), host, port))
+}
+
+fn origin_key(url: &str) -> Option<String> {
+    let (scheme, host, port) = origin_parts(url)?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if port == default_port {
+        Some(format!("{}://{}", scheme, host))
+    } else {
+        Some(format!("{}://{}:{}", scheme, host, port))
+    }
+}
+
+/// Checks if two DNS hostnames share the same registrable parent domain (e.g. `rm.example.com`
+/// and `auth.example.com` for Pangolin/SSO redirects). Returns false for raw IPs or single-label hosts.
+fn same_parent_domain(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.parse::<std::net::IpAddr>().is_ok() || b.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let a_parts: Vec<&str> = a.split('.').collect();
+    let b_parts: Vec<&str> = b.split('.').collect();
+    if a_parts.len() < 2 || b_parts.len() < 2 {
+        return false;
+    }
+    a_parts[a_parts.len() - 2..] == b_parts[b_parts.len() - 2..]
+}
+
+fn is_navigation_allowed(target_url: &str, launcher_active: bool, allowed_origin: Option<&str>) -> bool {
+    // Allow built-in launcher HTML (about:blank or data:text/html on WebView2/WKWebView/WebKitGTK)
+    if launcher_active
+        && (target_url == "about:blank"
+            || target_url.is_empty()
+            || target_url.starts_with("data:text/html"))
+    {
+        return true;
+    }
+    // Allow same-origin blob: URLs for in-app screenshot/file downloads
+    if let Some(inner) = target_url.strip_prefix("blob:") {
+        return match (allowed_origin.and_then(origin_key), origin_key(inner)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+    }
+    let Some((t_scheme, t_host, t_port)) = origin_parts(target_url) else {
+        return false;
+    };
+    let Some((a_scheme, a_host, a_port)) = allowed_origin.and_then(origin_parts) else {
+        return false;
+    };
+    // Exact normalized origin match (handles default :443 / :80 stripping)
+    if t_scheme == a_scheme && t_host == a_host && t_port == a_port {
+        return true;
+    }
+    // Allow automatic HTTP -> HTTPS upgrade on the same host (e.g. reverse proxy / Pangolin redirect)
+    if a_scheme == "http" && t_scheme == "https" && t_host == a_host {
+        return true;
+    }
+    // Allow HTTPS redirects within the same parent domain (e.g. Pangolin / SSO portal on sibling subdomain)
+    if t_scheme == "https" && same_parent_domain(&a_host, &t_host) {
+        return true;
+    }
+    false
 }
 
 const LAUNCHER_HTML: &str = r#"<!doctype html>
@@ -203,21 +297,32 @@ fn main() -> anyhow::Result<()> {
     let nav_launcher_active = Arc::clone(&launcher_active);
     let nav_allowed_origin = Arc::clone(&allowed_origin);
 
-    let mut builder = WebViewBuilder::new()
+    let mut web_context = WebContext::new(Some(webview_data_dir()));
+
+    let mut builder = WebViewBuilder::with_web_context(&mut web_context)
+        .with_background_color((9, 9, 11, 255))
         .with_initialization_script(DESKTOP_INIT_SCRIPT)
         .with_navigation_handler(move |target_url| {
-            // Allow launcher internal pages
-            if nav_launcher_active.load(Ordering::SeqCst)
-                && (target_url == "about:blank" || target_url.starts_with("data:"))
-            {
-                return true;
+            let is_launcher = nav_launcher_active.load(Ordering::SeqCst);
+            let mut guard = nav_allowed_origin.lock().unwrap();
+            let allow = is_navigation_allowed(&target_url, is_launcher, guard.as_deref());
+            // Auto-upgrade pinned origin when server redirects HTTP -> HTTPS on the same host
+            if allow && !is_launcher {
+                if let (Some((a_s, a_h, _)), Some((t_s, t_h, _))) = (
+                    guard.as_deref().and_then(origin_parts),
+                    origin_parts(&target_url),
+                ) {
+                    if a_s == "http" && t_s == "https" && a_h == t_h {
+                        if let Some(upgraded) = origin_key(&target_url) {
+                            *guard = Some(upgraded);
+                        }
+                    }
+                }
             }
-            // Pin all remote navigation strictly to the user's configured server origin
-            let allowed = nav_allowed_origin.lock().unwrap().clone();
-            match (allowed, origin_key(&target_url)) {
-                (Some(a), Some(b)) => a == b,
-                _ => false,
+            if std::env::var_os("KESTREL_DEBUG").is_some() {
+                eprintln!("[kestrel-desktop] nav target={target_url:?} launcher={is_launcher} allowed={:?} -> {allow}", *guard);
             }
+            allow
         })
         .with_ipc_handler(move |req| {
             let body = req.body();
@@ -273,4 +378,70 @@ fn main() -> anyhow::Result<()> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_policy_allows_redirects_and_blocks_evil_origins() {
+        // Exact match & default port normalization
+        assert!(is_navigation_allowed(
+            "https://rm.example.com/",
+            false,
+            Some("https://rm.example.com:443")
+        ));
+        // HTTP -> HTTPS automatic upgrade on same host (e.g. Pangolin / reverse proxy)
+        assert!(is_navigation_allowed(
+            "https://rm.example.com/",
+            false,
+            Some("http://rm.example.com")
+        ));
+        // Sibling subdomain HTTPS SSO (e.g. Pangolin / Authelia portal)
+        assert!(is_navigation_allowed(
+            "https://auth.example.com/login",
+            false,
+            Some("https://rm.example.com")
+        ));
+        // Same-origin blob download (screenshots / file transfer)
+        assert!(is_navigation_allowed(
+            "blob:https://rm.example.com/1234-5678",
+            false,
+            Some("https://rm.example.com")
+        ));
+        // Launcher HTML data URI allowed ONLY when launcher is active
+        assert!(is_navigation_allowed(
+            "data:text/html;charset=utf-8;base64,PGh0bWw+",
+            true,
+            None
+        ));
+        assert!(!is_navigation_allowed(
+            "data:text/html;charset=utf-8;base64,PGh0bWw+",
+            false,
+            Some("https://rm.example.com")
+        ));
+        // Untrusted third-party & dangerous schemes strictly blocked
+        assert!(!is_navigation_allowed(
+            "https://evil.org/phish",
+            false,
+            Some("https://rm.example.com")
+        ));
+        assert!(!is_navigation_allowed(
+            "file:///C:/Windows/win.ini",
+            false,
+            Some("https://rm.example.com")
+        ));
+        assert!(!is_navigation_allowed(
+            "javascript:alert(1)",
+            false,
+            Some("https://rm.example.com")
+        ));
+        // Raw IPs never match sibling IPs via parent-domain check
+        assert!(!is_navigation_allowed(
+            "https://192.0.2.99/",
+            false,
+            Some("http://192.0.2.10:8443")
+        ));
+    }
 }
