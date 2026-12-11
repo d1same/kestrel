@@ -15,7 +15,12 @@ impl InputController {
     fn monitor_bounds(monitor_idx: u32) -> (i32, i32, u32, u32) {
         if let Ok(monitors) = Monitor::all() {
             if let Some(m) = monitors.get(monitor_idx as usize).or_else(|| monitors.first()) {
-                return (m.x(), m.y(), m.width(), m.height());
+                return (
+                    m.x().unwrap_or(0),
+                    m.y().unwrap_or(0),
+                    m.width().unwrap_or(1920),
+                    m.height().unwrap_or(1080),
+                );
             }
         }
         (0, 0, 1920, 1080)

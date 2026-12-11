@@ -17,10 +17,10 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
         .enumerate()
         .map(|(idx, m)| MonitorInfo {
             id: idx as u32,
-            name: m.name().to_string(),
-            width: m.width(),
-            height: m.height(),
-            is_primary: m.is_primary(),
+            name: m.name().unwrap_or_else(|_| format!("Display {}", idx + 1)),
+            width: m.width().unwrap_or(1920),
+            height: m.height().unwrap_or(1080),
+            is_primary: m.is_primary().unwrap_or(idx == 0),
         })
         .collect()
 }
@@ -214,10 +214,10 @@ pub fn capture_monitor_raw(
             #[cfg(windows)]
             {
                 capture_windows_gdi_region(
-                    monitor.x(),
-                    monitor.y(),
-                    monitor.width(),
-                    monitor.height(),
+                    monitor.x().unwrap_or(0),
+                    monitor.y().unwrap_or(0),
+                    monitor.width().unwrap_or(1920),
+                    monitor.height().unwrap_or(1080),
                 )
                 .with_context(|| format!("xcap failed ({}) and GDI fallback failed", xcap_err))
             }
