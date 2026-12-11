@@ -79,7 +79,7 @@ const LAUNCHER_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Kestrel Desktop</title>
+<title>Kestrel Console</title>
 <style>
   * { box-sizing: border-box; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
   body { margin: 0; background: #09090b; color: #fafafa; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
@@ -98,8 +98,8 @@ const LAUNCHER_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <div class="card">
-    <h1>Kestrel Desktop</h1>
-    <p>Native zero-bloat controller for Pangolin tunnels, Tailscale/WireGuard VPNs, or local LAN servers.</p>
+    <h1>Kestrel Console</h1>
+    <p>Native desktop app to pick and control your remote computers — connects over Pangolin, Tailscale/WireGuard VPN, or LAN.</p>
     <form id="f">
       <label for="u">Kestrel Server URL</label>
       <input id="u" type="text" placeholder="https://remote.example.com or http://192.0.2.10:8443" autofocus required />
@@ -156,7 +156,7 @@ fn main() -> anyhow::Result<()> {
     let proxy = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
-        .with_title("Kestrel Desktop")
+        .with_title("Kestrel Console")
         .with_inner_size(LogicalSize::new(1360.0, 860.0))
         .with_min_inner_size(LogicalSize::new(900.0, 600.0))
         .build(&event_loop)?;

@@ -3,7 +3,6 @@ import {
   Download,
   Upload,
   Monitor,
-  Smartphone,
   Terminal,
   Copy,
   Check,
@@ -11,7 +10,9 @@ import {
   RefreshCw,
   Server,
   LifeBuoy,
-  Package,
+  ChevronDown,
+  ChevronRight,
+  KeyRound,
 } from 'lucide-react';
 import { api, getAuthToken } from '../lib/api';
 import { buildAgentWsUrl, buildPublicBaseUrl, copyText, formatBytes } from '../lib/clipboard';
@@ -23,56 +24,61 @@ interface DownloadsPanelProps {
   onToast: (msg: string) => void;
 }
 
-type RoleGroup = 'bundle' | 'console' | 'agent' | 'quicksupport';
+type RoleGroup = 'console' | 'agent' | 'quicksupport' | 'portable';
 
 const ARTIFACT_META: Record<
   string,
-  { group: RoleGroup; roleLabel: string; installOn: string }
+  { group: RoleGroup; badge: string; installOn: string }
 > = {
-  'setup-win': {
-    group: 'bundle',
-    roleLabel: 'All-in-One',
-    installOn: 'Pick Console, Agent, or Quick Support during setup',
+  'console-win-setup': {
+    group: 'console',
+    badge: 'Windows Installer',
+    installOn: 'Install on your main Windows PC or laptop',
   },
-  'dmg-macos': {
-    group: 'bundle',
-    roleLabel: 'Console + Agent',
+  'console-macos-dmg': {
+    group: 'console',
+    badge: 'macOS Installer',
     installOn: 'Install on your Mac',
   },
-  'desktop-win': {
+  'console-android-apk': {
     group: 'console',
-    roleLabel: 'Console',
-    installOn: 'Run on the Windows PC you control FROM',
+    badge: 'Android App',
+    installOn: 'Install on your Android phone',
   },
-  'android-apk': {
-    group: 'console',
-    roleLabel: 'Mobile Console',
-    installOn: 'Install on the Android phone you control FROM',
-  },
-  'deb-linux': {
+  'agent-win-setup': {
     group: 'agent',
-    roleLabel: 'Host Agent',
-    installOn: 'Install on a Linux PC/server you want to control',
+    badge: 'Windows Installer',
+    installOn: 'Install on any Windows PC you want to access 24/7',
   },
-  'agent-win': {
+  'agent-linux-deb': {
     group: 'agent',
-    roleLabel: 'Host Agent',
-    installOn: 'Run on a Windows PC you want to access anytime',
-  },
-  'agent-macos': {
-    group: 'agent',
-    roleLabel: 'Host Agent',
-    installOn: 'Run on a Mac you want to access anytime',
-  },
-  'agent-linux': {
-    group: 'agent',
-    roleLabel: 'Host Agent',
-    installOn: 'Run on a Linux machine you want to access anytime',
+    badge: 'Linux Package',
+    installOn: 'Install on any Debian/Ubuntu PC or server',
   },
   'quicksupport-win': {
     group: 'quicksupport',
-    roleLabel: 'Quick Support',
+    badge: 'Single File • Zero Install',
     installOn: 'Send to a friend or family member needing 1-time help',
+  },
+  'console-win-portable': {
+    group: 'portable',
+    badge: 'Portable Console',
+    installOn: 'No-install standalone Windows Console binary',
+  },
+  'agent-win-portable': {
+    group: 'portable',
+    badge: 'Portable Agent',
+    installOn: 'Raw Windows agent binary (used by .ps1 scripts)',
+  },
+  'agent-macos-bin': {
+    group: 'portable',
+    badge: 'macOS Agent Binary',
+    installOn: 'Raw macOS agent binary (used by macOS .sh script)',
+  },
+  'agent-linux-bin': {
+    group: 'portable',
+    badge: 'Linux Agent Binary',
+    installOn: 'Raw Linux agent binary (used by Linux .sh script)',
   },
 };
 
@@ -86,6 +92,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
   const [uploading, setUploading] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [showPortable, setShowPortable] = useState(false);
 
   const handleBulkUpload = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -107,7 +114,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
         });
         if (res.ok) okCount += 1;
       } catch {
-        // continue uploading remaining files
+        // continue remaining uploads
       }
     }
     setUploading(null);
@@ -120,7 +127,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
     try {
       const r = await api.syncBundledDownloads(true);
       if (r.bundled_available === 0) {
-        onToast('No bundled installers found in this container build');
+        onToast('No bundled installers found in this build');
       } else {
         onToast(
           `Synced ${r.bundled_available} bundled installers (${r.installed} installed, ${r.updated} updated, ${r.up_to_date} current)`
@@ -186,7 +193,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
   };
 
   const byGroup = (group: RoleGroup) =>
-    artifacts.filter((a) => (ARTIFACT_META[a.id]?.group ?? 'agent') === group);
+    artifacts.filter((a) => (ARTIFACT_META[a.id]?.group ?? 'portable') === group);
 
   const renderCard = (a: DownloadArtifact) => {
     const meta = ARTIFACT_META[a.id];
@@ -203,7 +210,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
               </span>
               {meta && (
                 <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] text-[var(--k-text)] border border-[var(--k-border)]">
-                  {meta.roleLabel}
+                  {meta.badge}
                 </span>
               )}
               {a.available && a.source === 'bundled' && (
@@ -230,7 +237,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
           <p className="text-xs text-[var(--k-text-muted)] leading-relaxed">{a.description}</p>
           {meta && (
             <p className="text-[11px] text-[var(--k-text-subtle)]">
-              <span className="font-medium text-[var(--k-text-muted)]">Where to use:</span>{' '}
+              <span className="font-medium text-[var(--k-text-muted)]">Install on:</span>{' '}
               {meta.installOn}
             </p>
           )}
@@ -260,7 +267,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
           )}
           <label
             className="px-3 py-2 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
-            title={`Upload a custom or signed ${a.filename}`}
+            title={`Upload a custom or code-signed ${a.filename}`}
           >
             <Upload className="w-3.5 h-3.5" />
             {uploading === a.filename ? '…' : a.available ? 'Replace' : 'Upload'}
@@ -279,13 +286,13 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Page Header */}
+    <div className="space-y-7">
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-base font-semibold">Apps &amp; Installers</h1>
           <p className="text-xs text-[var(--k-text-muted)]">
-            Every installer updates automatically when you update Kestrel Server. Pick the role below for each device.
+            Separate installers by purpose — Console (connect FROM), Host Agent (connect TO 24/7), and Quick Support (1-time help). All update automatically with Kestrel Server.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -306,7 +313,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
             onClick={handleSyncBundled}
             disabled={syncing}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium disabled:opacity-50"
-            title="Restore all installers bundled inside this Kestrel Server version"
+            title="Restore all installers bundled inside this Kestrel Server image"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
             Sync bundled
@@ -321,163 +328,163 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
         </div>
       </div>
 
-      {/* Plain-English Role Guide */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-        <div className="p-3.5 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-1">
-          <div className="flex items-center gap-2 text-xs font-semibold">
-            <Monitor className="w-4 h-4 text-[var(--k-text-muted)]" />
-            1. Console (Viewer)
-          </div>
-          <p className="text-xs text-[var(--k-text-muted)] leading-relaxed">
-            <strong>Install on the device you sit at</strong> (laptop, PC, or Android phone) to view and control your remote computers. Or just use any web browser—no install required.
-          </p>
-        </div>
-
-        <div className="p-3.5 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-1">
-          <div className="flex items-center gap-2 text-xs font-semibold">
-            <Server className="w-4 h-4 text-[var(--k-text-muted)]" />
-            2. Host Agent (Unattended)
-          </div>
-          <p className="text-xs text-[var(--k-text-muted)] leading-relaxed">
-            <strong>Install on your own computers you want to reach 24/7.</strong> Runs quietly in the background (~20 MB RAM) and connects outbound over HTTPS with zero open router ports.
-          </p>
-        </div>
-
-        <div className="p-3.5 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-1">
-          <div className="flex items-center gap-2 text-xs font-semibold">
-            <LifeBuoy className="w-4 h-4 text-[var(--k-text-muted)]" />
-            3. Quick Support (One-Time Help)
-          </div>
-          <p className="text-xs text-[var(--k-text-muted)] leading-relaxed">
-            <strong>Send to friends or family when helping them.</strong> No install needed. They share a 6-digit code, toggle what you can control, and can hit Disconnect anytime.
-          </p>
-        </div>
-      </div>
-
-      {/* Section 1: All-in-One Guided Installers */}
+      {/* SECTION 1: CONSOLE (WHERE YOU CONNECT FROM) */}
       <section className="space-y-3">
-        <div className="flex items-center gap-2">
-          <Package className="w-4 h-4 text-[var(--k-text-muted)]" />
+        <div className="flex items-start gap-2.5 pb-1 border-b border-[var(--k-border)]">
+          <div className="w-7 h-7 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] flex items-center justify-center shrink-0 mt-0.5">
+            <Monitor className="w-4 h-4 text-[var(--k-text)]" />
+          </div>
           <div>
-            <h2 className="text-sm font-semibold">All-in-One Installers (Recommended)</h2>
+            <h2 className="text-sm font-semibold">
+              1. Kestrel Console — Install on the PC, Mac, or Phone You Connect FROM
+            </h2>
             <p className="text-xs text-[var(--k-text-muted)]">
-              Best for setting up a new Windows or Mac computer with shortcuts and guided choices.
+              Open the desktop or mobile app like RustDesk/TeamViewer, sign in once with your Vault password + 2FA, pick any PC, and connect. (No browser tabs required; or open{' '}
+              <span className="font-mono text-[var(--k-text)]">{baseUrl}</span> in Chrome on Android → <strong>Install app</strong>.)
             </p>
           </div>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-          {byGroup('bundle').map(renderCard)}
-        </div>
-      </section>
-
-      {/* Section 2: Console / Viewer Apps */}
-      <section className="space-y-3">
-        <div className="flex items-center gap-2">
-          <Smartphone className="w-4 h-4 text-[var(--k-text-muted)]" />
-          <div>
-            <h2 className="text-sm font-semibold">Console Apps — Control Your Devices From Here</h2>
-            <p className="text-xs text-[var(--k-text-muted)]">
-              Put these on the PC or Android phone you carry with you. You can also open{' '}
-              <span className="font-mono text-[var(--k-text)]">{baseUrl}</span> in Chrome on Android and tap{' '}
-              <strong>Install app</strong> for a zero-APK PWA.
-            </p>
-          </div>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
           {byGroup('console').map(renderCard)}
         </div>
-        <div className="flex items-center gap-2 text-[11px] text-emerald-500 px-1">
-          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-          <span>Zero tracking • Connects over Pangolin, Tailscale/WireGuard VPN, or LAN with end-to-end encryption</span>
-        </div>
       </section>
 
-      {/* Section 3: Unattended Host Agents */}
+      {/* SECTION 2: HOST AGENT (COMPUTERS YOU CONNECT TO 24/7) */}
       <section className="space-y-3">
-        <div className="flex items-center gap-2">
-          <Server className="w-4 h-4 text-[var(--k-text-muted)]" />
+        <div className="flex items-start gap-2.5 pb-1 border-b border-[var(--k-border)]">
+          <div className="w-7 h-7 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] flex items-center justify-center shrink-0 mt-0.5">
+            <Server className="w-4 h-4 text-[var(--k-text)]" />
+          </div>
           <div>
-            <h2 className="text-sm font-semibold">Host Agents — Access Your Computers Anytime (24/7)</h2>
+            <h2 className="text-sm font-semibold">
+              2. Kestrel Host Agent — Install on Your Computers You Want to Connect TO (24/7)
+            </h2>
             <p className="text-xs text-[var(--k-text-muted)]">
-              Install on every Windows, Mac, or Linux machine you want listed in your Devices dashboard.
+              Runs silently in the background (~20 MB RAM) and starts automatically at login/boot. Connects outbound over HTTPS with zero open router ports.
             </p>
           </div>
         </div>
 
-        {/* 1-Click Auto-Start Setup Scripts */}
-        <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3">
+        {/* Ready-to-Paste Credentials Bar for Host Agent Setup Wizard */}
+        <div className="p-3.5 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs">
+            <KeyRound className="w-4 h-4 text-[var(--k-text-muted)] shrink-0" />
+            <span className="text-[var(--k-text-muted)]">
+              Paste these into <strong className="text-[var(--k-text)]">Kestrel-HostAgent-Setup.exe</strong> when prompted:
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => doCopy('srv-url', baseUrl, 'Server URL')}
+              className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              {copiedId === 'srv-url' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+              Copy Server URL
+              <span className="font-mono text-[10px] text-[var(--k-text-muted)] hidden sm:inline">
+                ({baseUrl})
+              </span>
+            </button>
+            <button
+              onClick={() => doCopy('enr-tok', enrollToken || '', 'Enrollment Token')}
+              disabled={!enrollToken}
+              className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              {copiedId === 'enr-tok' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+              Copy Enrollment Token
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          {byGroup('agent').map(renderCard)}
+        </div>
+
+        {/* 1-Click Terminal Scripts for Mac / Linux / PowerShell */}
+        <div className="p-3.5 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-xs font-semibold flex items-center gap-1.5">
-                <Terminal className="w-3.5 h-3.5 text-[var(--k-text-muted)]" />
-                1-Click Unattended Setup Scripts (Pre-Configured For This Server)
-              </h3>
-              <p className="text-[11px] text-[var(--k-text-muted)]">
-                Downloads the Host Agent, embeds your enrollment token, and registers auto-start at login/boot.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <a
-                href={winInstallUrl}
-                className="px-3 py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs inline-flex items-center gap-1.5"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Windows (.ps1)
-              </a>
-              <button
-                onClick={() => doCopy('win1', winOneLiner, 'Windows PowerShell command')}
-                className="px-3 py-1.5 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1.5"
-              >
-                {copiedId === 'win1' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                Copy PowerShell command
-              </button>
+            <span className="text-xs font-medium flex items-center gap-1.5 text-[var(--k-text-muted)]">
+              <Terminal className="w-3.5 h-3.5" />
+              Prefer a 1-click script? (Mac LaunchAgent, Linux systemd, or Windows PowerShell)
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
               <a
                 href={`/api/downloads/kestrel-install-macos.sh?token=${encodeURIComponent(tok)}`}
-                className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1"
+                className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-[11px] font-medium inline-flex items-center gap-1"
               >
                 <Download className="w-3 h-3" />
-                macOS (.sh)
+                macOS .sh
               </a>
               <a
                 href={`/api/downloads/kestrel-install-linux.sh?token=${encodeURIComponent(tok)}`}
-                className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1"
+                className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-[11px] font-medium inline-flex items-center gap-1"
               >
                 <Download className="w-3 h-3" />
-                Linux (.sh)
+                Linux .sh
+              </a>
+              <a
+                href={winInstallUrl}
+                className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-[11px] font-medium inline-flex items-center gap-1"
+              >
+                <Download className="w-3 h-3" />
+                Windows .ps1
               </a>
               <button
-                onClick={() => doCopy('unix', unixCmd, 'Manual CLI command')}
-                className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1"
+                onClick={() => doCopy('win1', winOneLiner, 'PowerShell one-liner')}
+                className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-[11px] font-medium inline-flex items-center gap-1"
               >
-                {copiedId === 'unix' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                {copiedId === 'win1' ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                Copy PS1
+              </button>
+              <button
+                onClick={() => doCopy('unix', unixCmd, 'Manual CLI command')}
+                className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-[11px] font-medium inline-flex items-center gap-1"
+              >
+                {copiedId === 'unix' ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
                 Copy CLI
               </button>
             </div>
           </div>
-          <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-[11px] break-all">
-            {unixCmd}
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
-          {byGroup('agent').map(renderCard)}
         </div>
       </section>
 
-      {/* Section 4: Friends & Family Quick Support */}
+      {/* SECTION 3: FRIENDS & FAMILY QUICK SUPPORT (ONE-TIME HELP) */}
       <section className="space-y-3">
-        <div className="flex items-center gap-2">
-          <LifeBuoy className="w-4 h-4 text-[var(--k-text-muted)]" />
+        <div className="flex items-start gap-2.5 pb-1 border-b border-[var(--k-border)]">
+          <div className="w-7 h-7 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] flex items-center justify-center shrink-0 mt-0.5">
+            <LifeBuoy className="w-4 h-4 text-[var(--k-text)]" />
+          </div>
           <div>
-            <h2 className="text-sm font-semibold">Friends &amp; Family Quick Support — Temporary One-Time Help</h2>
+            <h2 className="text-sm font-semibold">
+              3. Friends &amp; Family Quick Support — One-Time Temporary Help (Zero Install)
+            </h2>
             <p className="text-xs text-[var(--k-text-muted)]">
-              Best way: click <strong>Create Support Link</strong> in the top bar to send a temporary link. Or download the standalone helper directly below.
+              Nothing gets installed on their PC. Easiest way: click <strong>Create Support Link</strong> in the top bar and send them the link — or share the standalone helper below.
             </p>
           </div>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {byGroup('quicksupport').map(renderCard)}
         </div>
+        <div className="flex items-center gap-2 text-[11px] text-emerald-500 px-1">
+          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+          <span>End-to-end encrypted (X25519 + AES-256-GCM) • Zero open ports • Works over Pangolin, Tailscale/WireGuard VPN, or LAN</span>
+        </div>
+      </section>
+
+      {/* COLLAPSIBLE ADVANCED: PORTABLE / RAW BINARIES */}
+      <section className="pt-1">
+        <button
+          onClick={() => setShowPortable((v) => !v)}
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--k-text-muted)] hover:text-[var(--k-text)] transition"
+        >
+          {showPortable ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+          Portable &amp; Raw Binaries (Advanced — {byGroup('portable').length} files)
+        </button>
+        {showPortable && (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5 mt-3">
+            {byGroup('portable').map(renderCard)}
+          </div>
+        )}
       </section>
     </div>
   );

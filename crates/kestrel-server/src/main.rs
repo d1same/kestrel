@@ -163,13 +163,14 @@ struct SyncBinsReq {
 }
 
 const MANAGED_BINS: &[&str] = &[
-    "KestrelSetup-x64.exe",
-    "Kestrel-macOS.dmg",
+    "Kestrel-Console-Setup.exe",
+    "Kestrel-HostAgent-Setup.exe",
+    "Kestrel-Console-macOS.dmg",
     "kestrel-agent_0.1.0_amd64.deb",
+    "kestrel-android.apk",
+    "kestrel-quicksupport.exe",
     "kestrel-desktop.exe",
     "kestrel-agent.exe",
-    "kestrel-quicksupport.exe",
-    "kestrel-android.apk",
     "kestrel-agent-macos",
     "kestrel-agent-linux",
 ];
@@ -1094,67 +1095,74 @@ async fn api_list_downloads(State(state): State<Arc<AppState>>, headers: HeaderM
     }
     let catalog: &[(&str, &str, &str, &str, &str)] = &[
         (
-            "setup-win",
-            "Windows Complete Installer",
+            "console-win-setup",
+            "Kestrel Console — Windows Installer",
             "Windows 10/11 x64",
-            "KestrelSetup-x64.exe",
-            "Guided setup wizard. Pick the Console viewer, Host Agent, or Quick Support with Start Menu shortcuts.",
+            "Kestrel-Console-Setup.exe",
+            "Installs ONLY the desktop viewer app + Desktop & Start Menu shortcuts. Open it like RustDesk, pick a PC, and connect.",
         ),
         (
-            "dmg-macos",
-            "macOS App Bundle (.dmg)",
+            "console-macos-dmg",
+            "Kestrel Console — macOS Installer",
             "macOS 12.3+",
-            "Kestrel-macOS.dmg",
-            "Drag Kestrel Desktop.app to Applications to control other computers or host your Mac.",
+            "Kestrel-Console-macOS.dmg",
+            "Drag Kestrel Console.app to Applications to view and control your remote computers from a Mac.",
         ),
         (
-            "deb-linux",
-            "Linux Host Agent (.deb)",
-            "Debian / Ubuntu x64",
-            "kestrel-agent_0.1.0_amd64.deb",
-            "Install on a Linux PC or server you want to access anytime. Registers a systemd auto-start service.",
-        ),
-        (
-            "android-apk",
-            "Android Console App (.apk)",
+            "console-android-apk",
+            "Kestrel Console — Android App",
             "Android 8+",
             "kestrel-android.apk",
-            "Install on your Android phone to control your computers. Includes virtual trackpad, quick keys, and QR login.",
+            "Native Android app with virtual trackpad, quick keys, and QR login to control your PCs from your phone.",
         ),
         (
-            "desktop-win",
-            "Windows Console App (Portable)",
-            "Windows 10/11",
-            "kestrel-desktop.exe",
-            "Run on the PC you are sitting at to control other computers. Native window captures Alt+Tab and Win keys.",
+            "agent-win-setup",
+            "Kestrel Host Agent — Windows Installer",
+            "Windows 10/11 x64",
+            "Kestrel-HostAgent-Setup.exe",
+            "Installs ONLY the background agent on a PC you want to reach 24/7. Prompts for Server URL & Enrollment Token and auto-starts silently.",
         ),
         (
-            "agent-win",
-            "Windows Host Agent (Portable)",
-            "Windows 10/11",
-            "kestrel-agent.exe",
-            "Run on a Windows PC you want to access anytime (unattended). Streams HW H.264 + 4:4:4 lossless color.",
+            "agent-linux-deb",
+            "Kestrel Host Agent — Linux Package (.deb)",
+            "Debian / Ubuntu x64",
+            "kestrel-agent_0.1.0_amd64.deb",
+            "Installs kestrel-agent + systemd background auto-start service on Linux desktops or servers you want to reach anytime.",
         ),
         (
             "quicksupport-win",
-            "Windows Quick Support Helper",
+            "Kestrel Quick Support (Zero Install)",
             "Windows 10/11",
             "kestrel-quicksupport.exe",
-            "Send to friends or family for one-time help. Zero install, 6-digit code, live consent toggles, and Panic Disconnect.",
+            "Single file for friends & family. No installation: shows a 6-digit code, live permission toggles, and a red Panic Disconnect button.",
         ),
         (
-            "agent-macos",
-            "macOS Host Agent (Binary)",
+            "console-win-portable",
+            "Kestrel Console (Portable .exe)",
+            "Windows 10/11",
+            "kestrel-desktop.exe",
+            "Standalone ~0.7 MB viewer executable with no installer (run from USB or any folder).",
+        ),
+        (
+            "agent-win-portable",
+            "Kestrel Host Agent (Portable .exe)",
+            "Windows 10/11",
+            "kestrel-agent.exe",
+            "Standalone ~2.1 MB host agent binary used by PowerShell scripts and automated deployments.",
+        ),
+        (
+            "agent-macos-bin",
+            "Kestrel Host Agent (macOS Binary)",
             "macOS Apple Silicon / Intel",
             "kestrel-agent-macos",
-            "Run on a Mac you want to access anytime (unattended). Uses native ScreenCaptureKit + VideoToolbox.",
+            "Standalone ScreenCaptureKit + VideoToolbox host daemon installed by the macOS .sh setup script.",
         ),
         (
-            "agent-linux",
-            "Linux Host Agent (Binary)",
+            "agent-linux-bin",
+            "Kestrel Host Agent (Linux Binary)",
             "Linux x86_64",
             "kestrel-agent-linux",
-            "Run on any Linux desktop or server you want to access anytime. Uses PipeWire/X11 + VAAPI/NVENC.",
+            "Standalone PipeWire/X11 + VAAPI/NVENC host daemon installed by the Linux .sh setup script.",
         ),
     ];
 
@@ -1214,7 +1222,9 @@ async fn api_download_helper(
 ) -> Response {
     // Allowlist strictly safe filenames (zero path traversal)
     let allowed_bins = [
-        "KestrelSetup-x64.exe",
+        "Kestrel-Console-Setup.exe",
+        "Kestrel-HostAgent-Setup.exe",
+        "Kestrel-Console-macOS.dmg",
         "Kestrel-macOS.dmg",
         "kestrel-agent_0.1.0_amd64.deb",
         "kestrel-desktop.exe",
@@ -1233,10 +1243,10 @@ async fn api_download_helper(
         + "/ws/agent";
 
     if allowed_bins.contains(&filename.as_str()) {
-        let actual_name = if filename == "kestrel-quicksupport-windows.exe" {
-            "kestrel-quicksupport.exe"
-        } else {
-            filename.as_str()
+        let actual_name = match filename.as_str() {
+            "kestrel-quicksupport-windows.exe" => "kestrel-quicksupport.exe",
+            "Kestrel-macOS.dmg" => "Kestrel-Console-macOS.dmg",
+            other => other,
         };
         let candidate = state.bin_dir.join(actual_name);
         let bytes_res = match tokio::fs::read(&candidate).await {
@@ -1607,38 +1617,38 @@ mod tests {
 
         // 1. Fresh install: empty /bins auto-populates from bundled image
         let v1 = vec![0x4Du8; 2048];
-        std::fs::write(bundled.join("KestrelSetup-x64.exe"), &v1).unwrap();
+        std::fs::write(bundled.join("Kestrel-Console-Setup.exe"), &v1).unwrap();
         let r1 = sync_bundled_bins(&bundled, &bins, &db, false);
         assert_eq!(r1.installed, 1);
         assert_eq!(r1.updated, 0);
-        assert_eq!(std::fs::read(bins.join("KestrelSetup-x64.exe")).unwrap(), v1);
+        assert_eq!(std::fs::read(bins.join("Kestrel-Console-Setup.exe")).unwrap(), v1);
 
         // 2. Server image update: newer bundled bytes auto-update /bins
         let v2 = vec![0x5Au8; 2048];
-        std::fs::write(bundled.join("KestrelSetup-x64.exe"), &v2).unwrap();
+        std::fs::write(bundled.join("Kestrel-Console-Setup.exe"), &v2).unwrap();
         let r2 = sync_bundled_bins(&bundled, &bins, &db, false);
         assert_eq!(r2.updated, 1);
-        assert_eq!(std::fs::read(bins.join("KestrelSetup-x64.exe")).unwrap(), v2);
+        assert_eq!(std::fs::read(bins.join("Kestrel-Console-Setup.exe")).unwrap(), v2);
 
         // 3. User custom-uploads their own signed binary -> preserved on normal restart
         let custom = vec![0x99u8; 2048];
-        atomic_write_bin(&bins, "KestrelSetup-x64.exe", &custom).unwrap();
+        atomic_write_bin(&bins, "Kestrel-Console-Setup.exe", &custom).unwrap();
         write_bin_meta(
             &db,
-            "KestrelSetup-x64.exe",
+            "Kestrel-Console-Setup.exe",
             "custom",
             &hex::encode(Sha256::digest(&custom)),
         );
         let v3 = vec![0x77u8; 2048];
-        std::fs::write(bundled.join("KestrelSetup-x64.exe"), &v3).unwrap();
+        std::fs::write(bundled.join("Kestrel-Console-Setup.exe"), &v3).unwrap();
         let r3 = sync_bundled_bins(&bundled, &bins, &db, false);
         assert_eq!(r3.preserved_custom, 1);
-        assert_eq!(std::fs::read(bins.join("KestrelSetup-x64.exe")).unwrap(), custom);
+        assert_eq!(std::fs::read(bins.join("Kestrel-Console-Setup.exe")).unwrap(), custom);
 
         // 4. Explicit force sync restores bundled binary
         let r4 = sync_bundled_bins(&bundled, &bins, &db, true);
         assert_eq!(r4.updated, 1);
-        assert_eq!(std::fs::read(bins.join("KestrelSetup-x64.exe")).unwrap(), v3);
+        assert_eq!(std::fs::read(bins.join("Kestrel-Console-Setup.exe")).unwrap(), v3);
 
         let _ = std::fs::remove_dir_all(&base);
     }

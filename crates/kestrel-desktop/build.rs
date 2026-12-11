@@ -2,8 +2,8 @@ fn main() {
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();
-        res.set("ProductName", "Kestrel Remote Desktop");
-        res.set("FileDescription", "Kestrel Native Remote Desktop Controller");
+        res.set("ProductName", "Kestrel Console");
+        res.set("FileDescription", "Kestrel Console — Native Remote Desktop Viewer");
         res.set("CompanyName", "Kestrel Open Source");
         res.set("LegalCopyright", "MIT License - Kestrel Contributors");
         res.set_manifest(
