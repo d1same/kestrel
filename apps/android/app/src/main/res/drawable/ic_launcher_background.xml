@@ -1,6 +1,1 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- Vector alternative to the PNG background: peach-to-blue diagonal gradient -->
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <gradient android:type="linear" android:angle="315"
-        android:startColor="#FECFA5" android:centerColor="#B8ADD5" android:endColor="#4C8CEC"/>
-</shape>
+<?xml version="1.0" encoding="utf-8"?><shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle"><solid android:color="#0C0D10" /></shape>

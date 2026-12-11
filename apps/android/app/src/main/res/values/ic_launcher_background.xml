@@ -1,6 +1,1 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <color name="ic_launcher_background">#B8ADD5</color>
-    <color name="kestrel_gradient_start">#FECFA5</color>
-    <color name="kestrel_gradient_end">#4C8CEC</color>
-</resources>
+<?xml version="1.0" encoding="utf-8"?><resources><color name="ic_launcher_background">#0C0D10</color></resources>

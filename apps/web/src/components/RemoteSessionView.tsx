@@ -733,19 +733,34 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <span>{device.name}</span>
           </div>
 
-          <span className="text-[11px] font-mono text-slate-300 px-1 shrink-0 whitespace-nowrap hidden lg:inline tabular-nums">
-            {fps} FPS • {latencyMs} ms •{' '}
-            {bitrateKbps >= 1000
-              ? `${(bitrateKbps / 1000).toFixed(1)} Mbps`
-              : `${bitrateKbps} kbps`}{' '}
-            • {frameSize.w}×{frameSize.h}
-          </span>
-
-          {(isLosslessFrame || activeCodecLabel === 'H264 HW') && (
-            <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 shrink-0 whitespace-nowrap hidden xl:inline">
-              {isLosslessFrame ? '4:4:4 LOSSLESS' : activeCodecLabel}
+          <div className="hidden lg:flex items-center gap-1.5 text-[11px] font-mono text-slate-300 px-1 shrink-0 whitespace-nowrap tabular-nums">
+            <span className="inline-block w-[44px] text-right">{fps} FPS</span>
+            <span className="text-slate-600">•</span>
+            <span className="inline-block w-[46px] text-right">{latencyMs} ms</span>
+            <span className="text-slate-600">•</span>
+            <span className="inline-block w-[68px] text-right">
+              {bitrateKbps >= 1000
+                ? `${(bitrateKbps / 1000).toFixed(1)} Mbps`
+                : `${bitrateKbps} kbps`}
             </span>
-          )}
+            <span className="text-slate-600">•</span>
+            <span className="inline-block w-[74px] text-center">
+              {frameSize.w}×{frameSize.h}
+            </span>
+          </div>
+
+          <span
+            className={`hidden xl:inline-flex items-center justify-center w-[64px] text-[10px] font-mono font-semibold py-0.5 rounded border shrink-0 whitespace-nowrap transition-colors ${
+              isLosslessFrame
+                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                : activeCodecLabel === 'H264 HW'
+                ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
+                : 'bg-[#0B0E14] border-[#1F2937] text-slate-400'
+            }`}
+            title={isLosslessFrame ? 'Crisp 4:4:4 lossless frame' : `Active stream mode: ${activeCodecLabel || 'Live'}`}
+          >
+            {isLosslessFrame ? '4:4:4' : activeCodecLabel === 'H264 HW' ? 'H.264' : 'LIVE'}
+          </span>
 
           {monitors.length > 0 && (
             <div className="flex items-center gap-1 shrink-0">
