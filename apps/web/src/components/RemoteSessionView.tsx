@@ -170,7 +170,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [dictating, setDictating] = useState<boolean>(false);
   const [dictationPreview, setDictationPreview] = useState<string>('');
-  const [clipboardSync, setClipboardSync] = useState<boolean>(true);
+  const isPopoutWindow =
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('popout');
+  const [clipboardSync, setClipboardSync] = useState<boolean>(!isPopoutWindow);
   const [recording, setRecording] = useState<boolean>(false);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(Boolean(initialTab) || backgroundOnly);
   const [drawerTab, setDrawerTab] = useState<'info' | 'files' | 'terminal' | 'tools' | 'chat'>(
@@ -766,51 +768,84 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       flashFeedback('Remote PC has 1 display — use Pop Out to open a second window');
       return;
     }
-    let localScreens: Array<{ availLeft: number; availTop: number; availWidth: number; availHeight: number }> = [];
+
+    // Native Kestrel Console Desktop: use OS monitor layout directly (left-to-right, zero popup crashes!)
+    const desktopWin = window as unknown as {
+      __KESTREL_DESKTOP__?: boolean;
+      ipc?: { postMessage: (msg: string) => void };
+    };
+    if (desktopWin.__KESTREL_DESKTOP__ && desktopWin.ipc) {
+      // Main window shows leftmost Display 1 (index 0); native desktop opens Displays 2..N on Monitors 2..N
+      if (monitorIdx !== 0) {
+        applyStreamSettings(0, quality);
+      }
+      desktopWin.ipc.postMessage(
+        `spread_monitors:${window.location.origin}|${device.device_id}|${monitors.length}`
+      );
+      flashFeedback(`Spreading ${monitors.length} displays left-to-right across your monitors`);
+      return;
+    }
+
+    // Browser path: sort local screens left-to-right by (availLeft, availTop) so Monitor 1..N match Display 1..N
+    type ScreenBounds = { availLeft: number; availTop: number; availWidth: number; availHeight: number };
+    let sortedScreens: ScreenBounds[] = [];
+    let currentLocalIdx = 0;
     try {
       const win = window as unknown as {
         getScreenDetails?: () => Promise<{
-          screens: Array<{ availLeft: number; availTop: number; availWidth: number; availHeight: number }>;
+          screens: ScreenBounds[];
           currentScreen?: { availLeft: number; availTop: number };
         }>;
       };
       if (win.getScreenDetails) {
         const details = await win.getScreenDetails();
-        // Place extra displays on non-current physical monitors first
-        localScreens = details.screens.filter(
-          (s) =>
-            !details.currentScreen ||
-            s.availLeft !== details.currentScreen.availLeft ||
-            s.availTop !== details.currentScreen.availTop
+        sortedScreens = [...details.screens].sort(
+          (a, b) => a.availLeft - b.availLeft || a.availTop - b.availTop
         );
+        if (details.currentScreen) {
+          const found = sortedScreens.findIndex(
+            (s) =>
+              s.availLeft === details.currentScreen?.availLeft &&
+              s.availTop === details.currentScreen?.availTop
+          );
+          if (found >= 0) currentLocalIdx = found;
+        }
       }
     } catch {
       // Permission declined or unsupported — fall back to offset popup placement
     }
 
-    let opened = 0;
-    monitors.forEach((_m, idx) => {
-      if (idx === monitorIdx) return;
-      const targetScreen = localScreens[opened];
-      const features = targetScreen
-        ? `left=${targetScreen.availLeft},top=${targetScreen.availTop},width=${targetScreen.availWidth},height=${targetScreen.availHeight}`
-        : `left=${window.screenX + 60 * (opened + 1)},top=${window.screenY + 40 * (opened + 1)},width=1280,height=780`;
-      const popup = window.open(
-        `/?popout=${encodeURIComponent(device.device_id)}&monitor=${idx}`,
-        `kestrel-mon-${device.device_id}-${idx}`,
-        features
-      );
-      if (popup) opened += 1;
-    });
-    if (opened > 0) {
-      flashFeedback(
-        localScreens.length > 0
-          ? `Spread ${opened} display(s) across your monitors`
-          : `Opened ${opened} additional display window(s)`
-      );
-    } else {
-      flashFeedback('Allow pop-ups to spread displays across monitors');
+    // Align THIS window with the remote display matching this physical monitor's left-to-right position
+    const mainRemoteIdx = Math.min(currentLocalIdx, monitors.length - 1);
+    if (monitorIdx !== mainRemoteIdx) {
+      applyStreamSettings(mainRemoteIdx, quality);
     }
+
+    const targets = monitors
+      .map((_m, idx) => idx)
+      .filter((idx) => idx !== mainRemoteIdx);
+
+    // Open remaining displays staggered (250ms apart) so browser/WebView never crashes or drops popups
+    let opened = 0;
+    targets.forEach((remoteIdx, order) => {
+      window.setTimeout(() => {
+        const targetScreen = sortedScreens[remoteIdx];
+        const features = targetScreen
+          ? `left=${targetScreen.availLeft},top=${targetScreen.availTop},width=${targetScreen.availWidth},height=${targetScreen.availHeight}`
+          : `left=${window.screenX + 60 * (order + 1)},top=${window.screenY + 40 * (order + 1)},width=1280,height=780`;
+        const popup = window.open(
+          `/?popout=${encodeURIComponent(device.device_id)}&monitor=${remoteIdx}`,
+          `kestrel-mon-${device.device_id}-${remoteIdx}`,
+          features
+        );
+        if (popup) opened += 1;
+      }, order * 250);
+    });
+    flashFeedback(
+      sortedScreens.length > 0
+        ? `Spreading ${monitors.length} displays left-to-right across your monitors`
+        : `Opening ${targets.length} additional display window(s)`
+    );
   };
 
   const togglePrivacyCurtain = () => {
@@ -1306,11 +1341,20 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                     onClick={() => {
                       setHudMenu('none');
                       const nextMon = monitors.length > 1 ? (monitorIdx + 1) % monitors.length : monitorIdx;
-                      window.open(
-                        `/?popout=${encodeURIComponent(device.device_id)}&monitor=${nextMon}`,
-                        `kestrel-mon-${device.device_id}-${nextMon}`,
-                        'width=1280,height=780'
-                      );
+                      const url = `${window.location.origin}/?popout=${encodeURIComponent(device.device_id)}&monitor=${nextMon}`;
+                      const desktopWin = window as unknown as {
+                        __KESTREL_DESKTOP__?: boolean;
+                        ipc?: { postMessage: (msg: string) => void };
+                      };
+                      if (desktopWin.__KESTREL_DESKTOP__ && desktopWin.ipc) {
+                        desktopWin.ipc.postMessage(`popout_monitor:${url}|${nextMon}`);
+                      } else {
+                        window.open(
+                          url,
+                          `kestrel-mon-${device.device_id}-${nextMon}`,
+                          'width=1280,height=780'
+                        );
+                      }
                     }}
                     className={`${monitors.length > 1 ? '' : 'col-span-2'} py-1.5 px-2 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] text-[11px] text-slate-200 inline-flex items-center justify-center gap-1.5`}
                   >

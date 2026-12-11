@@ -12,6 +12,10 @@ directories = "5"
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2.workspace = true
+hex.workspace = true
 
 [build-dependencies]
 winresource = "0.1"

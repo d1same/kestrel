@@ -2,6 +2,7 @@ package io.kestrel.remote
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -15,6 +16,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Ultra-lightweight native Android shell for Kestrel Console (~0.8 MB APK).
@@ -29,10 +33,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private val prefsName = "kestrel_android_prefs"
     private val keyServerUrl = "server_url"
+    private val keyApkSha = "apk_sha256"
     @Volatile
     private var allowedOrigin: String? = null
     @Volatile
     private var launcherActive: Boolean = true
+    @Volatile
+    private var pendingUpdateUrl: String? = null
+    @Volatile
+    private var pendingUpdateSha: String? = null
 
     private fun extractOrigin(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
@@ -143,9 +152,60 @@ class MainActivity : AppCompatActivity() {
 
         if (!saved.isNullOrBlank() && allowedOrigin != null) {
             webView.loadUrl(saved)
+            checkForApkUpdate(allowedOrigin!!)
         } else {
             loadLauncher()
         }
+    }
+
+    private fun checkForApkUpdate(origin: String) {
+        if (!origin.startsWith("https://")) return
+        Thread {
+            try {
+                val conn = (URL("$origin/api/downloads/manifest.json").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    instanceFollowRedirects = false
+                }
+                if (conn.responseCode != 200) return@Thread
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val artifacts = JSONObject(body).optJSONObject("artifacts") ?: return@Thread
+                val apk = artifacts.optJSONObject("kestrel-android.apk") ?: return@Thread
+                val remoteSha = apk.optString("sha256", "").trim()
+                if (remoteSha.length < 32) return@Thread
+
+                val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                val knownSha = prefs.getString(keyApkSha, null)
+                if (knownSha.isNullOrBlank()) {
+                    // Seed current installed APK hash on first check so fresh installs do not prompt
+                    prefs.edit().putString(keyApkSha, remoteSha).apply()
+                    return@Thread
+                }
+                if (!knownSha.equals(remoteSha, ignoreCase = true)) {
+                    pendingUpdateUrl = "$origin/api/downloads/kestrel-android.apk"
+                    pendingUpdateSha = remoteSha
+                    runOnUiThread {
+                        webView.postDelayed({
+                            webView.evaluateJavascript(
+                                """(function(){
+                                  if(document.getElementById('ksl-apk-upd')) return;
+                                  var b=document.createElement('div');
+                                  b.id='ksl-apk-upd';
+                                  b.style.cssText='position:fixed;bottom:14px;left:50%;transform:translateX(-50%);z-index:99999;background:#111114;color:#fafafa;border:1px solid #27272a;border-radius:12px;padding:10px 14px;font-family:system-ui,sans-serif;font-size:12px;display:flex;align-items:center;gap:10px;box-shadow:0 12px 30px rgba(0,0,0,0.5);';
+                                  b.innerHTML='<span>App update available</span><button id="ksl-apk-go" style="background:#fafafa;color:#09090b;border:none;border-radius:8px;padding:5px 10px;font-size:11px;font-weight:600;">Update</button><button id="ksl-apk-x" style="background:none;border:none;color:#a1a1aa;font-size:15px;">×</button>';
+                                  document.body.appendChild(b);
+                                  document.getElementById('ksl-apk-go').onclick=function(){ window.KestrelAndroid && window.KestrelAndroid.installUpdate(); b.remove(); };
+                                  document.getElementById('ksl-apk-x').onclick=function(){ b.remove(); };
+                                })();""",
+                                null
+                            )
+                        }, 3000)
+                    }
+                }
+            } catch (_: Exception) {
+                // ignore offline/transient errors
+            }
+        }.start()
     }
 
     private fun loadLauncher() {
@@ -175,6 +235,23 @@ class MainActivity : AppCompatActivity() {
                     .putString(keyServerUrl, normalized)
                     .apply()
                 webView.loadUrl(normalized)
+            }
+        }
+
+        @JavascriptInterface
+        fun installUpdate() {
+            val url = pendingUpdateUrl ?: return
+            val sha = pendingUpdateSha
+            val pinned = allowedOrigin ?: return
+            if (extractOrigin(url) != pinned) return
+            runOnUiThread {
+                if (!sha.isNullOrBlank()) {
+                    getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(keyApkSha, sha)
+                        .apply()
+                }
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             }
         }
 

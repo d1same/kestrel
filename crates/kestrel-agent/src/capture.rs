@@ -6,12 +6,21 @@ use image::{DynamicImage, ImageEncoder, Rgb, RgbImage};
 #[cfg(windows)]
 use image::RgbaImage;
 use kestrel_proto::MonitorInfo;
+use std::sync::{Mutex, OnceLock};
 use xcap::Monitor;
 
+static CAPTURE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Return all physical monitors sorted deterministically left-to-right, then top-to-bottom
+/// by virtual desktop `(x, y)` coordinates so Display 1 / 2 / 3 always match physical desk layout.
+pub fn sorted_monitors() -> Vec<Monitor> {
+    let mut monitors = Monitor::all().unwrap_or_default();
+    monitors.sort_by_key(|m| (m.x().unwrap_or(0), m.y().unwrap_or(0)));
+    monitors
+}
+
 pub fn list_monitors() -> Vec<MonitorInfo> {
-    let Ok(monitors) = Monitor::all() else {
-        return Vec::new();
-    };
+    let monitors = sorted_monitors();
     monitors
         .into_iter()
         .enumerate()
@@ -197,7 +206,9 @@ pub fn capture_monitor_raw(
     scale: f32,
     max_width: Option<u32>,
 ) -> Result<RawCapturedImage> {
-    let monitors = Monitor::all().unwrap_or_default();
+    // Serialize OS capture calls across concurrent multi-monitor sessions (prevents GDI/DXGI contention)
+    let _cap_guard = CAPTURE_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let monitors = sorted_monitors();
     let Some(monitor) = monitors
         .get(monitor_idx as usize)
         .or_else(|| monitors.first())

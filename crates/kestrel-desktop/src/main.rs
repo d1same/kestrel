@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod updater;
+
 use clap::Parser;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -12,9 +15,9 @@ use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    window::{Fullscreen, Icon, WindowBuilder},
+    window::{Fullscreen, Icon, Window, WindowBuilder, WindowId},
 };
-use wry::{WebContext, WebViewBuilder};
+use wry::{WebContext, WebView, WebViewBuilder};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -38,8 +41,19 @@ struct DesktopConfig {
 
 enum UserEvent {
     Navigate(String),
-    ToggleFullscreen,
+    ToggleFullscreen(Option<WindowId>),
     ShowLauncher,
+    SpreadMonitors {
+        origin: String,
+        device_id: String,
+        count: usize,
+    },
+    PopoutMonitor {
+        url: String,
+        monitor_idx: usize,
+    },
+    UpdateReady,
+    RestartApp,
 }
 
 fn config_path() -> PathBuf {
@@ -253,6 +267,7 @@ const DESKTOP_INIT_SCRIPT: &str = r#"
 "#;
 
 fn main() -> anyhow::Result<()> {
+    updater::cleanup_old_binary();
     let cli = Cli::parse();
     let initial_url = if cli.reset {
         None
@@ -292,15 +307,35 @@ fn main() -> anyhow::Result<()> {
 
     let window = WindowBuilder::new()
         .with_title("Kestrel Console")
-        .with_window_icon(window_icon)
+        .with_window_icon(window_icon.clone())
         .with_inner_size(LogicalSize::new(1360.0, 860.0))
         .with_min_inner_size(LogicalSize::new(900.0, 600.0))
         .build(&event_loop)?;
+    let main_window_id = window.id();
 
     let launcher_active = Arc::new(AtomicBool::new(initial_url.is_none()));
     let allowed_origin = Arc::new(Mutex::new(
         initial_url.as_deref().and_then(origin_key),
     ));
+
+    // Spawn lightweight background SHA-256 self-updater (checks on startup & every 4 hours)
+    {
+        let upd_origin = Arc::clone(&allowed_origin);
+        let upd_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            loop {
+                let target = upd_origin.lock().unwrap().clone();
+                if let Some(url) = target {
+                    if let Ok(true) = updater::check_and_stage_update(&url) {
+                        let _ = upd_proxy.send_event(UserEvent::UpdateReady);
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(4 * 3600));
+            }
+        });
+    }
 
     let ipc_proxy = proxy.clone();
     let ipc_launcher_active = Arc::clone(&launcher_active);
@@ -308,6 +343,7 @@ fn main() -> anyhow::Result<()> {
     let nav_launcher_active = Arc::clone(&launcher_active);
     let nav_allowed_origin = Arc::clone(&allowed_origin);
     let popup_allowed_origin = Arc::clone(&allowed_origin);
+    let spread_allowed_origin = Arc::clone(&allowed_origin);
 
     let mut web_context = WebContext::new(Some(webview_data_dir()));
 
@@ -354,10 +390,32 @@ fn main() -> anyhow::Result<()> {
                     let _ = ipc_proxy.send_event(UserEvent::Navigate(url));
                 }
             } else if body == "toggle_fullscreen" {
-                let _ = ipc_proxy.send_event(UserEvent::ToggleFullscreen);
+                let _ = ipc_proxy.send_event(UserEvent::ToggleFullscreen(Some(main_window_id)));
             } else if body == "show_launcher" {
                 ipc_launcher_active.store(true, Ordering::SeqCst);
                 let _ = ipc_proxy.send_event(UserEvent::ShowLauncher);
+            } else if body == "restart_app" {
+                let _ = ipc_proxy.send_event(UserEvent::RestartApp);
+            } else if let Some(spec) = body.strip_prefix("spread_monitors:") {
+                let parts: Vec<&str> = spec.splitn(3, '|').collect();
+                if parts.len() == 3 {
+                    if let Ok(count) = parts[2].parse::<usize>() {
+                        let _ = ipc_proxy.send_event(UserEvent::SpreadMonitors {
+                            origin: parts[0].to_string(),
+                            device_id: parts[1].to_string(),
+                            count: count.clamp(1, 6),
+                        });
+                    }
+                }
+            } else if let Some(spec) = body.strip_prefix("popout_monitor:") {
+                let (url, mon_idx) = match spec.rsplit_once('|') {
+                    Some((u, i)) => (u.to_string(), i.parse::<usize>().unwrap_or(0)),
+                    None => (spec.to_string(), 0),
+                };
+                let _ = ipc_proxy.send_event(UserEvent::PopoutMonitor {
+                    url,
+                    monitor_idx: mon_idx,
+                });
             }
         });
 
@@ -369,27 +427,175 @@ fn main() -> anyhow::Result<()> {
 
     let webview = builder.build(&window)?;
     let mut is_fullscreen = false;
+    let mut secondary_windows: HashMap<WindowId, (Window, WebView, bool)> = HashMap::new();
+    let loop_proxy = proxy.clone();
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *control_flow = ControlFlow::Exit,
+            } => {
+                if window_id == main_window_id {
+                    secondary_windows.clear();
+                    *control_flow = ControlFlow::Exit;
+                } else {
+                    secondary_windows.remove(&window_id);
+                }
+            }
             Event::UserEvent(UserEvent::Navigate(url)) => {
                 let _ = webview.load_url(&url);
             }
-            Event::UserEvent(UserEvent::ToggleFullscreen) => {
-                is_fullscreen = !is_fullscreen;
-                window.set_fullscreen(if is_fullscreen {
-                    Some(Fullscreen::Borderless(None))
-                } else {
-                    None
-                });
+            Event::UserEvent(UserEvent::ToggleFullscreen(target_id)) => {
+                let tid = target_id.unwrap_or(main_window_id);
+                if tid == main_window_id {
+                    is_fullscreen = !is_fullscreen;
+                    window.set_fullscreen(if is_fullscreen {
+                        Some(Fullscreen::Borderless(None))
+                    } else {
+                        None
+                    });
+                } else if let Some((swin, _, fs)) = secondary_windows.get_mut(&tid) {
+                    *fs = !*fs;
+                    swin.set_fullscreen(if *fs {
+                        Some(Fullscreen::Borderless(None))
+                    } else {
+                        None
+                    });
+                }
             }
             Event::UserEvent(UserEvent::ShowLauncher) => {
                 let _ = webview.load_html(LAUNCHER_HTML);
+            }
+            Event::UserEvent(UserEvent::SpreadMonitors {
+                origin,
+                device_id,
+                count,
+            }) => {
+                let allowed = spread_allowed_origin.lock().unwrap().clone();
+                if !is_navigation_allowed(&origin, false, allowed.as_deref()) {
+                    return;
+                }
+                // Sort all local physical monitors strictly left-to-right by (x, y)
+                let mut local_mons: Vec<_> = elwt.available_monitors().collect();
+                local_mons.sort_by_key(|m| (m.position().x, m.position().y));
+
+                secondary_windows.clear();
+
+                // Place main window (Display 1 / index 0) cleanly on the leftmost local monitor
+                if let Some(m0) = local_mons.first() {
+                    window.set_fullscreen(None);
+                    is_fullscreen = false;
+                    window.set_maximized(false);
+                    window.set_outer_position(m0.position());
+                    window.set_maximized(true);
+                }
+
+                // Open each additional remote display (1..count) on its matching local monitor (left -> right)
+                for remote_idx in 1..count {
+                    let target_url = format!(
+                        "{}/?popout={}&monitor={}",
+                        origin.trim_end_matches('/'),
+                        device_id,
+                        remote_idx
+                    );
+                    let mut wb = WindowBuilder::new()
+                        .with_title(format!("Kestrel Console — Display {}", remote_idx + 1))
+                        .with_window_icon(window_icon.clone())
+                        .with_inner_size(LogicalSize::new(1280.0, 800.0))
+                        .with_min_inner_size(LogicalSize::new(800.0, 500.0));
+                    if let Some(m) = local_mons.get(remote_idx) {
+                        wb = wb.with_position(m.position());
+                    }
+                    let Ok(sec_win) = wb.build(elwt) else {
+                        continue;
+                    };
+                    if local_mons.get(remote_idx).is_some() {
+                        sec_win.set_maximized(true);
+                    }
+                    let sec_id = sec_win.id();
+                    let sec_nav_allowed = Arc::clone(&spread_allowed_origin);
+                    let sec_proxy = loop_proxy.clone();
+                    let sec_wv = WebViewBuilder::with_web_context(&mut web_context)
+                        .with_background_color((9, 9, 11, 255))
+                        .with_initialization_script(DESKTOP_INIT_SCRIPT)
+                        .with_navigation_handler(move |u| {
+                            let a = sec_nav_allowed.lock().unwrap().clone();
+                            is_navigation_allowed(&u, false, a.as_deref())
+                        })
+                        .with_ipc_handler(move |r| {
+                            if r.body() == "toggle_fullscreen" {
+                                let _ = sec_proxy.send_event(UserEvent::ToggleFullscreen(Some(sec_id)));
+                            }
+                        })
+                        .with_url(&target_url)
+                        .build(&sec_win);
+                    if let Ok(wv) = sec_wv {
+                        secondary_windows.insert(sec_id, (sec_win, wv, false));
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::PopoutMonitor { url, monitor_idx }) => {
+                let allowed = spread_allowed_origin.lock().unwrap().clone();
+                if !is_navigation_allowed(&url, false, allowed.as_deref()) {
+                    return;
+                }
+                let mut local_mons: Vec<_> = elwt.available_monitors().collect();
+                local_mons.sort_by_key(|m| (m.position().x, m.position().y));
+
+                let mut wb = WindowBuilder::new()
+                    .with_title(format!("Kestrel Console — Display {}", monitor_idx + 1))
+                    .with_window_icon(window_icon.clone())
+                    .with_inner_size(LogicalSize::new(1280.0, 800.0))
+                    .with_min_inner_size(LogicalSize::new(800.0, 500.0));
+                if let Some(m) = local_mons.get(monitor_idx) {
+                    wb = wb.with_position(m.position());
+                }
+                if let Ok(sec_win) = wb.build(elwt) {
+                    let sec_id = sec_win.id();
+                    let sec_nav_allowed = Arc::clone(&spread_allowed_origin);
+                    let sec_proxy = loop_proxy.clone();
+                    if let Ok(wv) = WebViewBuilder::with_web_context(&mut web_context)
+                        .with_background_color((9, 9, 11, 255))
+                        .with_initialization_script(DESKTOP_INIT_SCRIPT)
+                        .with_navigation_handler(move |u| {
+                            let a = sec_nav_allowed.lock().unwrap().clone();
+                            is_navigation_allowed(&u, false, a.as_deref())
+                        })
+                        .with_ipc_handler(move |r| {
+                            if r.body() == "toggle_fullscreen" {
+                                let _ = sec_proxy.send_event(UserEvent::ToggleFullscreen(Some(sec_id)));
+                            }
+                        })
+                        .with_url(&url)
+                        .build(&sec_win)
+                    {
+                        secondary_windows.insert(sec_id, (sec_win, wv, false));
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::UpdateReady) => {
+                let _ = webview.evaluate_script(
+                    r#"(function(){
+                        if (document.getElementById('ksl-upd-banner')) return;
+                        var b = document.createElement('div');
+                        b.id = 'ksl-upd-banner';
+                        b.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:99999;background:#111114;color:#fafafa;border:1px solid #27272a;border-radius:12px;padding:10px 14px;font-family:Inter,system-ui,sans-serif;font-size:12px;display:flex;align-items:center;gap:10px;box-shadow:0 12px 32px rgba(0,0,0,0.45);';
+                        b.innerHTML = '<span>Kestrel Console updated</span><button id="ksl-upd-btn" style="background:#fafafa;color:#09090b;border:none;border-radius:8px;padding:5px 10px;font-size:11px;font-weight:600;cursor:pointer;">Restart</button><button id="ksl-upd-x" style="background:none;border:none;color:#a1a1aa;cursor:pointer;font-size:14px;padding:0 2px;">×</button>';
+                        document.body.appendChild(b);
+                        document.getElementById('ksl-upd-btn').onclick = function(){ window.ipc && window.ipc.postMessage('restart_app'); };
+                        document.getElementById('ksl-upd-x').onclick = function(){ b.remove(); };
+                    })();"#,
+                );
+            }
+            Event::UserEvent(UserEvent::RestartApp) => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).spawn();
+                }
+                secondary_windows.clear();
+                *control_flow = ControlFlow::Exit;
             }
             _ => {}
         }
