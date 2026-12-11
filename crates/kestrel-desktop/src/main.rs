@@ -671,7 +671,29 @@ fn main() -> anyhow::Result<()> {
             }
             Event::UserEvent(UserEvent::RestartApp) => {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).spawn();
+                    #[cfg(target_os = "macos")]
+                    {
+                        let launched_bundle = exe
+                            .parent()
+                            .and_then(std::path::Path::parent)
+                            .and_then(std::path::Path::parent)
+                            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
+                            .and_then(|bundle| {
+                                std::process::Command::new("open")
+                                    .arg("-n")
+                                    .arg(bundle)
+                                    .spawn()
+                                    .ok()
+                            })
+                            .is_some();
+                        if !launched_bundle {
+                            let _ = std::process::Command::new(exe).spawn();
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = std::process::Command::new(exe).spawn();
+                    }
                 }
                 secondary_windows.clear();
                 *control_flow = ControlFlow::Exit;

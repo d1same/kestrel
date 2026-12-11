@@ -42,7 +42,7 @@ const MAX_UPDATE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum UpdateOutcome {
-    UpToDate,
+    UpToDate { current_sha256: String },
     AppliedAndRestarting { new_sha256: String },
     DeferredActiveSession,
     Failed { sha256: String, reason: String },
@@ -134,9 +134,67 @@ pub fn old_backup_path(exe_path: &Path) -> PathBuf {
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let old = old_backup_path(&exe);
-        if old.exists() {
-            let _ = std::fs::remove_file(&old);
+        if old.exists() && std::fs::remove_file(&old).is_err() {
+            // On Windows the exiting previous process may hold the handle for ~500ms; retry once shortly.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                let _ = std::fs::remove_file(&old);
+            });
         }
+    }
+}
+
+/// Detect whether the host agent is managed by macOS `launchd` (`KeepAlive=true`) or Linux `systemd`
+/// (`Restart=always`) so self-update exits cleanly and lets the supervisor launch the new binary
+/// instead of spawning a duplicate conflicting process.
+fn is_supervised_by_service_manager() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("XPC_SERVICE_NAME")
+            .map(|v| !v.is_empty() && v != "0" && v.to_ascii_lowercase().contains("kestrel"))
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("INVOCATION_ID").is_some()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Resolve the artifact download URL strictly on the same origin the agent is connected to.
+/// Handles both modern relative `/api/downloads/<name>` manifests and older servers whose
+/// `KESTREL_PUBLIC_URL` differs from the Tailscale/LAN/Pangolin URL the agent connected through.
+pub fn resolve_same_origin_artifact_url(
+    base_url: &str,
+    manifest_download_url: &str,
+    expected_filename: &str,
+    allow_http: bool,
+) -> anyhow::Result<Url> {
+    if let Ok(u) = validate_same_origin_download_url(base_url, manifest_download_url, allow_http) {
+        return Ok(u);
+    }
+    let expected_path = format!("/api/downloads/{}", expected_filename);
+    if let Ok(parsed) = Url::parse(manifest_download_url) {
+        if parsed.path() == expected_path {
+            return validate_same_origin_download_url(base_url, &expected_path, allow_http);
+        }
+    }
+    validate_same_origin_download_url(base_url, manifest_download_url, allow_http)
+}
+
+fn friendly_update_reason(reason: &str) -> String {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("access is denied") || lower.contains("permission denied") || lower.contains("os error 5") {
+        "Install folder is read-only (e.g. Program Files). Re-run Kestrel-HostAgent-Setup.exe as Administrator to update.".into()
+    } else if lower.contains("non-https") {
+        "Server URL uses http:// — switch Settings to your https:// URL to allow verified updates.".into()
+    } else if lower.contains("http 301") || lower.contains("http 302") || lower.contains("http 307") || lower.contains("http 401") || lower.contains("http 403") {
+        format!("Blocked by proxy auth ({}). Bypass /api/downloads/* in Pangolin.", reason)
+    } else {
+        reason.to_string()
     }
 }
 
@@ -176,12 +234,26 @@ pub fn apply_verified_binary_swap(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o700);
+        opts.mode(0o755);
     }
     {
         let mut f = opts.open(&staging)?;
         f.write_all(new_bytes)?;
         f.sync_all()?;
+    }
+
+    // On Apple Silicon macOS, clear any quarantine attribute and ensure a valid ad-hoc signature
+    // on the brand-new vnode before atomic rename so AMFI never kills the relaunched binary.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(&staging)
+            .status();
+        let _ = std::process::Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&staging)
+            .status();
     }
 
     #[cfg(unix)]
@@ -190,6 +262,20 @@ pub fn apply_verified_binary_swap(
         if let Err(e) = std::fs::rename(&staging, current_exe) {
             let _ = std::fs::remove_file(&staging);
             return Err(anyhow::anyhow!("failed atomic binary rename: {}", e));
+        }
+        // If running inside `Kestrel Host Agent.app/Contents/MacOS/kestrel-agent`, re-sign the
+        // enclosing bundle so macOS TCC keeps recognizing the bundle identity cleanly.
+        #[cfg(target_os = "macos")]
+        if let Some(app_bundle) = current_exe
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
+        {
+            let _ = std::process::Command::new("codesign")
+                .args(["--force", "--deep", "--sign", "-"])
+                .arg(app_bundle)
+                .status();
         }
     }
 
@@ -215,13 +301,6 @@ pub async fn check_and_apply_update(
     control: &AgentControl,
     skip_if_sha: Option<&str>,
 ) -> UpdateOutcome {
-    {
-        let st = control.status.lock().unwrap();
-        if st.active_controller.is_some() {
-            return UpdateOutcome::DeferredActiveSession;
-        }
-    }
-
     let current_exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => return UpdateOutcome::Skipped(format!("cannot resolve exe path: {}", e)),
@@ -278,13 +357,23 @@ pub async fn check_and_apply_update(
         return UpdateOutcome::Skipped("missing sha256 in manifest".into());
     };
     if remote_sha.eq_ignore_ascii_case(&current_sha) {
-        return UpdateOutcome::UpToDate;
+        return UpdateOutcome::UpToDate {
+            current_sha256: current_sha,
+        };
     }
     if skip_if_sha
         .map(|s| s.eq_ignore_ascii_case(remote_sha))
         .unwrap_or(false)
     {
         return UpdateOutcome::Skipped("previously failed update hash".into());
+    }
+    // Check active remote session AFTER verifying a newer build actually exists on the server,
+    // so manual checks during a remote session accurately report UpToDate vs DeferredActiveSession!
+    {
+        let st = control.status.lock().unwrap();
+        if st.active_controller.is_some() {
+            return UpdateOutcome::DeferredActiveSession;
+        }
     }
     // Reject semver downgrades
     if let (Some(cur_v), Some(rem_v)) = (
@@ -319,8 +408,12 @@ pub async fn check_and_apply_update(
         }
     }
 
-    let bin_url = match validate_same_origin_download_url(&base_http, &entry.download_url, allow_http)
-    {
+    let bin_url = match resolve_same_origin_artifact_url(
+        &base_http,
+        &entry.download_url,
+        target_name,
+        allow_http,
+    ) {
         Ok(u) => u,
         Err(e) => {
             return UpdateOutcome::Failed {
@@ -376,17 +469,21 @@ pub async fn check_and_apply_update(
         };
     }
 
-    info!("Verified Kestrel Host Agent update applied; relaunching updated binary...");
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let Err(e) = std::process::Command::new(&current_exe).args(&args).spawn() {
-        warn!(error = %e, "failed to spawn updated agent; rolling back");
-        #[cfg(windows)]
-        {
-            let backup = old_backup_path(&current_exe);
-            let _ = std::fs::remove_file(&current_exe);
-            let _ = std::fs::rename(&backup, &current_exe);
+    info!("Verified Kestrel Host Agent update applied; restarting into updated binary...");
+    if is_supervised_by_service_manager() {
+        info!("Running under launchd/systemd supervisor; exiting cleanly so supervisor launches updated binary");
+    } else {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if let Err(e) = std::process::Command::new(&current_exe).args(&args).spawn() {
+            warn!(error = %e, "failed to spawn updated agent; rolling back");
+            #[cfg(windows)]
+            {
+                let backup = old_backup_path(&current_exe);
+                let _ = std::fs::remove_file(&current_exe);
+                let _ = std::fs::rename(&backup, &current_exe);
+            }
+            return UpdateOutcome::Skipped(format!("relaunch failed: {}", e));
         }
-        return UpdateOutcome::Skipped(format!("relaunch failed: {}", e));
     }
 
     control.trigger_panic_disconnect();
@@ -401,56 +498,111 @@ pub fn spawn_auto_updater(control: AgentControl) {
         let mut disconnect_rx = control.disconnect_tx.subscribe();
         let mut last_failed_sha: Option<String> = None;
 
+        // Track manual triggers explicitly: `watch::Receiver::changed()` marks the value as seen,
+        // so calling `has_changed()` afterward would always return false!
+        let mut manual_check = false;
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-            _ = trigger_rx.changed() => {}
+            res = trigger_rx.changed() => {
+                if res.is_ok() {
+                    manual_check = true;
+                }
+            }
             _ = disconnect_rx.changed() => {
                 if *disconnect_rx.borrow() { return; }
             }
         }
 
-        let mut interval = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
+        let period = Duration::from_secs(6 * 60 * 60);
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             if *disconnect_rx.borrow() {
                 break;
             }
-            let manual_check = trigger_rx.has_changed().unwrap_or(false);
             if manual_check {
-                let _ = trigger_rx.borrow_and_update();
                 last_failed_sha = None;
             }
 
             let outcome = check_and_apply_update(&control, last_failed_sha.as_deref()).await;
             match outcome {
-                UpdateOutcome::AppliedAndRestarting { .. } => {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                UpdateOutcome::AppliedAndRestarting { new_sha256 } => {
+                    let short = &new_sha256[..8.min(new_sha256.len())];
+                    {
+                        let mut st = control.status.lock().unwrap();
+                        st.status_text = format!("Updated to build {} — restarting...", short);
+                    }
+                    crate::tray::show_balloon(
+                        "Kestrel Host Agent Updated",
+                        &format!("Installed verified build {}. Restarting agent...", short),
+                        false,
+                    );
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    crate::tray::close_tray();
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                     std::process::exit(0);
                 }
-                UpdateOutcome::UpToDate => {
+                UpdateOutcome::UpToDate { current_sha256 } => {
                     if manual_check {
-                        let mut st = control.status.lock().unwrap();
-                        if st.connected {
-                            st.status_text = "Up to date (latest server build)".into();
+                        let short = &current_sha256[..8.min(current_sha256.len())];
+                        let msg = format!(
+                            "Already up to date (v{}, build {}).",
+                            env!("CARGO_PKG_VERSION"),
+                            short
+                        );
+                        {
+                            let mut st = control.status.lock().unwrap();
+                            st.status_text = format!("Up to date ({})", short);
                         }
+                        crate::tray::show_balloon("Kestrel Host Agent", &msg, false);
                     }
                 }
                 UpdateOutcome::DeferredActiveSession => {
                     info!("Update available; deferring until active remote session ends");
+                    if manual_check {
+                        {
+                            let mut st = control.status.lock().unwrap();
+                            st.status_text = "Update ready (waiting for session end)".into();
+                        }
+                        crate::tray::show_balloon(
+                            "Kestrel Update Ready",
+                            "A newer agent build is available and will apply automatically once the active remote session disconnects.",
+                            false,
+                        );
+                    }
                 }
                 UpdateOutcome::Failed { sha256, reason } => {
                     last_failed_sha = Some(sha256);
                     warn!(reason = %reason, "Auto-update rejected/failed; skipping this hash until manual check or new build");
+                    if manual_check {
+                        let friendly = friendly_update_reason(&reason);
+                        {
+                            let mut st = control.status.lock().unwrap();
+                            st.status_text = "Update failed (hover/check alert)".into();
+                        }
+                        crate::tray::show_balloon("Kestrel Update Failed", &friendly, true);
+                    }
                 }
                 UpdateOutcome::Skipped(reason) => {
                     if manual_check {
                         warn!(reason = %reason, "Manual update check skipped");
+                        let friendly = friendly_update_reason(&reason);
+                        {
+                            let mut st = control.status.lock().unwrap();
+                            st.status_text = "Update skipped (see notification)".into();
+                        }
+                        crate::tray::show_balloon("Kestrel Update Notice", &friendly, true);
                     }
                 }
             }
 
+            manual_check = false;
             tokio::select! {
                 _ = interval.tick() => {}
-                _ = trigger_rx.changed() => {}
+                res = trigger_rx.changed() => {
+                    if res.is_ok() {
+                        manual_check = true;
+                    }
+                }
                 _ = disconnect_rx.changed() => {
                     if *disconnect_rx.borrow() { break; }
                 }
@@ -511,6 +663,28 @@ mod tests {
             false
         )
         .is_ok());
+
+        // Mismatched KESTREL_PUBLIC_URL with valid /api/downloads/<expected> path resolves safely onto same origin
+        let resolved = resolve_same_origin_artifact_url(
+            "https://kestrel.tailnet.example.com",
+            "http://192.0.2.10:8443/api/downloads/kestrel-agent.exe",
+            "kestrel-agent.exe",
+            false,
+        )
+        .expect("same-origin fallback for mismatched KESTREL_PUBLIC_URL");
+        assert_eq!(
+            resolved.as_str(),
+            "https://kestrel.tailnet.example.com/api/downloads/kestrel-agent.exe"
+        );
+
+        // Arbitrary external path still strictly rejected
+        assert!(resolve_same_origin_artifact_url(
+            "https://remote.example.com",
+            "https://evil.example.net/malware.exe",
+            "kestrel-agent.exe",
+            false,
+        )
+        .is_err());
     }
 
     #[test]

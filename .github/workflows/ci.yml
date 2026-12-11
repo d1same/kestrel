@@ -108,6 +108,7 @@ jobs:
           chmod +x packaging/macos/build-dmg.sh
           ./packaging/macos/build-dmg.sh dist-installers
           cp target/release/kestrel-agent dist-installers/kestrel-agent-macos
+          cp target/release/kestrel-desktop dist-installers/kestrel-desktop-macos
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-macos
@@ -115,6 +116,7 @@ jobs:
           path: |
             dist-installers/Kestrel-Console-macOS.dmg
             dist-installers/kestrel-agent-macos
+            dist-installers/kestrel-desktop-macos
 
   bundle-linux:
     name: Bundle Linux .deb & Agent
@@ -198,6 +200,7 @@ jobs:
           test -f bundled-bins/kestrel-agent_0.1.0_amd64.deb
           test -f bundled-bins/kestrel-android.apk
           test -f bundled-bins/kestrel-desktop.exe
+          test -f bundled-bins/kestrel-desktop-macos
           test -f bundled-bins/kestrel-agent.exe
           test -f bundled-bins/kestrel-quicksupport.exe
           test -f bundled-bins/kestrel-agent-macos

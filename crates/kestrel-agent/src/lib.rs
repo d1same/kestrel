@@ -3,6 +3,7 @@ pub mod capture;
 pub mod diagnostics;
 pub mod files;
 pub mod input;
+pub mod macos_permissions;
 pub mod privacy;
 pub mod shell;
 pub mod tray;
@@ -401,6 +402,23 @@ pub async fn run_agent(
 ) -> Result<()> {
     init_tls_provider();
     updater::cleanup_old_binary();
+
+    #[cfg(target_os = "macos")]
+    {
+        let perms = macos_permissions::request_missing_permissions(false);
+        info!(
+            screen_recording = perms.screen_recording,
+            accessibility = perms.accessibility,
+            full_disk_access = perms.full_disk_access,
+            "macOS TCC permissions status"
+        );
+        if !perms.screen_recording || !perms.accessibility {
+            warn!(
+                "macOS Screen Recording ({}) or Accessibility ({}) not yet granted — enable Kestrel Host Agent in System Settings -> Privacy & Security",
+                perms.screen_recording, perms.accessibility
+            );
+        }
+    }
 
     if config.access_mode == AccessMode::QuickOneTime && config.pairing_code.is_none() {
         let code = generate_pairing_code();

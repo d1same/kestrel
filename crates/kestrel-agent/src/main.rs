@@ -1,6 +1,7 @@
 use clap::Parser;
 use kestrel_agent::{
-    create_control, load_or_create_identity, normalize_ws_url, run_agent, tray, AgentConfig,
+    create_control, load_or_create_identity, macos_permissions, normalize_ws_url, run_agent, tray,
+    AgentConfig,
 };
 use kestrel_proto::{AccessMode, Capabilities};
 use serde::Deserialize;
@@ -44,6 +45,10 @@ struct Cli {
     /// Custom path for persistent Ed25519 identity JSON
     #[arg(long, env = "KESTREL_IDENTITY_PATH")]
     identity: Option<PathBuf>,
+
+    /// Trigger OS permission prompts (macOS Screen Recording, Accessibility, Full Disk Access) and exit
+    #[arg(long)]
+    request_permissions: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -117,6 +122,24 @@ fn detach_windows_console() {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    if cli.request_permissions {
+        let perms = macos_permissions::request_missing_permissions(true);
+        println!("Kestrel Host Agent — Permission Status:");
+        println!(
+            "  Screen Recording : {}",
+            if perms.screen_recording { "GRANTED" } else { "NEEDS APPROVAL (System Settings -> Privacy & Security -> Screen & System Audio Recording)" }
+        );
+        println!(
+            "  Accessibility    : {}",
+            if perms.accessibility { "GRANTED" } else { "NEEDS APPROVAL (System Settings -> Privacy & Security -> Accessibility)" }
+        );
+        println!(
+            "  Full Disk Access : {}",
+            if perms.full_disk_access { "GRANTED" } else { "OPTIONAL (enable in Privacy & Security -> Full Disk Access to browse Desktop/Documents/Downloads remotely)" }
+        );
+        return Ok(());
+    }
 
     if cli.no_auto_update {
         std::env::set_var("KESTREL_NO_AUTO_UPDATE", "1");

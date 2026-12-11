@@ -19,10 +19,27 @@ pub fn start_tray_thread(control: AgentControl, config_path: PathBuf) {
 pub fn start_tray_thread(_control: AgentControl, _config_path: PathBuf) {}
 
 #[cfg(windows)]
+pub fn show_balloon(title: &str, message: &str, is_warning: bool) {
+    win32_tray::show_balloon(title, message, is_warning);
+}
+
+#[cfg(not(windows))]
+pub fn show_balloon(_title: &str, _message: &str, _is_warning: bool) {}
+
+#[cfg(windows)]
+pub fn close_tray() {
+    win32_tray::close_tray();
+}
+
+#[cfg(not(windows))]
+pub fn close_tray() {}
+
+#[cfg(windows)]
 mod win32_tray {
     use crate::{normalize_ws_url, ws_url_to_display_http, AgentControl};
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicPtr, Ordering};
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -31,19 +48,19 @@ mod win32_tray {
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
-        ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-        NIM_MODIFY, NOTIFYICONDATAW,
+        ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+        NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowTextLengthW,
-        GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW,
-        SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage,
-        BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW,
-        MB_ICONERROR, MB_OK, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
-        SM_CYSCREEN, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
-        WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
+        TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
+        IDC_ARROW, MB_ICONERROR, MB_OK, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+        SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
+        WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW,
+        WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -70,6 +87,7 @@ mod win32_tray {
     }
 
     static TRAY_CTX: OnceLock<TrayContext> = OnceLock::new();
+    static TRAY_HWND: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
     static mut SETTINGS_HWND: HWND = null_mut();
     static mut EDIT_SERVER_HWND: HWND = null_mut();
     static mut EDIT_TOKEN_HWND: HWND = null_mut();
@@ -81,10 +99,41 @@ mod win32_tray {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn copy_tip(buf: &mut [u16; 128], text: &str) {
+    fn copy_wide_buf<const N: usize>(buf: &mut [u16; N], text: &str) {
         buf.fill(0);
-        for (i, ch) in text.encode_utf16().take(127).enumerate() {
+        for (i, ch) in text.encode_utf16().take(N.saturating_sub(1)).enumerate() {
             buf[i] = ch;
+        }
+    }
+
+    fn copy_tip(buf: &mut [u16; 128], text: &str) {
+        copy_wide_buf(buf, text);
+    }
+
+    pub fn show_balloon(title: &str, message: &str, is_warning: bool) {
+        let hwnd = TRAY_HWND.load(Ordering::Acquire);
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_UID;
+            nid.uFlags = NIF_INFO;
+            copy_wide_buf(&mut nid.szInfoTitle, title);
+            copy_wide_buf(&mut nid.szInfo, message);
+            nid.dwInfoFlags = if is_warning { NIIF_WARNING } else { NIIF_INFO };
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    pub fn close_tray() {
+        let hwnd = TRAY_HWND.load(Ordering::Acquire);
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
         }
     }
 
@@ -93,8 +142,18 @@ mod win32_tray {
         let st = control.status.lock().unwrap().clone();
         if control.is_paused() {
             format!("Kestrel Host Agent — Paused ({})", cfg.device_name)
+        } else if st.status_text.starts_with("Checking for update")
+            || st.status_text.starts_with("Up to date")
+            || st.status_text.starts_with("Update ")
+            || st.status_text.starts_with("Updating")
+        {
+            format!("Kestrel Host Agent — {}", st.status_text)
         } else if st.connected {
-            format!("Kestrel Host Agent — Connected ({})", cfg.device_name)
+            format!(
+                "Kestrel Host Agent v{} — Connected ({})",
+                env!("CARGO_PKG_VERSION"),
+                cfg.device_name
+            )
         } else {
             format!("Kestrel Host Agent — {}", st.status_text)
         }
@@ -506,6 +565,7 @@ mod win32_tray {
                 return 0;
             }
             WM_DESTROY => {
+                TRAY_HWND.store(null_mut(), Ordering::Release);
                 let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
                 nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
                 nid.hWnd = hwnd;
@@ -581,6 +641,7 @@ mod win32_tray {
             if hwnd.is_null() {
                 return;
             }
+            TRAY_HWND.store(hwnd, Ordering::Release);
 
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -593,7 +654,7 @@ mod win32_tray {
                 copy_tip(&mut nid.szTip, &build_status_summary(&ctx.control));
             }
             Shell_NotifyIconW(NIM_ADD, &nid);
-            SetTimer(hwnd, TIMER_TIP_UPDATE, 2500, None);
+            SetTimer(hwnd, TIMER_TIP_UPDATE, 600, None);
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
