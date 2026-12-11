@@ -22,7 +22,7 @@ export const PublicHelpPortal: React.FC<PublicHelpPortalProps> = ({ token }) => 
       <div className="w-full max-w-lg bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-6 shadow-sm">
         <div className="flex items-center justify-between mb-5 pb-4 border-b border-[var(--k-border)]">
           <div className="flex items-center gap-2.5">
-            <img src="/kestrel.svg" alt="Kestrel" className="w-9 h-9 rounded-md" />
+            <img src="/icon-192.png" alt="Kestrel" className="w-9 h-9 rounded-lg" />
             <div>
               <h1 className="text-base font-semibold">Kestrel Quick Support</h1>
               <p className="text-xs text-[var(--k-text-muted)]">Private End-to-End Encrypted Help</p>

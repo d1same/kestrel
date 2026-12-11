@@ -2,6 +2,7 @@ fn main() {
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();
+        res.set_icon("../../assets/kestrel.ico");
         res.set("ProductName", "Kestrel Remote Desktop");
         res.set("FileDescription", "Kestrel Zero-Port E2EE Remote Host Agent");
         res.set("CompanyName", "Kestrel Open Source");

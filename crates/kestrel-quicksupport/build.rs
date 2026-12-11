@@ -2,6 +2,7 @@ fn main() {
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();
+        res.set_icon("../../assets/kestrel.ico");
         res.set("ProductName", "Kestrel Quick Support");
         res.set("FileDescription", "Kestrel Safe One-Time Remote Support Helper");
         res.set("CompanyName", "Kestrel Open Source");

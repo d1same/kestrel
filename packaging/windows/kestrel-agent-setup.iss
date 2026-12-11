@@ -24,7 +24,9 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
+SetupIconFile=..\..\assets\kestrel.ico
 UninstallDisplayName=Kestrel Host Agent
+UninstallDisplayIcon={app}\kestrel-agent.exe
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

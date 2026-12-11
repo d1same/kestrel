@@ -300,7 +300,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       <aside className="w-full md:w-56 bg-[var(--k-surface)] border-b md:border-b-0 md:border-r border-[var(--k-border)] flex flex-col shrink-0">
         <div className="px-4 py-3.5 flex items-center justify-between border-b border-[var(--k-border)]">
           <div className="flex items-center gap-2">
-            <img src="/kestrel.svg" alt="Kestrel" className="w-7 h-7 rounded-md" />
+            <img src="/icon-192.png" alt="Kestrel" className="w-7 h-7 rounded-md" />
             <span className="font-semibold text-sm tracking-tight">Kestrel</span>
           </div>
           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)]">

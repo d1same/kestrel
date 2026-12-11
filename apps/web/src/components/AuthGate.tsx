@@ -108,7 +108,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       <div className="w-full max-w-[400px] bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-6 shadow-sm">
         <div className="flex items-center justify-between mb-6 pb-4 border-b border-[var(--k-border)]">
           <div className="flex items-center gap-2.5">
-            <img src="/kestrel.svg" alt="Kestrel" className="w-8 h-8 rounded-md" />
+            <img src="/icon-192.png" alt="Kestrel" className="w-8 h-8 rounded-lg" />
             <div>
               <h1 className="text-base font-semibold tracking-tight leading-tight">Kestrel</h1>
               <p className="text-[11px] text-[var(--k-text-muted)]">Private E2EE Remote Access</p>

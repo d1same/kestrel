@@ -8,7 +8,7 @@ use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    window::{Fullscreen, WindowBuilder},
+    window::{Fullscreen, Icon, WindowBuilder},
 };
 use wry::WebViewBuilder;
 
@@ -155,8 +155,16 @@ fn main() -> anyhow::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
+    let window_icon = Icon::from_rgba(
+        include_bytes!("../../../assets/kestrel-icon-64.rgba").to_vec(),
+        64,
+        64,
+    )
+    .ok();
+
     let window = WindowBuilder::new()
         .with_title("Kestrel Console")
+        .with_window_icon(window_icon)
         .with_inner_size(LogicalSize::new(1360.0, 860.0))
         .with_min_inner_size(LogicalSize::new(900.0, 600.0))
         .build(&event_loop)?;

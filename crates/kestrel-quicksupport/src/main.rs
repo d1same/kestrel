@@ -453,10 +453,16 @@ impl eframe::App for QuickSupportApp {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let app_icon = std::sync::Arc::new(egui::IconData {
+        rgba: include_bytes!("../../../assets/kestrel-icon-64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([430.0, 560.0])
             .with_min_inner_size([380.0, 500.0])
+            .with_icon(app_icon)
             .with_title("Kestrel Quick Support"),
         ..Default::default()
     };
