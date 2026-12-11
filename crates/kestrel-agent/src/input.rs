@@ -2,7 +2,25 @@
 use enigo::Coordinate;
 use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use kestrel_proto::{MouseBtn, SpecialActionKind};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+fn silent_enigo_settings() -> Settings {
+    Settings {
+        // Never let Enigo spam macOS TCC modal popups on reconnect or every mouse move;
+        // permissions are requested once explicitly via `--request-permissions` during setup.
+        open_prompt_to_get_permissions: false,
+        ..Settings::default()
+    }
+}
+
+fn try_create_enigo() -> Option<Enigo> {
+    #[cfg(target_os = "macos")]
+    if !crate::macos_permissions::check_permissions().accessibility {
+        return None;
+    }
+    Enigo::new(&silent_enigo_settings()).ok()
+}
 
 #[derive(Debug)]
 enum InputCommand {
@@ -32,7 +50,8 @@ impl InputController {
     pub fn new() -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<InputCommand>();
         std::thread::spawn(move || {
-            let mut enigo = Enigo::new(&Settings::default()).ok();
+            let mut enigo = try_create_enigo();
+            let mut last_init_retry = Instant::now();
             let mut deferred: Option<InputCommand> = None;
             loop {
                 let first = match deferred.take() {
@@ -42,8 +61,9 @@ impl InputController {
                         None => break,
                     },
                 };
-                if enigo.is_none() {
-                    enigo = Enigo::new(&Settings::default()).ok();
+                if enigo.is_none() && last_init_retry.elapsed() >= Duration::from_secs(5) {
+                    last_init_retry = Instant::now();
+                    enigo = try_create_enigo();
                 }
                 let Some(ref mut e) = enigo else { continue };
                 match first {

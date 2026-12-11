@@ -405,7 +405,9 @@ pub async fn run_agent(
 
     #[cfg(target_os = "macos")]
     {
-        let perms = macos_permissions::request_missing_permissions(false);
+        // Silent check only on background startup (zero modal dialog spam on launchd restarts);
+        // interactive TCC prompts are triggered once via `--request-permissions` during install.
+        let perms = macos_permissions::check_permissions();
         info!(
             screen_recording = perms.screen_recording,
             accessibility = perms.accessibility,
@@ -414,7 +416,7 @@ pub async fn run_agent(
         );
         if !perms.screen_recording || !perms.accessibility {
             warn!(
-                "macOS Screen Recording ({}) or Accessibility ({}) not yet granted — enable Kestrel Host Agent in System Settings -> Privacy & Security",
+                "macOS Screen Recording ({}) or Accessibility ({}) not yet granted — approve Kestrel Host Agent in System Settings -> Privacy & Security (remove stale entry with '-' first if upgrading)",
                 perms.screen_recording, perms.accessibility
             );
         }
