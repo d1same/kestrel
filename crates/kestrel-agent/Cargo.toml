@@ -16,6 +16,7 @@ kestrel-proto = { path = "../kestrel-proto" }
 kestrel-crypto = { path = "../kestrel-crypto" }
 tokio.workspace = true
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util = "0.3"
 serde.workspace = true
 serde_json.workspace = true
@@ -35,7 +36,13 @@ arboard = "3"
 portable-pty = "0.8"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Graphics_Gdi", "Win32_Foundation"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Graphics_Gdi",
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+] }
 
 [build-dependencies]
 winresource = "0.1"

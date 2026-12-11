@@ -4,6 +4,7 @@ pub mod diagnostics;
 pub mod files;
 pub mod input;
 pub mod shell;
+pub mod tray;
 pub mod video_hw;
 
 use anyhow::Result;
@@ -20,6 +21,7 @@ use kestrel_proto::{
 use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{Networks, System};
@@ -58,13 +60,81 @@ pub struct AgentRuntimeStatus {
 pub struct AgentControl {
     pub capabilities: Arc<Mutex<Capabilities>>,
     pub status: Arc<Mutex<AgentRuntimeStatus>>,
+    pub live_config: Arc<Mutex<AgentConfig>>,
+    pub paused: Arc<AtomicBool>,
     pub disconnect_tx: watch::Sender<bool>,
+    pub reload_tx: watch::Sender<u64>,
     pub chat_out_tx: mpsc::UnboundedSender<String>,
 }
 
 impl AgentControl {
     pub fn trigger_panic_disconnect(&self) {
         let _ = self.disconnect_tx.send(true);
+    }
+
+    pub fn trigger_reload(&self) {
+        let next = self.reload_tx.borrow().wrapping_add(1);
+        let _ = self.reload_tx.send(next);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+        self.trigger_reload();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn update_connection_settings(
+        &self,
+        server_ws_url: String,
+        enroll_token: Option<String>,
+        device_name: String,
+    ) {
+        {
+            let mut cfg = self.live_config.lock().unwrap();
+            cfg.server_ws_url = server_ws_url;
+            cfg.enroll_token = enroll_token;
+            cfg.device_name = device_name;
+        }
+        self.paused.store(false, Ordering::Relaxed);
+        self.trigger_reload();
+    }
+}
+
+pub fn init_tls_provider() {
+    // ring avoids native CMake/NASM build dependencies required by aws-lc-rs on Windows/cross-builds.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+pub fn normalize_ws_url(raw: &str) -> String {
+    let mut u = raw.trim().trim_end_matches('/').to_string();
+    if u.is_empty() {
+        return "ws://127.0.0.1:8443/ws/agent".to_string();
+    }
+    if u.starts_with("https://") {
+        u = u.replacen("https://", "wss://", 1);
+    } else if u.starts_with("http://") {
+        u = u.replacen("http://", "ws://", 1);
+    } else if !u.starts_with("wss://") && !u.starts_with("ws://") {
+        u = format!("wss://{}", u);
+    }
+    if !u.ends_with("/ws/agent") {
+        u.push_str("/ws/agent");
+    }
+    u
+}
+
+pub fn ws_url_to_display_http(ws_url: &str) -> String {
+    let trimmed = ws_url.trim().trim_end_matches("/ws/agent");
+    if trimmed.starts_with("wss://") {
+        trimmed.replacen("wss://", "https://", 1)
+    } else if trimmed.starts_with("ws://") {
+        trimmed.replacen("ws://", "http://", 1)
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -222,6 +292,7 @@ pub fn create_control(
     mpsc::UnboundedReceiver<String>,
 ) {
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
+    let (reload_tx, _reload_rx) = watch::channel(0u64);
     let (chat_out_tx, chat_out_rx) = mpsc::unbounded_channel();
     let control = AgentControl {
         capabilities: Arc::new(Mutex::new(config.capabilities)),
@@ -233,7 +304,10 @@ pub fn create_control(
             status_text: "Connecting to Kestrel relay...".into(),
             chat_messages: Vec::new(),
         })),
+        live_config: Arc::new(Mutex::new(config.clone())),
+        paused: Arc::new(AtomicBool::new(false)),
         disconnect_tx,
+        reload_tx,
         chat_out_tx,
     };
     (control, disconnect_rx, chat_out_rx)
@@ -246,23 +320,49 @@ pub async fn run_agent(
     mut disconnect_rx: watch::Receiver<bool>,
     mut chat_out_rx: mpsc::UnboundedReceiver<String>,
 ) -> Result<()> {
+    init_tls_provider();
+
     if config.access_mode == AccessMode::QuickOneTime && config.pairing_code.is_none() {
         let code = generate_pairing_code();
         config.pairing_code = Some(code.clone());
         control.status.lock().unwrap().pairing_code = Some(code);
     }
+    *control.live_config.lock().unwrap() = config.clone();
+    let mut reload_rx = control.reload_tx.subscribe();
 
     let mut backoff_secs = 1u64;
     loop {
         if *disconnect_rx.borrow() {
-            info!("agent stopped by panic disconnect");
+            info!("agent stopped by disconnect signal");
             break;
         }
+        config = control.live_config.lock().unwrap().clone();
+
+        if control.is_paused() {
+            {
+                let mut st = control.status.lock().unwrap();
+                st.connected = false;
+                st.active_controller = None;
+                st.status_text = "Paused (local privacy lock)".into();
+            }
+            tokio::select! {
+                _ = reload_rx.changed() => {}
+                _ = disconnect_rx.changed() => {
+                    if *disconnect_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            backoff_secs = 1;
+            continue;
+        }
+
         match run_connection_once(
             &config,
             &identity,
             &control,
             &mut disconnect_rx,
+            &mut reload_rx,
             &mut chat_out_rx,
         )
         .await
@@ -274,20 +374,35 @@ pub async fn run_agent(
                 }
             }
             Err(e) => {
-                warn!(error = %e, "agent connection interrupted; reconnecting");
+                let err_str = e.to_string();
+                warn!(error = %err_str, "agent connection interrupted; reconnecting");
                 {
                     let mut st = control.status.lock().unwrap();
                     st.connected = false;
                     st.active_controller = None;
-                    st.status_text = format!("Reconnecting in {}s...", backoff_secs);
+                    st.status_text = if err_str.contains("401")
+                        || err_str.contains("403")
+                        || err_str.contains("302")
+                    {
+                        "Blocked by proxy auth (bypass /ws/agent in Pangolin)".into()
+                    } else {
+                        format!("Reconnecting in {}s...", backoff_secs)
+                    };
                 }
             }
         }
         if config.access_mode == AccessMode::QuickOneTime && *disconnect_rx.borrow() {
             break;
         }
+        if control.is_paused() {
+            continue;
+        }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+            _ = reload_rx.changed() => {
+                backoff_secs = 1;
+                continue;
+            }
             _ = disconnect_rx.changed() => {
                 if *disconnect_rx.borrow() {
                     break;
@@ -304,6 +419,7 @@ async fn run_connection_once(
     identity: &DeviceIdentity,
     control: &AgentControl,
     disconnect_rx: &mut watch::Receiver<bool>,
+    reload_rx: &mut watch::Receiver<u64>,
     chat_out_rx: &mut mpsc::UnboundedReceiver<String>,
 ) -> Result<bool> {
     let (ws_stream, _) = connect_async(&config.server_ws_url).await?;
@@ -360,6 +476,21 @@ async fn run_connection_once(
 
     loop {
         tokio::select! {
+            _ = reload_rx.changed() => {
+                for (sid, sess) in sessions.drain() {
+                    let _ = sess.stop_tx.send(true);
+                    let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::SessionClose {
+                        session_id: sid,
+                        reason: if control.is_paused() {
+                            "host user paused remote access".into()
+                        } else {
+                            "agent settings updated; reconnecting".into()
+                        },
+                    }));
+                }
+                break;
+            }
+
             _ = disconnect_rx.changed() => {
                 if *disconnect_rx.borrow() {
                     for (sid, sess) in sessions.drain() {

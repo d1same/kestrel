@@ -1,5 +1,7 @@
 use clap::Parser;
-use kestrel_agent::{create_control, load_or_create_identity, run_agent, AgentConfig};
+use kestrel_agent::{
+    create_control, load_or_create_identity, normalize_ws_url, run_agent, tray, AgentConfig,
+};
 use kestrel_proto::{AccessMode, Capabilities};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -31,6 +33,10 @@ struct Cli {
     #[arg(long)]
     background: bool,
 
+    /// Disable system tray icon (for headless services or automated tests)
+    #[arg(long, env = "KESTREL_NO_TRAY")]
+    no_tray: bool,
+
     /// Custom path for persistent Ed25519 identity JSON
     #[arg(long, env = "KESTREL_IDENTITY_PATH")]
     identity: Option<PathBuf>,
@@ -43,42 +49,34 @@ struct SavedAgentConfig {
     name: Option<String>,
 }
 
-fn load_saved_config() -> SavedAgentConfig {
-    let mut candidates = Vec::new();
+fn resolve_config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("agent-config.json"));
-        }
-    }
-    if let Some(dirs) = directories::ProjectDirs::from("io", "kestrel", "kestrel-agent") {
-        candidates.push(dirs.config_dir().join("agent-config.json"));
-    }
-    for path in candidates {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<SavedAgentConfig>(&raw) {
-                return cfg;
+            let next_to_exe = dir.join("agent-config.json");
+            if next_to_exe.exists() {
+                return next_to_exe;
+            }
+            // Prefer exe directory if writable (e.g. %LOCALAPPDATA%\Programs\Kestrel Host Agent)
+            if let Ok(meta) = std::fs::metadata(dir) {
+                if !meta.permissions().readonly() {
+                    return next_to_exe;
+                }
             }
         }
     }
-    SavedAgentConfig::default()
+    if let Some(dirs) = directories::ProjectDirs::from("io", "kestrel", "kestrel-agent") {
+        return dirs.config_dir().join("agent-config.json");
+    }
+    PathBuf::from("agent-config.json")
 }
 
-fn normalize_ws_url(raw: &str) -> String {
-    let mut u = raw.trim().trim_end_matches('/').to_string();
-    if u.is_empty() {
-        return "ws://127.0.0.1:8443/ws/agent".to_string();
+fn load_saved_config(path: &PathBuf) -> SavedAgentConfig {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(cfg) = serde_json::from_str::<SavedAgentConfig>(&raw) {
+            return cfg;
+        }
     }
-    if u.starts_with("https://") {
-        u = u.replacen("https://", "wss://", 1);
-    } else if u.starts_with("http://") {
-        u = u.replacen("http://", "ws://", 1);
-    } else if !u.starts_with("wss://") && !u.starts_with("ws://") {
-        u = format!("wss://{}", u);
-    }
-    if !u.ends_with("/ws/agent") {
-        u.push_str("/ws/agent");
-    }
-    u
+    SavedAgentConfig::default()
 }
 
 #[cfg(windows)]
@@ -107,7 +105,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let saved = load_saved_config();
+    let config_path = resolve_config_path();
+    let saved = load_saved_config(&config_path);
     let raw_server = cli
         .server
         .filter(|s| !s.trim().is_empty())
@@ -163,12 +162,17 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let (control, disconnect_rx, chat_out_rx) = create_control(&config, &identity);
+
+    if !cli.no_tray && !cli.quick_support {
+        tray::start_tray_thread(control.clone(), config_path);
+    }
+
     run_agent(config, identity, control, disconnect_rx, chat_out_rx).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_ws_url;
+    use kestrel_agent::{init_tls_provider, normalize_ws_url, ws_url_to_display_http};
 
     #[test]
     fn normalizes_http_https_and_bare_host_to_agent_ws() {
@@ -192,5 +196,15 @@ mod tests {
             normalize_ws_url("remote.example.com"),
             "wss://remote.example.com/ws/agent"
         );
+        assert_eq!(
+            ws_url_to_display_http("wss://remote.example.com/ws/agent"),
+            "https://remote.example.com"
+        );
+    }
+
+    #[test]
+    fn rustls_ring_provider_installs_cleanly_for_wss() {
+        init_tls_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 }
