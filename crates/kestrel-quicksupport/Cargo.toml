@@ -12,3 +12,6 @@ tokio.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 sysinfo = "0.33"
 anyhow.workspace = true
+
+[build-dependencies]
+winresource = "0.1"

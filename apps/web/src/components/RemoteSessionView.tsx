@@ -29,6 +29,8 @@ import {
   Crosshair,
   Keyboard,
   RotateCcw,
+  HelpCircle,
+  X,
 } from 'lucide-react';
 import { E2eeRemoteSession } from '../lib/session';
 import { blake3Hex, fromBase64, toBase64 } from '../lib/crypto';
@@ -132,7 +134,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [monitorIdx, setMonitorIdx] = useState<number>(initialMonitor);
   const [quality, setQuality] = useState<QualityKey>('studio_lossless');
   const [fps, setFps] = useState<number>(0);
+  const [bitrateKbps, setBitrateKbps] = useState<number>(0);
   const [latencyMs, setLatencyMs] = useState<number>(device.latency_ms ?? 12);
+  const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
   const [frameSize, setFrameSize] = useState<{ w: number; h: number }>({ w: 1920, h: 1080 });
   const [isLosslessFrame, setIsLosslessFrame] = useState<boolean>(false);
   const [activeCodecLabel, setActiveCodecLabel] = useState<string>('4:4:4');
@@ -170,12 +174,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const lastTouchRef = useRef<{ x: number; y: number } | null>(null);
   const frameCounterRef = useRef<number>(0);
+  const bytesCounterRef = useRef<number>(0);
 
-  // FPS counter tick
+  // FPS & live bitrate counter tick
   useEffect(() => {
     const t = window.setInterval(() => {
       setFps(frameCounterRef.current);
+      setBitrateKbps(Math.round((bytesCounterRef.current * 8) / 1000));
       frameCounterRef.current = 0;
+      bytesCounterRef.current = 0;
     }, 1000);
     return () => clearInterval(t);
   }, []);
@@ -345,6 +352,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         const bytes =
           payload.raw_bytes ?? (payload.data_b64 ? fromBase64(payload.data_b64) : null);
         if (!bytes) break;
+        bytesCounterRef.current += bytes.byteLength;
 
         if (payload.codec === 'h264') {
           setActiveCodecLabel('H264 HW');
@@ -725,8 +733,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <span>{device.name}</span>
           </div>
 
-          <span className="text-[11px] font-mono text-slate-300 px-1 shrink-0 whitespace-nowrap hidden lg:inline">
-            {fps} FPS • {latencyMs} ms • {frameSize.w}×{frameSize.h}
+          <span className="text-[11px] font-mono text-slate-300 px-1 shrink-0 whitespace-nowrap hidden lg:inline tabular-nums">
+            {fps} FPS • {latencyMs} ms •{' '}
+            {bitrateKbps >= 1000
+              ? `${(bitrateKbps / 1000).toFixed(1)} Mbps`
+              : `${bitrateKbps} kbps`}{' '}
+            • {frameSize.w}×{frameSize.h}
           </span>
 
           {(isLosslessFrame || activeCodecLabel === 'H264 HW') && (
@@ -876,6 +888,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             title="Toggle Files / Terminal / Tools Drawer"
           >
             <PanelRight className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={() => setShowShortcuts((v) => !v)}
+            className="p-1.5 rounded-lg border shrink-0 bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white transition"
+            title="Keyboard Shortcuts & Pro Controls"
+            aria-label="Keyboard Shortcuts"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
           </button>
 
           <button
@@ -1347,6 +1368,48 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </aside>
         )}
       </div>
+
+      {/* Keyboard Shortcuts Cheat Sheet Modal */}
+      {showShortcuts && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowShortcuts(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-sm bg-zinc-950 border border-zinc-800 rounded-xl p-5 space-y-3 text-xs text-zinc-200"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
+              <span className="font-semibold text-sm">Pro Session Controls & Shortcuts</span>
+              <button onClick={() => setShowShortcuts(false)} aria-label="Close shortcuts">
+                <X className="w-4 h-4 text-zinc-400" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              {[
+                ['Ctrl + Alt + 1..4', 'Switch remote monitor instantly'],
+                ['F11 (Desktop App)', 'True borderless fullscreen'],
+                ['Ctrl + Shift + L', 'Switch Kestrel server (Desktop App)'],
+                ['Fit / 1:1 button', 'Toggle Fit Window vs 1:1 native 4K pixels'],
+                ['Pop-Out icon', 'Open Display 2 in a separate browser window'],
+                ['Crosshair icon', 'Laser Pointer mode (point without clicking)'],
+                ['Camera icon', 'Save instant 4:4:4 lossless PNG screenshot'],
+                ['Tools → Type Secret', 'Type password directly (bypasses paste-block)'],
+              ].map(([k, d]) => (
+                <div key={k} className="flex items-center justify-between gap-3">
+                  <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-100 shrink-0">
+                    {k}
+                  </span>
+                  <span className="text-zinc-400 text-right">{d}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Responsive Android / Mobile Virtual Trackpad + Quick-Key Bar */}
       {mobilePadOpen && (

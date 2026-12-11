@@ -20,7 +20,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   onAuthenticated,
 }) => {
   const [mode, setMode] = useState<'password' | 'qr'>('password');
-  const [username, setUsername] = useState('admin');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
   const [totpRequired, setTotpRequired] = useState(false);
@@ -173,8 +173,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 required
+                autoFocus
+                placeholder="Enter username"
                 autoComplete="username"
-                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-sm text-[var(--k-text)] focus:outline-none focus:border-[var(--k-text-muted)]"
+                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-sm text-[var(--k-text)] placeholder:text-[var(--k-text-subtle)] focus:outline-none focus:border-[var(--k-text-muted)]"
               />
             </div>
 

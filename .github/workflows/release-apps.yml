@@ -1,4 +1,4 @@
-name: Build Store-Ready Windows, macOS, Linux & Android Binaries
+name: Build Store-Ready Windows, macOS, Linux & Android Installers
 
 on:
   workflow_dispatch:
@@ -9,40 +9,62 @@ permissions:
   contents: write
 
 jobs:
-  windows-binaries:
-    name: Windows Release Binaries (.exe)
+  windows-installers:
+    name: Windows Installer (KestrelSetup-x64.exe) & Binaries
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release -p kestrel-desktop -p kestrel-agent -p kestrel-quicksupport
+      - name: Build Inno Setup Installer (KestrelSetup-x64.exe)
+        shell: pwsh
+        run: |
+          iscc packaging\windows\kestrel-setup.iss
+      - name: Optional Authenticode Code Signing (when cert secrets configured)
+        if: ${{ secrets.WINDOWS_SIGN_CERT_B64 != '' }}
+        shell: pwsh
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_SIGN_CERT_B64 }}
+          CERT_PASS: ${{ secrets.WINDOWS_SIGN_CERT_PASS }}
+        run: |
+          $pfx = Join-Path $env:TEMP "kestrel-sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
+          $st = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Select-Object -Last 1 -ExpandProperty FullName
+          foreach ($f in @("target\release\kestrel-desktop.exe","target\release\kestrel-agent.exe","target\release\kestrel-quicksupport.exe","dist-installers\KestrelSetup-x64.exe")) {
+            & $st sign /fd SHA256 /f $pfx /p $env:CERT_PASS /tr http://timestamp.digicert.com /td SHA256 $f
+          }
+          Remove-Item -Force $pfx
       - uses: actions/upload-artifact@v4
         with:
           name: kestrel-windows-x64
           path: |
+            dist-installers/KestrelSetup-x64.exe
             target/release/kestrel-desktop.exe
             target/release/kestrel-agent.exe
             target/release/kestrel-quicksupport.exe
 
-  macos-binaries:
-    name: macOS Release Binary
+  macos-installer:
+    name: macOS Installer (Kestrel-macOS.dmg) & Binaries
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           cargo build --release -p kestrel-agent -p kestrel-desktop
-          cp target/release/kestrel-agent target/release/kestrel-agent-macos
-          cp target/release/kestrel-desktop target/release/kestrel-desktop-macos
+          chmod +x packaging/macos/build-dmg.sh
+          ./packaging/macos/build-dmg.sh dist-installers
+          cp target/release/kestrel-agent dist-installers/kestrel-agent-macos
+          cp target/release/kestrel-desktop dist-installers/kestrel-desktop-macos
       - uses: actions/upload-artifact@v4
         with:
           name: kestrel-macos
           path: |
-            target/release/kestrel-agent-macos
-            target/release/kestrel-desktop-macos
+            dist-installers/Kestrel-macOS.dmg
+            dist-installers/kestrel-agent-macos
+            dist-installers/kestrel-desktop-macos
 
-  linux-binaries:
-    name: Linux Release Binary
+  linux-installer:
+    name: Linux Package (.deb) & Binary
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,14 +74,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           cargo build --release -p kestrel-agent
-          cp target/release/kestrel-agent target/release/kestrel-agent-linux
+          chmod +x packaging/linux/build-deb.sh
+          ./packaging/linux/build-deb.sh dist-installers
+          cp target/release/kestrel-agent dist-installers/kestrel-agent-linux
       - uses: actions/upload-artifact@v4
         with:
           name: kestrel-linux-x64
-          path: target/release/kestrel-agent-linux
+          path: |
+            dist-installers/kestrel-agent_0.1.0_amd64.deb
+            dist-installers/kestrel-agent-linux
 
-  android-apk:
-    name: Android Native APK (Sideload & Play Ready)
+  android-apk-aab:
+    name: Android APK (Sideload) & Play Store AAB
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,10 +97,23 @@ jobs:
         with:
           gradle-version: 8.10.2
       - working-directory: apps/android
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
-          gradle assembleRelease --no-daemon
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/kestrel-release.jks
+            export ANDROID_KEYSTORE_PATH=/tmp/kestrel-release.jks
+          fi
+          gradle assembleRelease bundleRelease --no-daemon
+          rm -f /tmp/kestrel-release.jks
           cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/kestrel-android.apk
+          cp app/build/outputs/bundle/release/app-release.aab app/build/outputs/bundle/release/kestrel-android.aab
       - uses: actions/upload-artifact@v4
         with:
-          name: kestrel-android-apk
-          path: apps/android/app/build/outputs/apk/release/kestrel-android.apk
+          name: kestrel-android
+          path: |
+            apps/android/app/build/outputs/apk/release/kestrel-android.apk
+            apps/android/app/build/outputs/bundle/release/kestrel-android.aab

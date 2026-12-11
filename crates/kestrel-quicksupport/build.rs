@@ -1,0 +1,24 @@
+fn main() {
+    #[cfg(windows)]
+    {
+        let mut res = winresource::WindowsResource::new();
+        res.set("ProductName", "Kestrel Quick Support");
+        res.set("FileDescription", "Kestrel Safe One-Time Remote Support Helper");
+        res.set("CompanyName", "Kestrel Open Source");
+        res.set("LegalCopyright", "MIT License - Kestrel Contributors");
+        res.set_manifest(
+            r#"
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+"#,
+        );
+        let _ = res.compile();
+    }
+}

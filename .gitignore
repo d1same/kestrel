@@ -1,4 +1,6 @@
 /target
+/dist-bins
+/dist-installers
 /apps/web/node_modules
 /apps/web/dist
 /data

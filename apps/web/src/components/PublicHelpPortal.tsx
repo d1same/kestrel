@@ -72,20 +72,30 @@ export const PublicHelpPortal: React.FC<PublicHelpPortalProps> = ({ token }) => 
             </div>
 
             <div className="space-y-2">
-              <a
-                href={info.downloads.windows_cmd}
-                className="w-full py-2.5 px-4 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-sm flex items-center justify-center gap-2 transition"
-              >
-                <Download className="w-4 h-4" />
-                Download for Windows (One-Click Launcher)
-              </a>
-              {info.windows_exe_ready && (
+              {info.windows_exe_ready ? (
+                <>
+                  <a
+                    href={info.downloads.windows_exe}
+                    className="w-full py-2.5 px-4 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-sm flex items-center justify-center gap-2 transition"
+                  >
+                    <Download className="w-4 h-4" />
+                    Download Kestrel Quick Support (.exe)
+                  </a>
+                  <a
+                    href={info.downloads.windows_cmd}
+                    className="w-full py-2 px-4 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-2 transition"
+                  >
+                    <Terminal className="w-3.5 h-3.5" />
+                    Pre-Filled Auto-Connect Launcher (.cmd)
+                  </a>
+                </>
+              ) : (
                 <a
-                  href={info.downloads.windows_exe}
-                  className="w-full py-2 px-4 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-2 transition"
+                  href={info.downloads.windows_cmd}
+                  className="w-full py-2.5 px-4 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-sm flex items-center justify-center gap-2 transition"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  Direct Windows Executable (KestrelQuickSupport.exe)
+                  <Download className="w-4 h-4" />
+                  Download for Windows (Quick Helper Launcher)
                 </a>
               )}
               <div className="grid grid-cols-2 gap-2">

@@ -934,46 +934,67 @@ async fn api_list_downloads(State(state): State<Arc<AppState>>, headers: HeaderM
     }
     let catalog: &[(&str, &str, &str, &str, &str)] = &[
         (
+            "setup-win",
+            "Windows Installer (Wizard)",
+            "Windows 10/11 x64",
+            "KestrelSetup-x64.exe",
+            "Full Inno Setup installer: Desktop Controller, Host Agent, Quick Support & shortcuts.",
+        ),
+        (
+            "dmg-macos",
+            "macOS Installer (.dmg)",
+            "macOS 12.3+",
+            "Kestrel-macOS.dmg",
+            "Drag-to-Applications Kestrel Desktop.app bundle + ScreenCaptureKit Host Agent.",
+        ),
+        (
+            "deb-linux",
+            "Linux Package (.deb)",
+            "Debian / Ubuntu x64",
+            "kestrel-agent_0.1.0_amd64.deb",
+            "Native .deb package installing kestrel-agent + systemd background service.",
+        ),
+        (
+            "android-apk",
+            "Android App (.apk)",
+            "Android 8+",
+            "kestrel-android.apk",
+            "Standalone sideloadable Android app (~0.6 MB) with Virtual Trackpad & QR scanner.",
+        ),
+        (
             "desktop-win",
-            "Kestrel Desktop Controller",
+            "Kestrel Desktop (Portable)",
             "Windows 10/11",
             "kestrel-desktop.exe",
-            "Native WebView2 controller (~4MB) with OS-level shortcut capture for Photoshop/DaVinci.",
+            "Portable ~0.7 MB native WebView2 controller with OS-level shortcut capture.",
         ),
         (
             "agent-win",
-            "Kestrel Host Agent",
+            "Kestrel Host Agent (Portable)",
             "Windows 10/11",
             "kestrel-agent.exe",
-            "Ultra-lightweight background host daemon (<25MB RAM, DXGI/GDI + HW H.264 + 4:4:4 Lossless).",
+            "Portable ~2.1 MB unattended host daemon (DXGI/GDI + HW H.264 + 4:4:4 Lossless).",
         ),
         (
             "quicksupport-win",
             "Friends & Family Quick Support",
             "Windows 10/11",
             "kestrel-quicksupport.exe",
-            "Zero-install single-file helper with 6-digit code, live toggles, and instant Panic Revoke.",
-        ),
-        (
-            "android-apk",
-            "Kestrel Mobile App",
-            "Android",
-            "kestrel-android.apk",
-            "Standalone sideloadable Android app (or install directly as a full-screen Chrome PWA).",
+            "Zero-install single-file helper with 6-digit code, live consent toggles & Panic Revoke.",
         ),
         (
             "agent-macos",
             "Kestrel Host Agent (macOS)",
             "macOS Apple Silicon / Intel",
             "kestrel-agent-macos",
-            "Native ScreenCaptureKit + VideoToolbox host daemon for Mac.",
+            "Standalone ScreenCaptureKit + VideoToolbox host daemon for Mac.",
         ),
         (
             "agent-linux",
             "Kestrel Host Agent (Linux)",
             "Linux x86_64",
             "kestrel-agent-linux",
-            "Native PipeWire/X11 + VAAPI/NVENC host daemon for Linux desktops and headless servers.",
+            "Standalone PipeWire/X11 + VAAPI/NVENC host daemon for Linux desktops & servers.",
         ),
     ];
 
@@ -1003,6 +1024,9 @@ async fn api_download_helper(
 ) -> Response {
     // Allowlist strictly safe filenames (zero path traversal)
     let allowed_bins = [
+        "KestrelSetup-x64.exe",
+        "Kestrel-macOS.dmg",
+        "kestrel-agent_0.1.0_amd64.deb",
         "kestrel-desktop.exe",
         "kestrel-agent.exe",
         "kestrel-quicksupport.exe",
@@ -1052,6 +1076,37 @@ async fn api_download_helper(
     }
 
     let token = q.token.unwrap_or_default();
+
+    if filename == "kestrel-install-linux.sh" || filename == "kestrel-install-macos.sh" {
+        let enroll_tok = if resolve_auth(&state, &headers, Some(&token)).is_some() {
+            state.current_enroll_token()
+        } else {
+            "<PASTE_ENROLL_TOKEN>".to_string()
+        };
+        let is_mac = filename.contains("macos");
+        let bin_name = if is_mac { "kestrel-agent-macos" } else { "kestrel-agent-linux" };
+        let install_sh = if is_mac {
+            format!(
+                "#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p \"$HOME/.local/bin\" \"$HOME/Library/LaunchAgents\"\ncurl -fSL \"{}/api/downloads/{}\" -o \"$HOME/.local/bin/kestrel-agent\"\nchmod +x \"$HOME/.local/bin/kestrel-agent\"\ncat > \"$HOME/Library/LaunchAgents/io.kestrel.agent.plist\" <<EOF\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n  <key>Label</key><string>io.kestrel.agent</string>\n  <key>ProgramArguments</key><array><string>$HOME/.local/bin/kestrel-agent</string><string>--server</string><string>{}</string><string>--token</string><string>{}</string></array>\n  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n</dict></plist>\nEOF\nlaunchctl unload \"$HOME/Library/LaunchAgents/io.kestrel.agent.plist\" 2>/dev/null || true\nlaunchctl load \"$HOME/Library/LaunchAgents/io.kestrel.agent.plist\"\necho \"Kestrel Host Agent installed & running on macOS (0 open ports)!\"\n",
+                base_url, bin_name, ws_url, enroll_tok
+            )
+        } else {
+            format!(
+                "#!/usr/bin/env bash\nset -euo pipefail\nsudo curl -fSL \"{}/api/downloads/{}\" -o /usr/local/bin/kestrel-agent\nsudo chmod +x /usr/local/bin/kestrel-agent\nsudo mkdir -p /etc/kestrel\nprintf 'KESTREL_SERVER=%s\\nKESTREL_TOKEN=%s\\n' '{}' '{}' | sudo tee /etc/kestrel/agent.env >/dev/null\nsudo chmod 600 /etc/kestrel/agent.env\nsudo tee /etc/systemd/system/kestrel-agent.service >/dev/null <<'EOF'\n[Unit]\nDescription=Kestrel Zero-Port E2EE Remote Host Agent\nAfter=network-online.target\n[Service]\nType=simple\nEnvironmentFile=/etc/kestrel/agent.env\nExecStart=/usr/local/bin/kestrel-agent\nRestart=always\nRestartSec=3\n[Install]\nWantedBy=multi-user.target\nEOF\nsudo systemctl daemon-reload\nsudo systemctl enable --now kestrel-agent\necho \"Kestrel Host Agent installed & running via systemd (0 open ports)!\"\n",
+                base_url, bin_name, ws_url, enroll_tok
+            )
+        };
+        let disp = format!("attachment; filename=\"{}\"", filename);
+        return (
+            StatusCode::OK,
+            [
+                ("content-type", "text/x-shellscript; charset=utf-8"),
+                ("content-disposition", disp.as_str()),
+            ],
+            install_sh,
+        )
+            .into_response();
+    }
 
     if filename == "kestrel-install-windows.ps1" {
         // Requires valid auth token in query or header to embed enrollment token
@@ -1126,6 +1181,9 @@ async fn api_upload_binary(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let allowed = [
+        "KestrelSetup-x64.exe",
+        "Kestrel-macOS.dmg",
+        "kestrel-agent_0.1.0_amd64.deb",
         "kestrel-desktop.exe",
         "kestrel-agent.exe",
         "kestrel-quicksupport.exe",

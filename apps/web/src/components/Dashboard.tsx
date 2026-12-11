@@ -25,6 +25,7 @@ import {
   Moon,
   Cpu,
   StickyNote,
+  KeyRound,
 } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
 import { buildAgentWsUrl, buildPublicBaseUrl, copyText } from '../lib/clipboard';
@@ -114,6 +115,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
     initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat';
   } | null>(null);
   const [pairingInput, setPairingInput] = useState('');
+  const [quickJoinOpen, setQuickJoinOpen] = useState(false);
+  const [quickJoinCode, setQuickJoinCode] = useState('');
   const [toast, setToast] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -421,6 +424,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <ShieldCheck className="w-3.5 h-3.5" />
               E2EE X25519 + AES-256
             </div>
+
+            <button
+              onClick={() => {
+                setQuickJoinCode('');
+                setQuickJoinOpen(true);
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
+              title="Join a friend's Quick Support session using their 6-digit code"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              Join Code
+            </button>
 
             <button
               onClick={() => setShowSupportModal(true)}
@@ -972,6 +987,58 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
               >
                 Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {quickJoinOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setQuickJoinOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-sm bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-5 space-y-4"
+          >
+            <h2 className="text-sm font-semibold">Join Quick Support by 6-Digit Code</h2>
+            <p className="text-xs text-[var(--k-text-muted)]">
+              Enter the 6-digit code shown on your friend&apos;s Kestrel Quick Support window.
+            </p>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={quickJoinCode}
+              onChange={(e) => setQuickJoinCode(e.target.value)}
+              placeholder="849 217"
+              autoFocus
+              className="w-full px-4 py-2.5 text-center text-xl font-mono tracking-widest rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] focus:outline-none focus:border-[var(--k-text-muted)]"
+            />
+            <div className="flex gap-2">
+              <button
+                onClick={() => setQuickJoinOpen(false)}
+                className="flex-1 py-2 rounded-lg bg-[var(--k-surface-2)] text-xs font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => {
+                  const clean = quickJoinCode.replace(/\s+/g, '');
+                  const guest = devices.find((d) => d.online && d.pairing_code_active);
+                  if (!guest) {
+                    showToast('No Quick-Support host waiting online yet — ask them to open the helper first.');
+                    return;
+                  }
+                  setQuickJoinOpen(false);
+                  setActiveSession({ device: guest, pairingCode: clean });
+                }}
+                className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
+              >
+                Connect E2EE
               </button>
             </div>
           </div>
