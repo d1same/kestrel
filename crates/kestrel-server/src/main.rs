@@ -305,7 +305,9 @@ fn resolve_auth(
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
-    let is_api = req.uri().path().starts_with("/api/");
+    let path = req.uri().path().to_string();
+    let is_api = path.starts_with("/api/");
+    let is_immutable_asset = path.starts_with("/assets/");
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.insert(
@@ -321,6 +323,12 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         h.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, max-age=0"),
+        );
+    } else if !is_immutable_asset {
+        // Ensure index.html and SPA routes always pick up fresh UI updates immediately
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
         );
     }
     resp

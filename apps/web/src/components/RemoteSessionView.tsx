@@ -38,11 +38,11 @@ import {
   Crosshair,
   Keyboard,
   RotateCcw,
-  HelpCircle,
   Activity,
   Globe,
   Info,
   Power,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import { E2eeRemoteSession } from '../lib/session';
@@ -166,6 +166,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [blockRemoteInput, setBlockRemoteInput] = useState<boolean>(false);
   const [lockOnDisconnect, setLockOnDisconnect] = useState<boolean>(false);
   const [hudCollapsed, setHudCollapsed] = useState<boolean>(false);
+  const [hudMenu, setHudMenu] = useState<'none' | 'display' | 'more'>('none');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [dictating, setDictating] = useState<boolean>(false);
   const [dictationPreview, setDictationPreview] = useState<string>('');
@@ -1060,111 +1061,82 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </button>
         </div>
       ) : (
-      <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-30 w-max max-w-[97vw]">
-        <div className="flex flex-nowrap items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-[#131822]/95 backdrop-blur-md border border-[#1F2937] shadow-2xl overflow-x-auto">
-          <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold shrink-0 whitespace-nowrap">
+      <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center">
+        <div className="flex items-center gap-1.5 px-2 py-1.5 rounded-2xl bg-[#131822]/95 backdrop-blur-md border border-[#1F2937] shadow-2xl">
+          {/* Device Pill -> Opens Display, Quality & Live Stats Popover */}
+          <button
+            onClick={() => setHudMenu((m) => (m === 'display' ? 'none' : 'display'))}
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold shrink-0 whitespace-nowrap transition ${
+              hudMenu === 'display'
+                ? 'bg-emerald-500/25 border-emerald-500/50 text-emerald-200'
+                : 'bg-emerald-500/15 hover:bg-emerald-500/20 border-emerald-500/30 text-emerald-300'
+            }`}
+            title="Display, Quality & Connection Stats"
+          >
             <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
             <span>{device.name}</span>
-          </div>
-
-          <div className="hidden lg:flex items-center gap-1.5 text-[11px] font-mono text-slate-300 px-1 shrink-0 whitespace-nowrap tabular-nums">
-            <span className="inline-block w-[44px] text-right">{fps} FPS</span>
-            <span className="text-slate-600">•</span>
-            <span className="inline-block w-[46px] text-right">{latencyMs} ms</span>
-            <span className="text-slate-600">•</span>
-            <span className="inline-block w-[68px] text-right">
-              {bitrateKbps >= 1000
-                ? `${(bitrateKbps / 1000).toFixed(1)} Mbps`
-                : `${bitrateKbps} kbps`}
-            </span>
-            <span className="text-slate-600">•</span>
-            <span className="inline-block w-[74px] text-center">
-              {frameSize.w}×{frameSize.h}
-            </span>
-          </div>
-
-          <span
-            className={`hidden xl:inline-flex items-center justify-center w-[54px] text-[10px] font-mono font-semibold py-0.5 rounded border shrink-0 whitespace-nowrap transition-colors ${
-              isLosslessFrame
-                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                : activeCodecLabel === 'H264 HW'
-                ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
-                : 'bg-[#0B0E14] border-[#1F2937] text-slate-400'
-            }`}
-            title={isLosslessFrame ? 'Crisp 4:4:4 lossless frame' : `Stream mode: ${activeCodecLabel || 'Live'}`}
-          >
-            {isLosslessFrame ? '4:4:4' : activeCodecLabel === 'H264 HW' ? 'H.264' : 'LIVE'}
-          </span>
-
-          <div className="h-4 w-px bg-[#1F2937] shrink-0 hidden sm:block" />
-
-          {monitors.length > 0 && (
-            <div className="flex items-center gap-1 shrink-0">
-              <select
-                value={monitorIdx}
-                onChange={(e) => applyStreamSettings(Number(e.target.value), quality)}
-                className="bg-[#0B0E14] border border-[#1F2937] rounded-lg px-2 py-1 text-xs text-slate-200 focus:outline-none shrink-0 whitespace-nowrap"
-                title="Switch Display (Ctrl+Alt+1..4)"
-              >
-                {monitors.map((m, i) => (
-                  <option key={m.id} value={i}>
-                    Display {i + 1}/{monitors.length} ({m.width}×{m.height})
-                  </option>
-                ))}
-              </select>
-              {monitors.length > 1 && (
-                <button
-                  onClick={handleSpreadMonitors}
-                  className="p-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-slate-300 hover:text-cyan-300 shrink-0 transition"
-                  title="Spread All Remote Displays Across Your Monitors"
-                  aria-label="Spread displays across monitors"
-                >
-                  <Columns2 className="w-3.5 h-3.5" />
-                </button>
-              )}
-              <button
-                onClick={() => {
-                  const nextMon = monitors.length > 1 ? (monitorIdx + 1) % monitors.length : monitorIdx;
-                  window.open(
-                    `/?popout=${encodeURIComponent(device.device_id)}&monitor=${nextMon}`,
-                    `kestrel-mon-${device.device_id}-${nextMon}`,
-                    'width=1280,height=780'
-                  );
-                }}
-                className="p-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-slate-300 hover:text-cyan-300 shrink-0 transition"
-                title="Pop Out Display in Separate Window"
-                aria-label="Pop out display"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
-          <select
-            value={quality}
-            onChange={(e) => applyStreamSettings(monitorIdx, e.target.value as QualityKey)}
-            className="bg-[#0B0E14] border border-[#1F2937] rounded-lg px-2 py-1 text-xs text-slate-200 focus:outline-none shrink-0 whitespace-nowrap"
-            title="Stream Quality"
-          >
-            {Object.entries(QUALITY_PRESETS).map(([k, v]) => (
-              <option key={k} value={k}>
-                {v.label}
-              </option>
-            ))}
-          </select>
-
-          <button
-            onClick={() => setPixelMode((m) => (m === 'fit' ? 'native' : 'fit'))}
-            className={`px-2 py-1 rounded-lg border text-[11px] font-mono shrink-0 whitespace-nowrap transition ${
-              pixelMode === 'native'
-                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
-            }`}
-            title="Toggle Fit vs 1:1 Native Pixels"
-          >
-            {pixelMode === 'native' ? '1:1' : 'Fit'}
+            <ChevronDown className={`w-3.5 h-3.5 transition-transform ${hudMenu === 'display' ? 'rotate-180' : ''}`} />
           </button>
 
+          {/* Show quick monitor cycle ONLY when remote PC actually has 2+ displays */}
+          {monitors.length > 1 && (
+            <button
+              onClick={() => applyStreamSettings((monitorIdx + 1) % monitors.length, quality)}
+              className="px-2 py-1 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] text-[11px] font-mono text-slate-200 inline-flex items-center gap-1 shrink-0 transition"
+              title="Switch Remote Display (Ctrl+Alt+1..4)"
+            >
+              <Monitor className="w-3.5 h-3.5 text-cyan-400" />
+              <span>
+                {monitorIdx + 1}/{monitors.length}
+              </span>
+            </button>
+          )}
+
+          {/* Active Privacy / Recording indicators (1-click off) */}
+          {curtain && (
+            <button
+              onClick={togglePrivacyCurtain}
+              className="p-1.5 rounded-lg bg-amber-500/20 border border-amber-500/50 text-amber-300 shrink-0 transition"
+              title="Remote Screen Blanked — Click to Restore"
+              aria-label="Restore remote screen"
+            >
+              <MonitorOff className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {blockRemoteInput && (
+            <button
+              onClick={toggleBlockRemoteInput}
+              className="p-1.5 rounded-lg bg-amber-500/20 border border-amber-500/50 text-amber-300 shrink-0 transition"
+              title="Remote Mouse & Keyboard Blocked — Click to Unlock"
+              aria-label="Unlock remote input"
+            >
+              <MouseOff className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {recording && (
+            <button
+              onClick={toggleRecording}
+              className="p-1.5 rounded-lg bg-red-500/20 border border-red-500/50 text-red-400 animate-pulse shrink-0 transition"
+              title="Recording Active — Click to Stop"
+              aria-label="Stop recording"
+            >
+              <Video className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {laserMode && (
+            <button
+              onClick={() => setLaserMode(false)}
+              className="p-1.5 rounded-lg bg-red-500/20 border border-red-500/50 text-red-400 shrink-0 transition"
+              title="Laser Pointer Active — Click to Exit"
+              aria-label="Exit laser pointer"
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          <div className="h-4 w-px bg-[#1F2937] shrink-0" />
+
+          {/* Core Controls */}
           <button
             onClick={toggleFullscreen}
             className={`p-1.5 rounded-lg border shrink-0 transition ${
@@ -1178,8 +1150,6 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
           </button>
 
-          <div className="h-4 w-px bg-[#1F2937] shrink-0 hidden sm:block" />
-
           <button
             onClick={() => applyStreamSettings(monitorIdx, quality, !audioEnabled)}
             className={`p-1.5 rounded-lg border shrink-0 transition ${
@@ -1187,7 +1157,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
                 : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
             }`}
-            title={audioEnabled ? 'Mute Remote Audio' : 'Stream Remote Audio'}
+            title={audioEnabled ? 'Mute Remote Audio' : 'Remote Audio'}
             aria-label="Toggle remote audio"
           >
             {audioEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
@@ -1200,79 +1170,24 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 ? 'bg-red-500/20 border-red-500/50 text-red-400 animate-pulse'
                 : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
             }`}
-            title={dictating ? 'Stop Voice Dictation' : 'Mic Speech-to-Text (Dictate to Remote PC)'}
+            title={dictating ? 'Stop Voice Dictation' : 'Mic Speech-to-Text'}
             aria-label="Toggle voice dictation"
           >
             {dictating ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
           </button>
 
-          {grantedCaps.privacy_curtain && (
-            <>
-              <button
-                onClick={togglePrivacyCurtain}
-                className={`p-1.5 rounded-lg border shrink-0 transition ${
-                  curtain
-                    ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
-                    : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
-                }`}
-                title={curtain ? 'Restore Remote Screen' : 'Blank Remote Screen (Privacy)'}
-                aria-label="Toggle blank remote screen"
-              >
-                <MonitorOff className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                onClick={toggleBlockRemoteInput}
-                className={`p-1.5 rounded-lg border shrink-0 transition ${
-                  blockRemoteInput
-                    ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
-                    : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
-                }`}
-                title={
-                  blockRemoteInput
-                    ? 'Unlock Remote Mouse & Keyboard'
-                    : 'Disable Remote Mouse & Keyboard'
-                }
-                aria-label="Toggle block remote input"
-              >
-                <MouseOff className="w-3.5 h-3.5" />
-              </button>
-            </>
-          )}
-
+          {/* Controls & Security Dropdown (Privacy, Capture, Monitors, Shortcuts) */}
           <button
-            onClick={handleTakeScreenshot}
-            className="p-1.5 rounded-lg border shrink-0 bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white transition"
-            title="Save PNG Screenshot"
-            aria-label="Save screenshot"
-          >
-            <Camera className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            onClick={() => setLaserMode((v) => !v)}
+            onClick={() => setHudMenu((m) => (m === 'more' ? 'none' : 'more'))}
             className={`p-1.5 rounded-lg border shrink-0 transition ${
-              laserMode
-                ? 'bg-red-500/20 border-red-500/50 text-red-400'
+              hudMenu === 'more'
+                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
                 : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
             }`}
-            title={laserMode ? 'Exit Laser Pointer' : 'Laser Pointer'}
-            aria-label="Toggle laser pointer"
+            title="Privacy, Capture & Controls"
+            aria-label="More controls"
           >
-            <Crosshair className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            onClick={toggleRecording}
-            className={`p-1.5 rounded-lg border shrink-0 transition ${
-              recording
-                ? 'bg-red-500/20 border-red-500/50 text-red-400 animate-pulse'
-                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
-            }`}
-            title={recording ? 'Stop Recording' : 'Record Session (WebM)'}
-            aria-label="Toggle session recording"
-          >
-            <Video className="w-3.5 h-3.5" />
+            <SlidersHorizontal className="w-3.5 h-3.5" />
           </button>
 
           <button
@@ -1289,29 +1204,26 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </button>
 
           <button
-            onClick={() => setDrawerOpen((v) => !v)}
+            onClick={() => {
+              setHudMenu('none');
+              setDrawerOpen((v) => !v);
+            }}
             className={`p-1.5 rounded-lg border shrink-0 transition ${
               drawerOpen
                 ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
                 : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
             }`}
-            title="Info / Files / Shell / Tools Drawer"
+            title="Info, Files, Shell & Tools"
             aria-label="Toggle side panel"
           >
             <PanelRight className="w-3.5 h-3.5" />
           </button>
 
           <button
-            onClick={() => setShowShortcuts((v) => !v)}
-            className="p-1.5 rounded-lg border shrink-0 bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white transition"
-            title="Shortcuts"
-            aria-label="Keyboard Shortcuts"
-          >
-            <HelpCircle className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            onClick={() => setHudCollapsed(true)}
+            onClick={() => {
+              setHudMenu('none');
+              setHudCollapsed(true);
+            }}
             className="p-1.5 rounded-lg border shrink-0 bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white transition"
             title="Hide Toolbar (Ctrl+Shift+H)"
             aria-label="Hide toolbar"
@@ -1321,13 +1233,233 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
           <button
             onClick={handleDisconnect}
-            className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold shrink-0 inline-flex items-center gap-1 transition"
+            className="p-1.5 sm:px-2.5 sm:py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold shrink-0 inline-flex items-center gap-1 transition"
             title={lockOnDisconnect ? 'Disconnect & Lock Remote PC' : 'Disconnect'}
+            aria-label="Disconnect"
           >
             <Power className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Disconnect</span>
           </button>
         </div>
+
+        {/* Popover 1: Display, Quality & Connection Stats */}
+        {hudMenu === 'display' && (
+          <div className="mt-2 w-72 p-3.5 rounded-2xl bg-[#131822]/98 backdrop-blur-md border border-[#1F2937] shadow-2xl space-y-3 text-xs">
+            {/* Live Stats Grid */}
+            <div className="grid grid-cols-4 gap-1.5 p-2 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-center font-mono tabular-nums">
+              <div>
+                <div className="text-[10px] text-slate-500">FPS</div>
+                <div className="text-slate-100 font-semibold">{fps}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">Ping</div>
+                <div className="text-slate-100 font-semibold">{latencyMs}ms</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">Rate</div>
+                <div className="text-slate-100 font-semibold">
+                  {bitrateKbps >= 1000 ? `${(bitrateKbps / 1000).toFixed(1)}M` : `${bitrateKbps}k`}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">Mode</div>
+                <div className="text-emerald-400 font-semibold">
+                  {isLosslessFrame ? '4:4:4' : activeCodecLabel === 'H264 HW' ? 'H.264' : 'LIVE'}
+                </div>
+              </div>
+            </div>
+
+            {/* Display Selection & Multi-Monitor */}
+            {monitors.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Display</span>
+                  <span className="font-mono text-[10px] text-slate-500">
+                    {frameSize.w}×{frameSize.h}
+                  </span>
+                </div>
+                <select
+                  value={monitorIdx}
+                  onChange={(e) => applyStreamSettings(Number(e.target.value), quality)}
+                  className="w-full bg-[#0B0E14] border border-[#1F2937] rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none"
+                >
+                  {monitors.map((m, i) => (
+                    <option key={m.id} value={i}>
+                      Display {i + 1}/{monitors.length} ({m.width}×{m.height})
+                    </option>
+                  ))}
+                </select>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {monitors.length > 1 && (
+                    <button
+                      onClick={() => {
+                        setHudMenu('none');
+                        void handleSpreadMonitors();
+                      }}
+                      className="py-1.5 px-2 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] text-[11px] text-slate-200 inline-flex items-center justify-center gap-1.5"
+                    >
+                      <Columns2 className="w-3.5 h-3.5 text-cyan-400" />
+                      Spread All
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      setHudMenu('none');
+                      const nextMon = monitors.length > 1 ? (monitorIdx + 1) % monitors.length : monitorIdx;
+                      window.open(
+                        `/?popout=${encodeURIComponent(device.device_id)}&monitor=${nextMon}`,
+                        `kestrel-mon-${device.device_id}-${nextMon}`,
+                        'width=1280,height=780'
+                      );
+                    }}
+                    className={`${monitors.length > 1 ? '' : 'col-span-2'} py-1.5 px-2 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] text-[11px] text-slate-200 inline-flex items-center justify-center gap-1.5`}
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
+                    Pop Out Window
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Stream Quality & Fit / 1:1 */}
+            <div className="space-y-1.5">
+              <span className="text-[11px] text-slate-400 block">Quality &amp; Scaling</span>
+              <select
+                value={quality}
+                onChange={(e) => applyStreamSettings(monitorIdx, e.target.value as QualityKey)}
+                className="w-full bg-[#0B0E14] border border-[#1F2937] rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none"
+              >
+                {Object.entries(QUALITY_PRESETS).map(([k, v]) => (
+                  <option key={k} value={k}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+              <div className="grid grid-cols-2 p-0.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-[11px]">
+                <button
+                  onClick={() => setPixelMode('fit')}
+                  className={`py-1 rounded-md font-medium transition ${
+                    pixelMode === 'fit' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Fit Window
+                </button>
+                <button
+                  onClick={() => setPixelMode('native')}
+                  className={`py-1 rounded-md font-medium transition ${
+                    pixelMode === 'native' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  1:1 Native
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Popover 2: Privacy, Capture & Session Controls */}
+        {hudMenu === 'more' && (
+          <div className="mt-2 w-64 p-2 rounded-2xl bg-[#131822]/98 backdrop-blur-md border border-[#1F2937] shadow-2xl space-y-1 text-xs">
+            {grantedCaps.privacy_curtain && (
+              <>
+                <button
+                  onClick={togglePrivacyCurtain}
+                  className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <MonitorOff className={`w-3.5 h-3.5 ${curtain ? 'text-amber-400' : 'text-slate-400'}`} />
+                    Blank Remote Screen
+                  </span>
+                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${curtain ? 'bg-amber-500/20 text-amber-300' : 'text-slate-500'}`}>
+                    {curtain ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+
+                <button
+                  onClick={toggleBlockRemoteInput}
+                  className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <MouseOff className={`w-3.5 h-3.5 ${blockRemoteInput ? 'text-amber-400' : 'text-slate-400'}`} />
+                    Block Remote Input
+                  </span>
+                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${blockRemoteInput ? 'bg-amber-500/20 text-amber-300' : 'text-slate-500'}`}>
+                    {blockRemoteInput ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              </>
+            )}
+
+            <button
+              onClick={() => setLockOnDisconnect((v) => !v)}
+              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Lock className={`w-3.5 h-3.5 ${lockOnDisconnect ? 'text-emerald-400' : 'text-slate-400'}`} />
+                Lock on Disconnect
+              </span>
+              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${lockOnDisconnect ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-500'}`}>
+                {lockOnDisconnect ? 'ON' : 'OFF'}
+              </span>
+            </button>
+
+            <div className="h-px bg-[#1F2937] my-1" />
+
+            <button
+              onClick={() => {
+                setHudMenu('none');
+                handleTakeScreenshot();
+              }}
+              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center gap-2 text-slate-200 transition"
+            >
+              <Camera className="w-3.5 h-3.5 text-slate-400" />
+              Save Screenshot (PNG)
+            </button>
+
+            <button
+              onClick={() => {
+                setHudMenu('none');
+                setLaserMode((v) => !v);
+              }}
+              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Crosshair className={`w-3.5 h-3.5 ${laserMode ? 'text-red-400' : 'text-slate-400'}`} />
+                Laser Pointer
+              </span>
+              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${laserMode ? 'bg-red-500/20 text-red-300' : 'text-slate-500'}`}>
+                {laserMode ? 'ON' : 'OFF'}
+              </span>
+            </button>
+
+            <button
+              onClick={() => {
+                setHudMenu('none');
+                toggleRecording();
+              }}
+              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Video className={`w-3.5 h-3.5 ${recording ? 'text-red-400' : 'text-slate-400'}`} />
+                Record Session
+              </span>
+              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${recording ? 'bg-red-500/20 text-red-300' : 'text-slate-500'}`}>
+                {recording ? 'REC' : 'OFF'}
+              </span>
+            </button>
+
+            <button
+              onClick={() => {
+                setHudMenu('none');
+                setShowShortcuts(true);
+              }}
+              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center gap-2 text-slate-200 transition"
+            >
+              <Keyboard className="w-3.5 h-3.5 text-slate-400" />
+              Keyboard Shortcuts
+            </button>
+          </div>
+        )}
       </div>
       )}
 
@@ -1391,7 +1523,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               tabIndex={0}
               onContextMenu={(e) => e.preventDefault()}
               onMouseMove={handleCanvasMouseMove}
-              onMouseDown={handleCanvasMouseDown}
+              onMouseDown={(e) => {
+                if (hudMenu !== 'none') setHudMenu('none');
+                handleCanvasMouseDown(e);
+              }}
               onMouseUp={handleCanvasMouseUp}
               onWheel={handleCanvasWheel}
               onKeyDown={(e) => handleCanvasKey(e, true)}
