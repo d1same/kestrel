@@ -34,7 +34,8 @@ export class E2eeRemoteSession {
     private readonly device: DeviceSummary,
     private readonly controllerName: string,
     private readonly callbacks: SessionCallbacks,
-    private readonly pairingCode?: string
+    private readonly pairingCode?: string,
+    private readonly requestedCaps: Capabilities = FULL_CAPABILITIES
   ) {
     this.sessionId = `sess_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   }
@@ -58,7 +59,7 @@ export class E2eeRemoteSession {
           target_device_id: this.device.device_id,
           controller_name: this.controllerName,
           client_eph_pub_b64: this.eph!.publicB64,
-          requested_caps: FULL_CAPABILITIES,
+          requested_caps: this.requestedCaps,
           pairing_code: this.pairingCode || null,
         })
       );

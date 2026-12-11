@@ -20,6 +20,17 @@ export const FULL_CAPABILITIES: Capabilities = {
   annotation: true,
 };
 
+export const BACKSTAGE_CAPABILITIES: Capabilities = {
+  view_screen: false,
+  input_control: false,
+  clipboard: false,
+  file_transfer: true,
+  shell: true,
+  audio: false,
+  privacy_curtain: false,
+  annotation: false,
+};
+
 export function capabilitiesBitmask(caps: Capabilities): number {
   let mask = 0;
   if (caps.view_screen) mask |= 1 << 0;

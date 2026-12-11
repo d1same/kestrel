@@ -41,11 +41,13 @@ import {
 } from '../lib/media';
 import { DeviceDiagnosticsTab } from './DeviceDiagnosticsTab';
 import {
+  BACKSTAGE_CAPABILITIES,
   Capabilities,
   ChannelId,
   DeviceSummary,
   E2eePayload,
   FileEntry,
+  FULL_CAPABILITIES,
   FullDiagnosticsReport,
   MonitorInfo,
 } from '../lib/types';
@@ -56,6 +58,8 @@ interface RemoteSessionViewProps {
   initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat';
   initialMonitor?: number;
   pairingCode?: string;
+  backgroundOnly?: boolean;
+  onSwitchToDesktop?: () => void;
   onExit: () => void;
 }
 
@@ -110,6 +114,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   initialTab,
   initialMonitor = 0,
   pairingCode,
+  backgroundOnly = false,
+  onSwitchToDesktop,
   onExit,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -146,7 +152,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [curtain, setCurtain] = useState<boolean>(false);
   const [clipboardSync, setClipboardSync] = useState<boolean>(true);
   const [recording, setRecording] = useState<boolean>(false);
-  const [drawerOpen, setDrawerOpen] = useState<boolean>(Boolean(initialTab));
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(Boolean(initialTab) || backgroundOnly);
   const [drawerTab, setDrawerTab] = useState<'info' | 'files' | 'terminal' | 'tools' | 'chat'>(
     initialTab || 'info'
   );
@@ -229,19 +235,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           setGrantedCaps(caps);
           if (mons.length > 0) setMonitors(mons);
           setStatus('connected');
-          const preset = QUALITY_PRESETS[quality];
-          sess.sendPayload(ChannelId.Control, {
-            kind: 'stream_config',
-            monitor_id: initialMonitor,
-            fps: preset.fps,
-            quality: preset.quality,
-            scale: preset.scale,
-            paused: false,
-            lossless_sharpen: preset.lossless_sharpen,
-            native_res: preset.native_res,
-            prefer_hw_h264: quality === 'video_60' && isWebCodecsH264Supported(),
-            audio_enabled: false,
-          });
+          if (!backgroundOnly && caps.view_screen) {
+            const preset = QUALITY_PRESETS[quality];
+            sess.sendPayload(ChannelId.Control, {
+              kind: 'stream_config',
+              monitor_id: initialMonitor,
+              fps: preset.fps,
+              quality: preset.quality,
+              scale: preset.scale,
+              paused: false,
+              lossless_sharpen: preset.lossless_sharpen,
+              native_res: preset.native_res,
+              prefer_hw_h264: quality === 'video_60' && isWebCodecsH264Supported(),
+              audio_enabled: false,
+            });
+          }
           if (caps.file_transfer) {
             sess.sendPayload(ChannelId.Files, {
               kind: 'file_list_req',
@@ -264,7 +272,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           setErrorMsg(msg);
         },
       },
-      pairingCode
+      pairingCode,
+      backgroundOnly ? BACKSTAGE_CAPABILITIES : FULL_CAPABILITIES
     );
     sessionRef.current = sess;
     sess.connect();
@@ -725,7 +734,46 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   return (
     <div className="fixed inset-0 z-40 bg-[#080B10] flex flex-col overflow-hidden select-none">
-      {/* Top-Center Floating Translucent Pill HUD */}
+      {/* Top Bar: Background Backstage Header OR Floating Remote Desktop Pill */}
+      {backgroundOnly ? (
+        <header className="h-14 px-4 bg-[#11151E] border-b border-[#1F2937] flex items-center justify-between gap-3 shrink-0 z-30">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold shrink-0">
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>{device.name}</span>
+            </div>
+            <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-zinc-300 hidden sm:inline">
+              Background Mode • 0 Video Bandwidth
+            </span>
+            <span className="text-[11px] font-mono text-slate-400 tabular-nums w-[48px]">
+              {status === 'connected' ? `${latencyMs} ms` : '…'}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onSwitchToDesktop && (
+              <button
+                onClick={() => {
+                  sessionRef.current?.close('switch_to_desktop');
+                  onSwitchToDesktop();
+                }}
+                className="px-3 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 transition"
+              >
+                <Monitor className="w-3.5 h-3.5" />
+                Open Remote Desktop
+              </button>
+            )}
+            <button
+              onClick={() => {
+                sessionRef.current?.close('user_disconnect');
+                onExit();
+              }}
+              className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-100 text-xs font-medium transition"
+            >
+              Close
+            </button>
+          </div>
+        </header>
+      ) : (
       <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 w-max max-w-[96vw]">
         <div className="flex flex-nowrap items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-[#131822]/95 backdrop-blur-md border border-[#1F2937] shadow-2xl overflow-x-auto">
           <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold shrink-0 whitespace-nowrap">
@@ -925,9 +973,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </button>
         </div>
       </div>
+      )}
 
-      {/* Main Content Area: Remote Desktop Canvas + Collapsible Glass Drawer */}
+      {/* Main Content Area: Remote Desktop Canvas + Collapsible Glass Drawer (or Full-Width Backstage) */}
       <div className="flex-1 flex min-h-0 relative">
+        {!backgroundOnly && (
         <div
           className={`flex-1 flex bg-[#06080D] relative p-2 pt-16 ${
             pixelMode === 'native'
@@ -990,10 +1040,34 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <span>Zero-Trust E2EE • Relay-Blind Session</span>
           </div>
         </div>
+        )}
 
-        {/* Right-Edge Collapsible Glass Drawer */}
-        {drawerOpen && (
-          <aside className="w-80 max-w-[90vw] bg-[#131822] border-l border-[#1F2937] flex flex-col pt-14 z-20">
+        {/* Right-Edge Collapsible Glass Drawer OR Full-Width Background Backstage Workspace */}
+        {(drawerOpen || backgroundOnly) && (
+          <aside
+            className={
+              backgroundOnly
+                ? 'flex-1 w-full max-w-5xl mx-auto bg-[#0D1119] border-x border-[#1F2937] flex flex-col z-20 select-text'
+                : 'w-80 max-w-[90vw] bg-[#131822] border-l border-[#1F2937] flex flex-col pt-14 z-20'
+            }
+          >
+            {backgroundOnly && status === 'connecting' && (
+              <div className="px-4 py-2 bg-cyan-500/10 border-b border-cyan-500/20 text-xs text-cyan-200 flex items-center gap-2">
+                <div className="w-3 h-3 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
+                Establishing encrypted background channel (no screen capture)…
+              </div>
+            )}
+            {backgroundOnly && status === 'error' && (
+              <div className="px-4 py-2 bg-red-500/10 border-b border-red-500/20 text-xs text-red-300 flex items-center justify-between gap-2">
+                <span>{errorMsg || 'Background session closed'}</span>
+                <button
+                  onClick={onExit}
+                  className="px-2.5 py-1 rounded bg-red-600 text-white text-[11px] font-medium"
+                >
+                  Back to Devices
+                </button>
+              </div>
+            )}
             <div className="grid grid-cols-5 gap-1 p-2 border-b border-zinc-800">
               {(
                 [

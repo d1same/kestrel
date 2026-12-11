@@ -90,6 +90,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat';
     initialMonitor?: number;
     pairingCode?: string;
+    backgroundOnly?: boolean;
   } | null>(null);
 
   const [editingMeta, setEditingMeta] = useState<{
@@ -210,7 +211,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const startConnect = (
     device: DeviceSummary,
-    initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat'
+    initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat',
+    backgroundOnly = false
   ) => {
     if (!device.online) {
       showToast(`${device.name} is offline. Use Wake-on-LAN if it is on your LAN.`);
@@ -220,7 +222,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       setPairingInput('');
       setPairingPrompt({ device, initialTab });
     } else {
-      setActiveSession({ device, initialTab });
+      setActiveSession({ device, initialTab, backgroundOnly });
     }
   };
 
@@ -655,23 +657,25 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 Connect
                               </button>
                               <button
-                                onClick={() => startConnect(d, 'info')}
+                                onClick={() => startConnect(d, 'info', true)}
                                 className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1"
-                                title="Hardware Specs, Serial Number, Disks & Processes"
+                                title="Background System Info — Hardware, Serial Number, Disks & Processes (No Screen Stream)"
                               >
                                 <Cpu className="w-3.5 h-3.5" />
                                 Info
                               </button>
                               <button
-                                onClick={() => startConnect(d, 'terminal')}
+                                onClick={() => startConnect(d, 'terminal', true)}
                                 className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1"
+                                title="Background PowerShell / Bash Terminal (No Screen Stream)"
                               >
                                 <Terminal className="w-3.5 h-3.5" />
                                 Shell
                               </button>
                               <button
-                                onClick={() => startConnect(d, 'files')}
+                                onClick={() => startConnect(d, 'files', true)}
                                 className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1"
+                                title="Background Encrypted File Transfer (No Screen Stream)"
                               >
                                 <FolderOpen className="w-3.5 h-3.5" />
                                 Files
@@ -1101,11 +1105,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
       {activeSession && (
         <RemoteSessionView
+          key={`${activeSession.device.device_id}-${activeSession.backgroundOnly ? 'bg' : 'desktop'}`}
           device={activeSession.device}
           username={username}
           initialTab={activeSession.initialTab}
           initialMonitor={activeSession.initialMonitor}
           pairingCode={activeSession.pairingCode}
+          backgroundOnly={activeSession.backgroundOnly}
+          onSwitchToDesktop={() =>
+            setActiveSession((prev) =>
+              prev ? { ...prev, backgroundOnly: false } : null
+            )
+          }
           onExit={() => {
             setActiveSession(null);
             refreshDevices(false);
