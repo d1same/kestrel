@@ -247,8 +247,13 @@ impl H264StreamEncoder {
         self.stdin.flush()?;
 
         let mut out = Vec::new();
-        while let Ok(unit) = self.au_rx.try_recv() {
+        // Briefly wait up to 6ms for the zero-latency encoder to emit the frame we just pushed,
+        // avoiding a 1-frame pipeline stall and preventing redundant JPEG fallback encodes.
+        if let Ok(unit) = self.au_rx.recv_timeout(std::time::Duration::from_millis(6)) {
             out.push(unit);
+            while let Ok(more) = self.au_rx.try_recv() {
+                out.push(more);
+            }
         }
         Ok(out)
     }

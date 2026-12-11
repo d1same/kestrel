@@ -24,7 +24,7 @@ use kestrel_proto::{
 use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{Networks, System};
@@ -476,6 +476,8 @@ async fn run_connection_once(
     let (ws_stream, _) = connect_async(&config.server_ws_url).await?;
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<AgentOutbound>();
+    let pending_video = Arc::new(AtomicUsize::new(0));
+    let writer_pending_video = Arc::clone(&pending_video);
 
     let mut writer = tokio::spawn(async move {
         while let Some(out) = out_rx.recv().await {
@@ -484,7 +486,22 @@ async fn run_connection_once(
                     Ok(text) => ws_tx.send(Message::Text(text.into())).await,
                     Err(_) => continue,
                 },
-                AgentOutbound::Binary(bin) => ws_tx.send(Message::Binary(bin.into())).await,
+                AgentOutbound::Binary(bin) => {
+                    let r = ws_tx.send(Message::Binary(bin.into())).await;
+                    let mut cur = writer_pending_video.load(Ordering::SeqCst);
+                    while cur > 0 {
+                        match writer_pending_video.compare_exchange_weak(
+                            cur,
+                            cur - 1,
+                            Ordering::SeqCst,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                    r
+                }
                 AgentOutbound::Ping(data) => ws_tx.send(Message::Ping(data.into())).await,
                 AgentOutbound::Pong(data) => ws_tx.send(Message::Pong(data.into())).await,
             };
@@ -516,7 +533,7 @@ async fn run_connection_once(
         signature_b64,
     }));
 
-    let mut sys = System::new_all();
+    let sys = Arc::new(Mutex::new(System::new_all()));
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(8));
     let mut keepalive_tick = tokio::time::interval(Duration::from_secs(15));
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -606,16 +623,26 @@ async fn run_connection_once(
             _ = heartbeat_tick.tick() => {
                 heartbeat_count += 1;
                 let live_caps = *control.capabilities.lock().unwrap();
-                // Never leak unencrypted desktop previews when QuickOneTime or view_screen is revoked
-                let include_preview = live_caps.view_screen
+                // Skip preview thumbnails during active remote sessions so heartbeats never contend with
+                // CAPTURE_LOCK, and offload telemetry collection off the WebSocket input/control loop!
+                let include_preview = sessions.is_empty()
+                    && live_caps.view_screen
                     && config.access_mode == AccessMode::Permanent
                     && (heartbeat_count == 1 || heartbeat_count % 3 == 0);
-                let telemetry = collect_telemetry(&mut sys, include_preview);
-                let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
-                    device_id: device_id.clone(),
-                    telemetry,
-                    capabilities: live_caps,
-                }));
+                let sys_bg = Arc::clone(&sys);
+                let out_bg = out_tx.clone();
+                let dev_id_bg = device_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let telemetry = {
+                        let mut guard = sys_bg.lock().unwrap();
+                        collect_telemetry(&mut guard, include_preview)
+                    };
+                    let _ = out_bg.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
+                        device_id: dev_id_bg,
+                        telemetry,
+                        capabilities: live_caps,
+                    }));
+                });
             }
 
             maybe_frame = ws_rx.next() => {
@@ -646,12 +673,20 @@ async fn run_connection_once(
                         let live_caps = *control.capabilities.lock().unwrap();
                         let include_preview =
                             live_caps.view_screen && config.access_mode == AccessMode::Permanent;
-                        let telemetry = collect_telemetry(&mut sys, include_preview);
-                        let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
-                            device_id: device_id.clone(),
-                            telemetry,
-                            capabilities: live_caps,
-                        }));
+                        let sys_bg = Arc::clone(&sys);
+                        let out_bg = out_tx.clone();
+                        let dev_id_bg = device_id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let telemetry = {
+                                let mut guard = sys_bg.lock().unwrap();
+                                collect_telemetry(&mut guard, include_preview)
+                            };
+                            let _ = out_bg.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
+                                device_id: dev_id_bg,
+                                telemetry,
+                                capabilities: live_caps,
+                            }));
+                        });
                     }
 
                     SignalMessage::WakeOnLan { mac_address } => {
@@ -750,6 +785,7 @@ async fn run_connection_once(
                                 Arc::clone(&stream_cfg),
                                 Arc::clone(&granted_arc),
                                 Arc::clone(&control.capabilities),
+                                Arc::clone(&pending_video),
                                 out_tx.clone(),
                                 stop_rx.clone(),
                             );
@@ -983,20 +1019,23 @@ fn spawn_clipboard_watcher(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_video_streamer(
     session_id: String,
     cipher: Arc<Mutex<SessionCipher>>,
     stream_cfg: Arc<Mutex<StreamSettings>>,
     granted_caps: Arc<Mutex<Capabilities>>,
     live_host_caps: Arc<Mutex<Capabilities>>,
+    pending_video: Arc<AtomicUsize>,
     out_tx: mpsc::UnboundedSender<AgentOutbound>,
     stop_rx: watch::Receiver<bool>,
 ) {
     std::thread::spawn(move || {
         let mut frame_id = 0u64;
-        let mut last_hash: Option<[u8; 32]> = None;
+        let mut last_hash: Option<u64> = None;
         let mut last_change_at = Instant::now();
         let mut sharpened_current = false;
+        let mut motion_streak: u32 = 0;
         let hw_candidates = video_hw::detect_hw_encoders();
         let mut hw_candidate_idx: usize = 0;
         let mut hw_enc: Option<video_hw::H264StreamEncoder> = None;
@@ -1020,6 +1059,12 @@ fn spawn_video_streamer(
                 continue;
             }
 
+            // Real-time backpressure: never pile up stale frames when TCP/relay is busy!
+            if pending_video.load(Ordering::Relaxed) >= 2 {
+                std::thread::sleep(Duration::from_millis(8));
+                continue;
+            }
+
             let max_w = if cfg.native_res { None } else { Some(1920) };
             let t0 = Instant::now();
             match capture::capture_monitor_raw(cfg.monitor_id, cfg.scale, max_w) {
@@ -1036,6 +1081,7 @@ fn spawn_video_streamer(
                         last_hash = Some(raw.hash);
                         last_change_at = Instant::now();
                         sharpened_current = false;
+                        motion_streak = motion_streak.saturating_add(1);
 
                         let mut sent_h264 = false;
                         if cfg.prefer_hw_h264 {
@@ -1078,6 +1124,7 @@ fn spawn_video_streamer(
                                                     frame_id += 1;
                                                     let capture_ms =
                                                         t0.elapsed().as_millis().min(65535) as u16;
+                                                    pending_video.fetch_add(1, Ordering::SeqCst);
                                                     send_binary_video_frame(
                                                         &session_id,
                                                         frame_id,
@@ -1109,9 +1156,42 @@ fn spawn_video_streamer(
                         }
 
                         if !sent_h264 {
+                            // Adaptive motion quality: step JPEG quality down slightly while dragging/scrolling
+                            // for 2x smaller/faster packets, then snap back full-crisp when motion settles.
+                            let effective_q = if motion_streak >= 3 && cfg.quality > 62 {
+                                (cfg.quality - 12).max(58)
+                            } else {
+                                cfg.quality
+                            };
+                            if let Ok(encoded) = capture::encode_jpeg(&raw, effective_q) {
+                                frame_id += 1;
+                                let capture_ms = t0.elapsed().as_millis().min(65535) as u16;
+                                pending_video.fetch_add(1, Ordering::SeqCst);
+                                send_binary_video_frame(
+                                    &session_id,
+                                    frame_id,
+                                    cfg.monitor_id,
+                                    encoded.width,
+                                    encoded.height,
+                                    encoded.codec_byte,
+                                    &encoded.bytes,
+                                    true,
+                                    false,
+                                    capture_ms,
+                                    &cipher,
+                                    &out_tx,
+                                );
+                            }
+                        }
+                    } else if motion_streak > 0 {
+                        // Motion just paused -> reset streak and send crisp full-quality frame if we stepped down
+                        let was_fast_motion = motion_streak >= 3 && cfg.quality > 62 && !cfg.prefer_hw_h264;
+                        motion_streak = 0;
+                        if was_fast_motion && pending_video.load(Ordering::Relaxed) == 0 {
                             if let Ok(encoded) = capture::encode_jpeg(&raw, cfg.quality) {
                                 frame_id += 1;
                                 let capture_ms = t0.elapsed().as_millis().min(65535) as u16;
+                                pending_video.fetch_add(1, Ordering::SeqCst);
                                 send_binary_video_frame(
                                     &session_id,
                                     frame_id,
@@ -1130,13 +1210,15 @@ fn spawn_video_streamer(
                         }
                     } else if cfg.lossless_sharpen
                         && !sharpened_current
-                        && last_change_at.elapsed() >= Duration::from_millis(220)
+                        && last_change_at.elapsed() >= Duration::from_millis(650)
+                        && pending_video.load(Ordering::Relaxed) == 0
                     {
-                        // Motion stopped -> send ONE 100% pixel-exact lossless 4:4:4 PNG frame for photo/video grading!
+                        // Motion settled -> send ONE pixel-exact lossless 4:4:4 PNG frame for photo/video grading
                         sharpened_current = true;
                         if let Ok(encoded) = capture::encode_png_lossless(&raw) {
                             frame_id += 1;
                             let capture_ms = t0.elapsed().as_millis().min(65535) as u16;
+                            pending_video.fetch_add(1, Ordering::SeqCst);
                             send_binary_video_frame(
                                 &session_id,
                                 frame_id,

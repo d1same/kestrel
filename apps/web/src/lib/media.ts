@@ -7,9 +7,37 @@ export function isWebCodecsH264Supported(): boolean {
   return typeof window !== 'undefined' && 'VideoDecoder' in window && 'EncodedVideoChunk' in window;
 }
 
+function hex2(n: number): string {
+  return (n & 0xff).toString(16).toUpperCase().padStart(2, '0');
+}
+
+/**
+ * Parse exact `avc1.PPCCLL` codec string from an Annex-B SPS NAL unit (type 7).
+ * Prevents Chromium WebCodecs from rejecting 1080p/1440p/4K H.264 streams due to a
+ * hardcoded Level 3.1 (`avc1.42E01F`) ceiling.
+ */
+function parseH264CodecFromAnnexB(bytes: Uint8Array): string {
+  for (let i = 0; i + 7 < bytes.length; i++) {
+    let hdr = -1;
+    if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 0 && bytes[i + 3] === 1) {
+      hdr = i + 4;
+    } else if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1) {
+      hdr = i + 3;
+    }
+    if (hdr !== -1 && hdr + 3 < bytes.length && (bytes[hdr] & 0x1f) === 7) {
+      const profile = bytes[hdr + 1];
+      const constraints = bytes[hdr + 2];
+      const level = bytes[hdr + 3];
+      return `avc1.${hex2(profile)}${hex2(constraints)}${hex2(level)}`;
+    }
+  }
+  return 'avc1.42E033';
+}
+
 export class WebCodecsH264Player {
   private decoder: VideoDecoder | null = null;
   private configured = false;
+  private configuredCodec = '';
   private timestampUs = 0;
 
   constructor(private readonly onFrame: (frame: VideoFrame) => void) {}
@@ -19,26 +47,48 @@ export class WebCodecsH264Player {
 
     if (!this.decoder || this.decoder.state === 'closed') {
       this.configured = false;
+      this.configuredCodec = '';
       this.decoder = new VideoDecoder({
         output: (frame) => this.onFrame(frame),
         error: () => {
           this.configured = false;
+          this.configuredCodec = '';
         },
       });
     }
 
-    if (!this.configured) {
-      if (!isKeyframe) return false; // Wait for IDR + SPS/PPS
-      try {
-        this.decoder.configure({
-          codec: 'avc1.42E01F',
-          optimizeForLatency: true,
-          hardwareAcceleration: 'prefer-hardware',
-        });
-        this.configured = true;
-      } catch {
-        return false;
+    if (isKeyframe) {
+      const codec = parseH264CodecFromAnnexB(bytes);
+      if (!this.configured || codec !== this.configuredCodec) {
+        try {
+          this.decoder.configure({
+            codec,
+            optimizeForLatency: true,
+            hardwareAcceleration: 'prefer-hardware',
+          });
+          this.configured = true;
+          this.configuredCodec = codec;
+        } catch {
+          try {
+            this.decoder.configure({
+              codec,
+              optimizeForLatency: true,
+              hardwareAcceleration: 'no-preference',
+            });
+            this.configured = true;
+            this.configuredCodec = codec;
+          } catch {
+            return false;
+          }
+        }
       }
+    } else if (!this.configured) {
+      return false; // Wait for IDR + SPS/PPS
+    }
+
+    // Drop stale delta frames if decoder backlog builds up so latency stays interactive
+    if (!isKeyframe && this.decoder.decodeQueueSize > 3) {
+      return true;
     }
 
     try {
@@ -51,6 +101,7 @@ export class WebCodecsH264Player {
       this.decoder.decode(chunk);
       return true;
     } catch {
+      this.configured = false;
       return false;
     }
   }
@@ -63,6 +114,7 @@ export class WebCodecsH264Player {
     }
     this.decoder = null;
     this.configured = false;
+    this.configuredCodec = '';
   }
 }
 

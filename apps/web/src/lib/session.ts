@@ -31,6 +31,7 @@ export class E2eeRemoteSession {
   private cipher: BrowserSessionCipher | null = null;
   private pingTimer: number | null = null;
   private pingSentAt = 0;
+  private lastVideoFrameId = 0;
 
   constructor(
     private readonly device: DeviceSummary,
@@ -75,9 +76,10 @@ export class E2eeRemoteSession {
 
     ws.onmessage = (ev) => {
       try {
-        // Fast-path: Raw Binary E2EE Video Frame (zero Base64, zero JSON overhead!)
+        // Fast-path: Raw Binary E2EE Video/Audio Frame (hardware WebCrypto AES-256-GCM, zero Base64, zero JSON!)
         if (ev.data instanceof ArrayBuffer) {
-          if (!this.cipher) return;
+          const cipher = this.cipher;
+          if (!cipher) return;
           const buf = new Uint8Array(ev.data);
           if (buf.length < 13 || buf[0] !== 0x4b) return;
           const sidLen = buf[1];
@@ -87,53 +89,62 @@ export class E2eeRemoteSession {
           const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
           const seq = Number(view.getBigUint64(3 + sidLen, false));
           const ciphertext = buf.subarray(hdrEnd);
-          const pt = this.cipher.decryptBytes(channel, seq, ciphertext);
-          if (channel === ChannelId.Video && pt.length > 24) {
-            const pv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
-            const frameId = Number(pv.getBigUint64(0, false));
-            const monitorId = pv.getUint32(8, false);
-            const width = pv.getUint32(12, false);
-            const height = pv.getUint32(16, false);
-            const codecByte = pt[20];
-            const flags = pt[21];
-            const captureMs = pv.getUint16(22, false);
-            const rawSlice = new Uint8Array(new ArrayBuffer(pt.length - 24));
-            rawSlice.set(pt.subarray(24));
-            const codec =
-              codecByte === 1
-                ? 'png_lossless'
-                : codecByte === 2
-                  ? 'webp'
-                  : codecByte === 3
-                    ? 'h264'
-                    : codecByte === 4
-                      ? 'av1'
-                      : 'jpeg';
-            this.callbacks.onPayload(channel, {
-              kind: 'video_frame',
-              frame_id: frameId,
-              monitor_id: monitorId,
-              width,
-              height,
-              codec,
-              is_keyframe: (flags & 1) !== 0,
-              is_lossless_sharpen: (flags & 2) !== 0,
-              raw_bytes: rawSlice,
-              capture_ms: captureMs,
+          cipher
+            .decryptBytesAsync(channel, seq, ciphertext)
+            .then((pt) => {
+              if (this.cipher !== cipher) return;
+              if (channel === ChannelId.Video && pt.length > 24) {
+                const pv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+                const frameId = Number(pv.getBigUint64(0, false));
+                if (frameId <= this.lastVideoFrameId) return;
+                this.lastVideoFrameId = frameId;
+                const monitorId = pv.getUint32(8, false);
+                const width = pv.getUint32(12, false);
+                const height = pv.getUint32(16, false);
+                const codecByte = pt[20];
+                const flags = pt[21];
+                const captureMs = pv.getUint16(22, false);
+                const rawSlice = pt.subarray(24);
+                const codec =
+                  codecByte === 1
+                    ? 'png_lossless'
+                    : codecByte === 2
+                      ? 'webp'
+                      : codecByte === 3
+                        ? 'h264'
+                        : codecByte === 4
+                          ? 'av1'
+                          : 'jpeg';
+                this.callbacks.onPayload(channel, {
+                  kind: 'video_frame',
+                  frame_id: frameId,
+                  monitor_id: monitorId,
+                  width,
+                  height,
+                  codec,
+                  is_keyframe: (flags & 1) !== 0,
+                  is_lossless_sharpen: (flags & 2) !== 0,
+                  raw_bytes: rawSlice,
+                  capture_ms: captureMs,
+                });
+              } else if (channel === ChannelId.Audio && pt.length > 6) {
+                const pv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+                const sampleRate = pv.getUint32(0, false);
+                const channels = pt[4];
+                const pcmSlice = pt.subarray(6);
+                this.callbacks.onPayload(channel, {
+                  kind: 'audio_pcm',
+                  sample_rate: sampleRate,
+                  channels,
+                  pcm_bytes: pcmSlice,
+                });
+              }
+            })
+            .catch((e) => {
+              if (this.cipher === cipher) {
+                this.callbacks.onError(e instanceof Error ? e.message : 'E2EE decryption error');
+              }
             });
-          } else if (channel === ChannelId.Audio && pt.length > 6) {
-            const pv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
-            const sampleRate = pv.getUint32(0, false);
-            const channels = pt[4];
-            const pcmSlice = new Uint8Array(new ArrayBuffer(pt.length - 6));
-            pcmSlice.set(pt.subarray(6));
-            this.callbacks.onPayload(channel, {
-              kind: 'audio_pcm',
-              sample_rate: sampleRate,
-              channels,
-              pcm_bytes: pcmSlice,
-            });
-          }
           return;
         }
 
@@ -242,6 +253,10 @@ export class E2eeRemoteSession {
     ws.onclose = () => {
       this.cleanup();
     };
+  }
+
+  get bufferedAmount(): number {
+    return this.ws?.bufferedAmount ?? 0;
   }
 
   sendPayload(channel: number, payload: E2eePayload): void {

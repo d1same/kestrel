@@ -77,13 +77,23 @@ interface RemoteSessionViewProps {
 }
 
 const QUALITY_PRESETS = {
+  smooth: {
+    label: 'Smooth Auto (Recommended)',
+    fps: 30,
+    quality: 74,
+    scale: 1.0,
+    lossless_sharpen: true,
+    native_res: false,
+    prefer_hw_h264: true,
+  },
   studio_lossless: {
     label: 'Studio 4:4:4 Lossless',
     fps: 24,
-    quality: 92,
+    quality: 90,
     scale: 1.0,
     lossless_sharpen: true,
     native_res: true,
+    prefer_hw_h264: false,
   },
   video_60: {
     label: '60 FPS Video Edit',
@@ -92,30 +102,34 @@ const QUALITY_PRESETS = {
     scale: 1.0,
     lossless_sharpen: true,
     native_res: true,
+    prefer_hw_h264: true,
   },
   crisp_4k: {
     label: 'Crisp Native',
-    fps: 18,
-    quality: 88,
+    fps: 24,
+    quality: 84,
     scale: 1.0,
     lossless_sharpen: true,
     native_res: true,
+    prefer_hw_h264: false,
   },
   balanced: {
     label: 'Balanced',
     fps: 24,
-    quality: 74,
+    quality: 70,
     scale: 0.85,
-    lossless_sharpen: true,
+    lossless_sharpen: false,
     native_res: false,
+    prefer_hw_h264: true,
   },
   low: {
     label: 'Low Bandwidth',
-    fps: 10,
+    fps: 12,
     quality: 48,
     scale: 0.55,
     lossless_sharpen: false,
     native_res: false,
+    prefer_hw_h264: false,
   },
 } as const;
 
@@ -152,7 +166,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [grantedCaps, setGrantedCaps] = useState<Capabilities>(device.capabilities);
   const [monitors, setMonitors] = useState<MonitorInfo[]>(device.telemetry?.monitors || []);
   const [monitorIdx, setMonitorIdx] = useState<number>(initialMonitor);
-  const [quality, setQuality] = useState<QualityKey>('studio_lossless');
+  const [quality, setQuality] = useState<QualityKey>('smooth');
   const [fps, setFps] = useState<number>(0);
   const [bitrateKbps, setBitrateKbps] = useState<number>(0);
   const [latencyMs, setLatencyMs] = useState<number>(device.latency_ms ?? 12);
@@ -217,11 +231,22 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [chatMessages, setChatMessages] = useState<Array<{ sender: string; text: string }>>([]);
   const [chatInput, setChatInput] = useState<string>('');
 
-  // Mobile trackpad cursor state
+  // Mobile trackpad cursor & zero-jank frame/input coalescing refs
   const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const lastTouchRef = useRef<{ x: number; y: number } | null>(null);
   const frameCounterRef = useRef<number>(0);
   const bytesCounterRef = useRef<number>(0);
+  const frameSizeRef = useRef<{ w: number; h: number }>({ w: 1920, h: 1080 });
+  const isLosslessRef = useRef<boolean>(false);
+  const activeCodecRef = useRef<string>('4:4:4');
+  const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const decodingRef = useRef<boolean>(false);
+  const pendingImageFrameRef = useRef<{ bytes: Uint8Array<ArrayBuffer>; mime: string } | null>(
+    null
+  );
+  const pendingMouseRef = useRef<{ x: number; y: number } | null>(null);
+  const lastMouseSendRef = useRef<number>(0);
+  const mouseTimerRef = useRef<number | null>(null);
 
   // Track live viewport dimensions cleanly for exact aspect-ratio Fit & 1:1 Auto-Pan math
   useEffect(() => {
@@ -307,9 +332,13 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [monitors.length, quality, backgroundOnly, grantedCaps.clipboard, status]);
 
-  // Stop speech recognition cleanly on unmount
+  // Stop speech recognition & mouse throttle timer cleanly on unmount
   useEffect(() => {
     return () => {
+      if (mouseTimerRef.current !== null) {
+        window.clearTimeout(mouseTimerRef.current);
+        mouseTimerRef.current = null;
+      }
       try {
         speechRecRef.current?.stop();
       } catch {
@@ -327,7 +356,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           canvas.width = vframe.displayWidth;
           canvas.height = vframe.displayHeight;
         }
-        const ctx = canvas.getContext('2d');
+        const ctx =
+          canvasCtxRef.current ||
+          (canvasCtxRef.current = canvas.getContext('2d', {
+            alpha: false,
+            desynchronized: true,
+          }));
         ctx?.drawImage(vframe, 0, 0);
       }
       vframe.close();
@@ -354,8 +388,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               scale: preset.scale,
               paused: false,
               lossless_sharpen: preset.lossless_sharpen,
-              native_res: preset.native_res,
-              prefer_hw_h264: quality === 'video_60' && isWebCodecsH264Supported(),
+              native_res: preset.native_res || pixelMode !== 'fit',
+              prefer_hw_h264: preset.prefer_hw_h264 && isWebCodecsH264Supported(),
               audio_enabled: false,
             });
           }
@@ -461,44 +495,83 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
   }, [drawerOpen, drawerTab, status, grantedCaps.shell]);
 
+  const drainImageDecoder = () => {
+    if (decodingRef.current) return;
+    const next = pendingImageFrameRef.current;
+    if (!next) return;
+    pendingImageFrameRef.current = null;
+    decodingRef.current = true;
+
+    const blob = new Blob([next.bytes], { type: next.mime });
+    createImageBitmap(blob)
+      .then((bmp) => {
+        const canvas = canvasRef.current;
+        if (canvas) {
+          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+            canvas.width = bmp.width;
+            canvas.height = bmp.height;
+            canvasCtxRef.current = null;
+          }
+          const ctx =
+            canvasCtxRef.current ||
+            (canvasCtxRef.current = canvas.getContext('2d', {
+              alpha: false,
+              desynchronized: true,
+            }));
+          if (ctx) {
+            ctx.drawImage(bmp, 0, 0);
+          }
+        }
+        bmp.close();
+      })
+      .catch(() => {})
+      .finally(() => {
+        decodingRef.current = false;
+        if (pendingImageFrameRef.current) {
+          drainImageDecoder();
+        }
+      });
+  };
+
   const handleIncomingPayload = (payload: E2eePayload) => {
     switch (payload.kind) {
       case 'video_frame': {
         frameCounterRef.current += 1;
-        setFrameSize({ w: payload.width, h: payload.height });
-        setIsLosslessFrame(Boolean(payload.is_lossless_sharpen || payload.codec === 'png_lossless'));
+        if (
+          frameSizeRef.current.w !== payload.width ||
+          frameSizeRef.current.h !== payload.height
+        ) {
+          frameSizeRef.current = { w: payload.width, h: payload.height };
+          setFrameSize({ w: payload.width, h: payload.height });
+        }
+        const nextLossless = Boolean(payload.is_lossless_sharpen || payload.codec === 'png_lossless');
+        if (isLosslessRef.current !== nextLossless) {
+          isLosslessRef.current = nextLossless;
+          setIsLosslessFrame(nextLossless);
+        }
         const bytes =
           payload.raw_bytes ?? (payload.data_b64 ? fromBase64(payload.data_b64) : null);
         if (!bytes) break;
         bytesCounterRef.current += bytes.byteLength;
 
         if (payload.codec === 'h264') {
-          setActiveCodecLabel('H264 HW');
+          if (activeCodecRef.current !== 'H264 HW') {
+            activeCodecRef.current = 'H264 HW';
+            setActiveCodecLabel('H264 HW');
+          }
           h264PlayerRef.current?.decodeAnnexB(bytes, payload.is_keyframe);
           break;
         }
 
-        setActiveCodecLabel(payload.codec === 'png_lossless' ? '4:4:4 LOSSLESS' : 'BIN-E2EE');
+        const nextLabel = payload.codec === 'png_lossless' ? '4:4:4 LOSSLESS' : 'BIN-E2EE';
+        if (activeCodecRef.current !== nextLabel) {
+          activeCodecRef.current = nextLabel;
+          setActiveCodecLabel(nextLabel);
+        }
         const mime = payload.codec === 'png_lossless' ? 'image/png' : 'image/jpeg';
-        const blob = new Blob([bytes], { type: mime });
-        createImageBitmap(blob)
-          .then((bmp) => {
-            const canvas = canvasRef.current;
-            if (!canvas) {
-              bmp.close();
-              return;
-            }
-            if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-              canvas.width = bmp.width;
-              canvas.height = bmp.height;
-            }
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.drawImage(bmp, 0, 0);
-            }
-            bmp.close();
-          })
-          .catch(() => {});
+        // Latest-frame-only slot: drops intermediate frames if decoder is busy (zero queue lag!)
+        pendingImageFrameRef.current = { bytes, mime };
+        drainImageDecoder();
         break;
       }
       case 'audio_pcm': {
@@ -602,7 +675,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     nextMon: number,
     nextQual: QualityKey,
     nextAudio: boolean = audioEnabled,
-    nextMatchLocal: boolean = matchLocalRes
+    nextMatchLocal: boolean = matchLocalRes,
+    nextPixelMode: 'fit' | 'pan' | 'scroll' = pixelMode
   ) => {
     setMonitorIdx(nextMon);
     setQuality(nextQual);
@@ -613,8 +687,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
     const preset = QUALITY_PRESETS[nextQual];
     let effectiveScale: number = preset.scale;
-    let effectiveNative: boolean = preset.native_res;
-    if (nextMatchLocal && nextMon !== 999) {
+    // In 1:1 Pan or 1:1 Scroll mode, always stream true native remote pixels!
+    let effectiveNative: boolean = preset.native_res || nextPixelMode !== 'fit';
+    if (nextMatchLocal && nextPixelMode === 'fit' && nextMon !== 999) {
       const mon = monitors[nextMon];
       const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
       const localPhysicalW = Math.round(viewportSize.w * dpr);
@@ -632,7 +707,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       paused: false,
       lossless_sharpen: preset.lossless_sharpen,
       native_res: effectiveNative,
-      prefer_hw_h264: nextQual === 'video_60' && isWebCodecsH264Supported(),
+      prefer_hw_h264: preset.prefer_hw_h264 && isWebCodecsH264Supported(),
       audio_enabled: nextAudio,
     });
   };
@@ -665,6 +740,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     if (maxY > 2) vp.scrollTop = Math.round(panY * maxY);
   };
 
+  const clearPendingMouseMove = () => {
+    pendingMouseRef.current = null;
+    if (mouseTimerRef.current !== null) {
+      window.clearTimeout(mouseTimerRef.current);
+      mouseTimerRef.current = null;
+    }
+  };
+
   const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const { x, y } = normCoords(e);
     if (laserMode) {
@@ -681,7 +764,31 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       return;
     }
     if (viewOnly || !grantedCaps.input_control) return;
-    sessionRef.current?.sendPayload(ChannelId.Input, { kind: 'mouse_move', x, y });
+    const sess = sessionRef.current;
+    if (!sess) return;
+
+    // Coalesce high-frequency browser pointer events to 60 Hz (16ms) with WebSocket backpressure guard
+    const now = performance.now();
+    const elapsed = now - lastMouseSendRef.current;
+    if (elapsed >= 16 && sess.bufferedAmount < 64_000) {
+      clearPendingMouseMove();
+      lastMouseSendRef.current = now;
+      sess.sendPayload(ChannelId.Input, { kind: 'mouse_move', x, y });
+    } else {
+      pendingMouseRef.current = { x, y };
+      if (mouseTimerRef.current === null) {
+        mouseTimerRef.current = window.setTimeout(() => {
+          mouseTimerRef.current = null;
+          const pt = pendingMouseRef.current;
+          pendingMouseRef.current = null;
+          const s = sessionRef.current;
+          if (pt && s && s.bufferedAmount < 64_000) {
+            lastMouseSendRef.current = performance.now();
+            s.sendPayload(ChannelId.Input, { kind: 'mouse_move', x: pt.x, y: pt.y });
+          }
+        }, Math.max(4, 16 - elapsed));
+      }
+    }
   };
 
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -699,6 +806,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       return;
     }
     if (viewOnly || !grantedCaps.input_control) return;
+    clearPendingMouseMove();
     e.currentTarget.focus();
     sessionRef.current?.sendPayload(ChannelId.Input, {
       kind: 'mouse_button',
@@ -731,6 +839,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   const handleCanvasMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (viewOnly || !grantedCaps.input_control) return;
+    clearPendingMouseMove();
     const { x, y } = normCoords(e);
     sessionRef.current?.sendPayload(ChannelId.Input, {
       kind: 'mouse_button',
@@ -1464,7 +1573,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               </select>
               <div className="grid grid-cols-3 p-0.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-[11px]">
                 <button
-                  onClick={() => setPixelMode('fit')}
+                  onClick={() => {
+                    setPixelMode('fit');
+                    applyStreamSettings(monitorIdx, quality, audioEnabled, matchLocalRes, 'fit');
+                  }}
                   className={`py-1 rounded-md font-medium transition ${
                     pixelMode === 'fit' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
                   }`}
@@ -1475,7 +1587,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 <button
                   onClick={() => {
                     setPixelMode('pan');
-                    if (matchLocalRes) applyStreamSettings(monitorIdx, quality, audioEnabled, false);
+                    applyStreamSettings(monitorIdx, quality, audioEnabled, false, 'pan');
                   }}
                   className={`py-1 rounded-md font-medium transition ${
                     pixelMode === 'pan' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
@@ -1487,7 +1599,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 <button
                   onClick={() => {
                     setPixelMode('scroll');
-                    if (matchLocalRes) applyStreamSettings(monitorIdx, quality, audioEnabled, false);
+                    applyStreamSettings(monitorIdx, quality, audioEnabled, false, 'scroll');
                   }}
                   className={`py-1 rounded-md font-medium transition ${
                     pixelMode === 'scroll' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
