@@ -121,6 +121,33 @@ impl Database {
         Ok(hash)
     }
 
+    pub fn update_user_password(&self, username: &str, new_hash: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE users SET password_hash = ?1 WHERE username = ?2",
+            params![new_hash, username],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let val = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn get_or_create_setting(&self, key: &str, default_val: &str) -> Result<String> {
         let conn = self.conn.lock().unwrap();
         if let Some(val) = conn

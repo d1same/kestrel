@@ -113,8 +113,9 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             }
                         }
                         if !authorized {
+                            let current_enroll = state.current_enroll_token();
                             if let Some(ref tok) = enroll_token {
-                                if tok == &state.enroll_token {
+                                if tok == &current_enroll {
                                     authorized = true;
                                 } else if let Ok(Some(link)) = state.db.get_support_link(tok) {
                                     if let Ok(exp) =

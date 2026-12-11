@@ -1,0 +1,13 @@
+[package]
+name = "kestrel-desktop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tao = "0.33"
+wry = "0.51"
+clap = { version = "4", features = ["derive", "env"] }
+directories = "5"
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

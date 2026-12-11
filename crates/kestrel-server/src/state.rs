@@ -43,13 +43,16 @@ pub struct AppState {
     pub auth: Arc<AuthManager>,
     pub agents: DashMap<String, ConnectedAgent>,
     pub sessions: DashMap<String, ActiveSession>,
-    pub enroll_token: String,
+    pub enroll_token: std::sync::RwLock<String>,
     pub trust_proxy_header: Option<String>,
     pub public_base_url: Option<String>,
     pub bin_dir: std::path::PathBuf,
 }
 
 impl AppState {
+    pub fn current_enroll_token(&self) -> String {
+        self.enroll_token.read().unwrap().clone()
+    }
     pub fn list_device_summaries(&self) -> Vec<DeviceSummary> {
         let mut by_id: std::collections::HashMap<String, DeviceSummary> =
             std::collections::HashMap::new();

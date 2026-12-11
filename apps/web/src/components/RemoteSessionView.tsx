@@ -646,7 +646,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <span>{device.name}</span>
           </div>
 
-          <span className="text-[11px] font-mono text-slate-300 px-1 shrink-0 whitespace-nowrap hidden md:inline">
+          <span className="text-[11px] font-mono text-slate-300 px-1 shrink-0 whitespace-nowrap hidden lg:inline">
             {fps} FPS • {latencyMs} ms • {frameSize.w}×{frameSize.h}
           </span>
 

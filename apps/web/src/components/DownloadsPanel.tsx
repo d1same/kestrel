@@ -1,0 +1,190 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Download,
+  Monitor,
+  Smartphone,
+  Terminal,
+  Copy,
+  Check,
+  ShieldCheck,
+  RefreshCw,
+} from 'lucide-react';
+import { api, getAuthToken } from '../lib/api';
+import { buildAgentWsUrl, buildPublicBaseUrl, copyText, formatBytes } from '../lib/clipboard';
+import { DownloadArtifact } from '../lib/types';
+
+interface DownloadsPanelProps {
+  publicUrl?: string | null;
+  enrollToken: string | null;
+  onToast: (msg: string) => void;
+}
+
+export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
+  publicUrl,
+  enrollToken,
+  onToast,
+}) => {
+  const [artifacts, setArtifacts] = useState<DownloadArtifact[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const load = () => {
+    setLoading(true);
+    api
+      .listDownloads()
+      .then(setArtifacts)
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const baseUrl = buildPublicBaseUrl(publicUrl);
+  const wsUrl = buildAgentWsUrl(publicUrl);
+  const tok = getAuthToken() || '';
+  const winInstallUrl = `/api/downloads/kestrel-install-windows.ps1?token=${encodeURIComponent(tok)}`;
+  const winOneLiner = `irm "${baseUrl}/api/downloads/kestrel-install-windows.ps1?token=${tok}" | iex`;
+  const unixCmd = `kestrel-agent --server "${wsUrl}" --token "${enrollToken || '<ENROLL_TOKEN>'}"`;
+
+  const doCopy = async (id: string, text: string, label: string) => {
+    if (await copyText(text)) {
+      setCopiedId(id);
+      onToast(`${label} copied`);
+      setTimeout(() => setCopiedId(null), 1800);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="text-base font-semibold">Apps & Host Agent Downloads</h1>
+          <p className="text-xs text-[var(--k-text-muted)]">
+            Install native Windows & Android controllers, unattended host agents, or Friends & Family Quick Support.
+          </p>
+        </div>
+        <button
+          onClick={load}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          Rescan /bins
+        </button>
+      </div>
+
+      {/* Quick Install Highlights: Windows + Android */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3">
+          <div className="flex items-center gap-2">
+            <Monitor className="w-4 h-4 text-[var(--k-text-muted)]" />
+            <h2 className="text-sm font-semibold">Windows 1-Click Unattended Agent Setup</h2>
+          </div>
+          <p className="text-xs text-[var(--k-text-muted)]">
+            Downloads <code className="text-[var(--k-text)]">kestrel-agent.exe</code>, registers a startup task for unattended access, and connects outbound over port 443.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <a
+              href={winInstallUrl}
+              className="px-3 py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs inline-flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download .ps1 Installer
+            </a>
+            <button
+              onClick={() => doCopy('win1', winOneLiner, 'PowerShell installer command')}
+              className="px-3 py-1.5 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              {copiedId === 'win1' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+              Copy PowerShell One-Liner
+            </button>
+          </div>
+        </div>
+
+        <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3">
+          <div className="flex items-center gap-2">
+            <Smartphone className="w-4 h-4 text-[var(--k-text-muted)]" />
+            <h2 className="text-sm font-semibold">Android App (PWA or Standalone APK)</h2>
+          </div>
+          <p className="text-xs text-[var(--k-text-muted)]">
+            Open <span className="font-mono text-[var(--k-text)]">{baseUrl}</span> in Android Chrome → <strong>Install app</strong> for instant full-screen PWA (Virtual Trackpad + Quick Keys + QR Approver), or download the standalone <code className="text-[var(--k-text)]">.apk</code> below once placed in <code className="text-[var(--k-text)]">/bins</code>.
+          </p>
+          <div className="flex items-center gap-2 text-[11px] text-emerald-500">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Zero Google Play tracking • Connects directly over Pangolin or Tailscale/WireGuard VPN</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Binary Artifact Catalog from /bins */}
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+        {artifacts.map((a) => (
+          <div
+            key={a.id}
+            className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] flex flex-col justify-between gap-3"
+          >
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)]">
+                  {a.platform}
+                </span>
+                <span
+                  className={`text-[11px] font-medium ${
+                    a.available ? 'text-emerald-500' : 'text-[var(--k-text-subtle)]'
+                  }`}
+                >
+                  {a.available ? formatBytes(a.size_bytes) : 'Not in /bins'}
+                </span>
+              </div>
+              <h3 className="text-sm font-semibold">{a.label}</h3>
+              <p className="text-xs text-[var(--k-text-muted)] leading-relaxed">{a.description}</p>
+              {a.sha256 && (
+                <div
+                  className="font-mono text-[10px] text-[var(--k-text-subtle)] truncate pt-1"
+                  title={`SHA-256: ${a.sha256}`}
+                >
+                  SHA256: {a.sha256.slice(0, 20)}...
+                </div>
+              )}
+            </div>
+
+            {a.available ? (
+              <a
+                href={a.download_url}
+                className="w-full py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center justify-center gap-1.5 transition"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download {a.filename}
+              </a>
+            ) : (
+              <div className="w-full py-2 px-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-[11px] text-[var(--k-text-subtle)] text-center font-mono">
+                Drop {a.filename} into /bins
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {/* macOS / Linux CLI command */}
+      <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-2">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold flex items-center gap-1.5">
+            <Terminal className="w-3.5 h-3.5 text-[var(--k-text-muted)]" />
+            macOS / Linux Host Enrollment Command
+          </span>
+          <button
+            onClick={() => doCopy('unix', unixCmd, 'Enrollment command')}
+            className="text-xs text-[var(--k-text-muted)] hover:text-[var(--k-text)] inline-flex items-center gap-1"
+          >
+            {copiedId === 'unix' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+            Copy
+          </button>
+        </div>
+        <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-[11px] break-all">
+          {unixCmd}
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -351,7 +351,7 @@ async fn run_connection_once(
     let mut heartbeat_count = 0u64;
 
     let mut sessions: HashMap<String, PeerSession> = HashMap::new();
-    let input_ctrl = Arc::new(Mutex::new(input::InputController::new()));
+    let input_ctrl = input::InputController::new();
     let file_mgr = Arc::new(Mutex::new(files::FileManager::new()));
     let shell_mgr = Arc::new(Mutex::new(shell::ShellManager::new()));
 
@@ -813,7 +813,7 @@ fn handle_e2ee_payload(
     payload: E2eePayload,
     caps: Capabilities,
     sess: &PeerSession,
-    input_ctrl: &Arc<Mutex<input::InputController>>,
+    input_ctrl: &input::InputController,
     file_mgr: &Arc<Mutex<files::FileManager>>,
     shell_mgr: &Arc<Mutex<shell::ShellManager>>,
     out_tx: &mpsc::UnboundedSender<AgentOutbound>,
@@ -864,7 +864,7 @@ fn handle_e2ee_payload(
         }
         E2eePayload::MouseMove { x, y } if caps.input_control => {
             let mon = sess.stream_cfg.lock().unwrap().monitor_id;
-            input_ctrl.lock().unwrap().mouse_move(mon, x, y);
+            input_ctrl.mouse_move(mon, x, y);
         }
         E2eePayload::MouseButton {
             button,
@@ -873,13 +873,10 @@ fn handle_e2ee_payload(
             y,
         } if caps.input_control => {
             let mon = sess.stream_cfg.lock().unwrap().monitor_id;
-            input_ctrl
-                .lock()
-                .unwrap()
-                .mouse_button(mon, button, pressed, x, y);
+            input_ctrl.mouse_button(mon, button, pressed, x, y);
         }
         E2eePayload::MouseWheel { dx, dy } if caps.input_control => {
-            input_ctrl.lock().unwrap().mouse_wheel(dx, dy);
+            input_ctrl.mouse_wheel(dx, dy);
         }
         E2eePayload::KeyEvent {
             code,
@@ -887,13 +884,13 @@ fn handle_e2ee_payload(
             pressed,
             ..
         } if caps.input_control => {
-            input_ctrl.lock().unwrap().key_event(&code, &key, pressed);
+            input_ctrl.key_event(&code, &key, pressed);
         }
         E2eePayload::TextInput { text } if caps.input_control => {
-            input_ctrl.lock().unwrap().text_input(&text);
+            input_ctrl.text_input(&text);
         }
         E2eePayload::SpecialAction { action } if caps.input_control => {
-            input_ctrl.lock().unwrap().special_action(action);
+            input_ctrl.special_action(action);
         }
         E2eePayload::ClipboardSync { text } if caps.clipboard => {
             if let Ok(mut cb) = arboard::Clipboard::new() {

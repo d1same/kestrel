@@ -114,9 +114,41 @@ export interface AuthStatus {
   authenticated: boolean;
   username?: string | null;
   ephemeral: boolean;
+  totp_enabled: boolean;
   pangolin_proxy_detected: boolean;
+  public_url?: string | null;
   enroll_token?: string | null;
   server_version: string;
+}
+
+export interface AuthSessionView {
+  session_id: string;
+  username: string;
+  ephemeral: boolean;
+  ip: string;
+  user_agent: string;
+  created_at: string;
+  expires_at: string;
+  is_current: boolean;
+}
+
+export interface FleetPolicies {
+  default_capabilities: Capabilities;
+  system_inspector_enabled: boolean;
+  require_6digit_for_quick_support: boolean;
+  idle_lock_minutes: number;
+}
+
+export interface DownloadArtifact {
+  id: string;
+  label: string;
+  platform: string;
+  filename: string;
+  description: string;
+  available: boolean;
+  size_bytes?: number | null;
+  sha256?: string | null;
+  download_url: string;
 }
 
 export type E2eePayload =

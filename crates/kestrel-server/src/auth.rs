@@ -5,19 +5,38 @@ use argon2::{
 use chrono::{DateTime, Duration, Utc};
 use dashmap::DashMap;
 use rand::Rng;
+use serde::Serialize;
 
 #[derive(Debug, Clone)]
 pub struct AuthSession {
+    pub session_id: String,
     pub token: String,
     pub username: String,
     pub ephemeral: bool,
+    pub ip: String,
+    pub user_agent: String,
+    pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthSessionView {
+    pub session_id: String,
+    pub username: String,
+    pub ephemeral: bool,
+    pub ip: String,
+    pub user_agent: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub is_current: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct QrLoginChallenge {
     pub challenge_id: String,
     pub poll_secret: String,
+    pub ip: String,
+    pub user_agent: String,
     pub expires_at: DateTime<Utc>,
     pub approved_token: Option<String>,
     pub approved_by: Option<String>,
@@ -59,18 +78,30 @@ impl AuthManager {
         hex::encode(buf)
     }
 
-    pub fn create_session(&self, username: &str, ephemeral: bool) -> AuthSession {
+    pub fn create_session(
+        &self,
+        username: &str,
+        ephemeral: bool,
+        ip: String,
+        user_agent: String,
+    ) -> AuthSession {
         let token = Self::random_token(32);
+        let session_id = format!("sid_{}", Self::random_token(8));
+        let now = Utc::now();
         let ttl = if ephemeral {
             Duration::minutes(30)
         } else {
             Duration::hours(24)
         };
         let session = AuthSession {
+            session_id,
             token: token.clone(),
             username: username.to_string(),
             ephemeral,
-            expires_at: Utc::now() + ttl,
+            ip,
+            user_agent,
+            created_at: now,
+            expires_at: now + ttl,
         };
         self.sessions.insert(token, session.clone());
         session
@@ -90,14 +121,78 @@ impl AuthManager {
         self.sessions.remove(token);
     }
 
+    pub fn list_sessions(&self, username: &str, current_token: Option<&str>) -> Vec<AuthSessionView> {
+        let now = Utc::now();
+        let mut expired_keys = Vec::new();
+        let mut views = Vec::new();
+
+        for entry in self.sessions.iter() {
+            let s = entry.value();
+            if s.expires_at < now {
+                expired_keys.push(entry.key().clone());
+                continue;
+            }
+            if s.username == username {
+                views.push(AuthSessionView {
+                    session_id: s.session_id.clone(),
+                    username: s.username.clone(),
+                    ephemeral: s.ephemeral,
+                    ip: s.ip.clone(),
+                    user_agent: s.user_agent.clone(),
+                    created_at: s.created_at.to_rfc3339(),
+                    expires_at: s.expires_at.to_rfc3339(),
+                    is_current: current_token.map(|t| t == s.token).unwrap_or(false),
+                });
+            }
+        }
+        for k in expired_keys {
+            self.sessions.remove(&k);
+        }
+        views.sort_by(|a, b| b.is_current.cmp(&a.is_current).then_with(|| b.created_at.cmp(&a.created_at)));
+        views
+    }
+
+    pub fn revoke_session_by_id(&self, username: &str, session_id: &str) -> bool {
+        let target = self
+            .sessions
+            .iter()
+            .find(|e| e.value().username == username && e.value().session_id == session_id)
+            .map(|e| e.key().clone());
+        if let Some(tok) = target {
+            self.sessions.remove(&tok);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn revoke_other_sessions(&self, username: &str, keep_token: Option<&str>) -> usize {
+        let keys: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|e| {
+                e.value().username == username
+                    && keep_token.map(|t| t != e.value().token).unwrap_or(true)
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        let count = keys.len();
+        for k in keys {
+            self.sessions.remove(&k);
+        }
+        count
+    }
+
     /// Create a QR-Code login challenge for a public/untrusted computer.
-    pub fn create_qr_challenge(&self) -> QrLoginChallenge {
+    pub fn create_qr_challenge(&self, ip: String, user_agent: String) -> QrLoginChallenge {
         let challenge_id = format!("qr_{}", Self::random_token(12));
         let poll_secret = Self::random_token(16);
         let now = Utc::now();
         let ch = QrLoginChallenge {
             challenge_id: challenge_id.clone(),
             poll_secret,
+            ip,
+            user_agent,
             expires_at: now + Duration::minutes(3),
             approved_token: None,
             approved_by: None,
@@ -120,7 +215,9 @@ impl AuthManager {
         if entry.approved_token.is_some() {
             return Err("QR challenge already approved".into());
         }
-        let ephemeral_sess = self.create_session(approver, true);
+        let ip = entry.ip.clone();
+        let ua = entry.user_agent.clone();
+        let ephemeral_sess = self.create_session(approver, true, ip, ua);
         entry.approved_token = Some(ephemeral_sess.token);
         entry.approved_by = Some(approver.to_string());
         Ok(())

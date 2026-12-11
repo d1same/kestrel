@@ -8,8 +8,30 @@ import { PublicHelpPortal } from './components/PublicHelpPortal';
 export const App: React.FC = () => {
   const [status, setStatus] = useState<AuthStatus | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    try {
+      return localStorage.getItem('kestrel_theme') === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
 
-  // Public Friends & Family invite route: /help/:token
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'light') {
+      root.classList.remove('dark');
+      root.classList.add('light');
+    } else {
+      root.classList.remove('light');
+      root.classList.add('dark');
+    }
+    try {
+      localStorage.setItem('kestrel_theme', theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
   const helpMatch = window.location.pathname.match(/^\/help\/([A-Za-z0-9_-]+)/);
   if (helpMatch) {
     return <PublicHelpPortal token={helpMatch[1]} />;
@@ -31,13 +53,13 @@ export const App: React.FC = () => {
 
   if (err) {
     return (
-      <div className="min-h-screen bg-[#0B0E14] flex items-center justify-center p-4 text-center">
-        <div className="max-w-sm p-6 rounded-2xl bg-[#131822] border border-red-500/30 space-y-3">
+      <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text)] flex items-center justify-center p-4 text-center">
+        <div className="max-w-sm p-6 rounded-xl bg-[var(--k-surface)] border border-red-500/30 space-y-3">
           <div className="text-sm font-semibold text-red-400">Server Unreachable</div>
-          <p className="text-xs text-slate-400">{err}</p>
+          <p className="text-xs text-[var(--k-text-muted)]">{err}</p>
           <button
             onClick={loadStatus}
-            className="px-4 py-2 rounded-xl bg-cyan-400 text-[#0B0E14] text-xs font-semibold"
+            className="px-4 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
           >
             Retry
           </button>
@@ -48,7 +70,7 @@ export const App: React.FC = () => {
 
   if (!status) {
     return (
-      <div className="min-h-screen bg-[#0B0E14] flex items-center justify-center text-xs text-slate-400">
+      <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text-muted)] flex items-center justify-center text-xs">
         Connecting to Kestrel...
       </div>
     );
@@ -58,8 +80,8 @@ export const App: React.FC = () => {
     return (
       <AuthGate
         initialized={status.initialized}
-        pangolinDetected={status.pangolin_proxy_detected}
-        onAuthenticated={(username, ephemeral, enrollToken) => {
+        publicUrl={status.public_url}
+        onAuthenticated={(username, ephemeral, enrollToken, publicUrl) => {
           setStatus({
             ...status,
             initialized: true,
@@ -67,6 +89,7 @@ export const App: React.FC = () => {
             username,
             ephemeral,
             enroll_token: enrollToken ?? status.enroll_token,
+            public_url: publicUrl ?? status.public_url,
           });
         }}
       />
@@ -77,9 +100,15 @@ export const App: React.FC = () => {
     <Dashboard
       username={status.username}
       ephemeral={status.ephemeral}
+      totpEnabled={status.totp_enabled}
       pangolinDetected={status.pangolin_proxy_detected}
+      publicUrl={status.public_url}
       enrollToken={status.enroll_token ?? null}
       serverVersion={status.server_version}
+      theme={theme}
+      onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+      onTotpChange={(enabled) => setStatus((prev) => (prev ? { ...prev, totp_enabled: enabled } : prev))}
+      onEnrollTokenChange={(next) => setStatus((prev) => (prev ? { ...prev, enroll_token: next } : prev))}
       onLogout={() => loadStatus()}
     />
   );

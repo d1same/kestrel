@@ -2,10 +2,11 @@ mod auth;
 mod db;
 mod relay;
 mod state;
+mod totp;
 
 use crate::auth::AuthManager;
 use crate::db::Database;
-use crate::state::AppState;
+use crate::state::{AppState, OutgoingWs};
 use axum::{
     extract::{ConnectInfo, Path, Query, State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
@@ -14,11 +15,12 @@ use axum::{
     Json, Router,
 };
 use chrono::{Duration, Utc};
-use kestrel_proto::SignalMessage;
+use kestrel_proto::{Capabilities, SignalMessage};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::info;
@@ -29,6 +31,25 @@ struct AuthCredentials {
     password: String,
     #[serde(default)]
     ephemeral: bool,
+    #[serde(default)]
+    totp_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
+#[derive(Deserialize)]
+struct TotpEnableReq {
+    secret: String,
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct TotpDisableReq {
+    password: String,
 }
 
 #[derive(Serialize)]
@@ -37,7 +58,9 @@ struct AuthStatusResp {
     authenticated: bool,
     username: Option<String>,
     ephemeral: bool,
+    totp_enabled: bool,
     pangolin_proxy_detected: bool,
+    public_url: Option<String>,
     enroll_token: Option<String>,
     server_version: &'static str,
 }
@@ -74,6 +97,38 @@ struct WolReq {
     mac_address: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FleetPolicies {
+    default_capabilities: Capabilities,
+    system_inspector_enabled: bool,
+    require_6digit_for_quick_support: bool,
+    idle_lock_minutes: u32,
+}
+
+impl Default for FleetPolicies {
+    fn default() -> Self {
+        Self {
+            default_capabilities: Capabilities::full(),
+            system_inspector_enabled: true,
+            require_6digit_for_quick_support: true,
+            idle_lock_minutes: 15,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DownloadArtifact {
+    id: &'static str,
+    label: &'static str,
+    platform: &'static str,
+    filename: &'static str,
+    description: &'static str,
+    available: bool,
+    size_bytes: Option<u64>,
+    sha256: Option<String>,
+    download_url: String,
+}
+
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     let val = headers.get("authorization")?.to_str().ok()?;
     val.strip_prefix("Bearer ").map(|s| s.to_string())
@@ -91,24 +146,53 @@ fn extract_client_ip(headers: &HeaderMap, addr: SocketAddr) -> String {
     addr.ip().to_string()
 }
 
-fn resolve_auth(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) -> Option<(String, bool)> {
-    // 1. Optional Pangolin Badger SSO trusted header (only when explicitly configured by admin).
+fn extract_user_agent(headers: &HeaderMap) -> String {
+    headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("Unknown Client")
+        .chars()
+        .take(120)
+        .collect()
+}
+
+fn resolve_public_base(state: &AppState, headers: &HeaderMap) -> String {
+    if let Some(ref pub_url) = state.public_base_url {
+        return pub_url.trim_end_matches('/').to_string();
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("http");
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1:8443");
+    format!("{}://{}", proto, host)
+}
+
+fn resolve_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Option<(String, bool, Option<String>)> {
     if let Some(ref hdr) = state.trust_proxy_header {
         if let Some(user) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
             let trimmed = user.trim();
             if !trimmed.is_empty() {
-                return Some((trimmed.to_string(), false));
+                return Some((trimmed.to_string(), false, None));
             }
         }
     }
-    // 2. Bearer token or WS query token.
     let tok = extract_bearer(headers).or_else(|| query_token.map(|s| s.to_string()))?;
     let sess = state.auth.validate_token(&tok)?;
-    Some((sess.username, sess.ephemeral))
+    Some((sess.username, sess.ephemeral, Some(tok)))
 }
 
 async fn api_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
-    let pangolin = headers.contains_key("x-forwarded-for") || headers.contains_key("x-forwarded-proto");
+    let pangolin = headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-proto")
+        || state.public_base_url.is_some();
     Json(serde_json::json!({
         "status": "ok",
         "service": "kestrel-server",
@@ -116,6 +200,7 @@ async fn api_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
         "online_agents": state.agents.len(),
         "active_sessions": state.sessions.len(),
         "pangolin_proxy_detected": pangolin,
+        "public_url": state.public_base_url,
         "zero_port_mode": true,
     }))
 }
@@ -123,17 +208,35 @@ async fn api_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
 async fn api_auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     let initialized = state.db.has_admin().unwrap_or(false);
     let auth = resolve_auth(&state, &headers, None);
-    let pangolin = headers.contains_key("x-forwarded-for") || headers.contains_key("x-forwarded-proto");
-    let (authenticated, username, ephemeral, enroll_token) = match auth {
-        Some((u, eph)) => (true, Some(u), eph, Some(state.enroll_token.clone())),
-        None => (false, None, false, None),
+    let pangolin = headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-proto")
+        || state.public_base_url.is_some();
+    let (authenticated, username, ephemeral, enroll_token, totp_enabled) = match auth {
+        Some((u, eph, _)) => {
+            let has_totp = state
+                .db
+                .get_setting(&format!("totp:{}", u))
+                .ok()
+                .flatten()
+                .is_some();
+            (
+                true,
+                Some(u),
+                eph,
+                Some(state.current_enroll_token()),
+                has_totp,
+            )
+        }
+        None => (false, None, false, None, false),
     };
     Json(AuthStatusResp {
         initialized,
         authenticated,
         username,
         ephemeral,
+        totp_enabled,
         pangolin_proxy_detected: pangolin,
+        public_url: state.public_base_url.clone(),
         enroll_token,
         server_version: env!("CARGO_PKG_VERSION"),
     })
@@ -166,19 +269,23 @@ async fn api_auth_setup(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let ip = extract_client_ip(&headers, addr);
+    let ua = extract_user_agent(&headers);
     let _ = state.db.append_audit(
         req.username.trim(),
         "admin_initialized",
         None,
         Some(&ip),
-        "initial admin account created",
+        "Initial vault administrator created",
     );
-    let sess = state.auth.create_session(req.username.trim(), req.ephemeral);
+    let sess = state
+        .auth
+        .create_session(req.username.trim(), req.ephemeral, ip, ua);
     Json(serde_json::json!({
         "token": sess.token,
         "username": sess.username,
         "ephemeral": sess.ephemeral,
-        "enroll_token": state.enroll_token,
+        "enroll_token": state.current_enroll_token(),
+        "public_url": state.public_base_url,
     }))
     .into_response()
 }
@@ -190,14 +297,12 @@ async fn api_auth_login(
     Json(req): Json<AuthCredentials>,
 ) -> Response {
     let ip = extract_client_ip(&headers, addr);
-    let Ok(Some(hash)) = state.db.get_user_hash(req.username.trim()) else {
-        let _ = state.db.append_audit(
-            req.username.trim(),
-            "login_failed",
-            None,
-            Some(&ip),
-            "unknown user",
-        );
+    let ua = extract_user_agent(&headers);
+    let uname = req.username.trim();
+    let Ok(Some(hash)) = state.db.get_user_hash(uname) else {
+        let _ = state
+            .db
+            .append_audit(uname, "login_failed", None, Some(&ip), "Unknown username");
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "invalid credentials" })),
@@ -205,32 +310,63 @@ async fn api_auth_login(
             .into_response();
     };
     if !AuthManager::verify_password(&req.password, &hash) {
-        let _ = state.db.append_audit(
-            req.username.trim(),
-            "login_failed",
-            None,
-            Some(&ip),
-            "wrong password",
-        );
+        let _ = state
+            .db
+            .append_audit(uname, "login_failed", None, Some(&ip), "Invalid password");
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "invalid credentials" })),
         )
             .into_response();
     }
-    let sess = state.auth.create_session(req.username.trim(), req.ephemeral);
-    let _ = state.db.append_audit(
-        &sess.username,
-        "login_success",
-        None,
-        Some(&ip),
-        &format!("ephemeral={}", sess.ephemeral),
-    );
+
+    // Enforce RFC 6238 TOTP 2FA if enabled for this account.
+    if let Ok(Some(totp_secret)) = state.db.get_setting(&format!("totp:{}", uname)) {
+        let Some(ref code) = req.totp_code else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "2FA code required",
+                    "totp_required": true
+                })),
+            )
+                .into_response();
+        };
+        let now = Utc::now().timestamp().max(0) as u64;
+        if !totp::verify_totp(&totp_secret, code, now) {
+            let _ = state.db.append_audit(
+                uname,
+                "login_failed",
+                None,
+                Some(&ip),
+                "Invalid 2FA authenticator code",
+            );
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "invalid 2FA code",
+                    "totp_required": true
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let sess = state.auth.create_session(uname, req.ephemeral, ip.clone(), ua);
+    let mode_label = if sess.ephemeral {
+        "Public PC (RAM-only ephemeral)"
+    } else {
+        "Standard trusted browser"
+    };
+    let _ = state
+        .db
+        .append_audit(&sess.username, "login_success", None, Some(&ip), mode_label);
     Json(serde_json::json!({
         "token": sess.token,
         "username": sess.username,
         "ephemeral": sess.ephemeral,
-        "enroll_token": state.enroll_token,
+        "enroll_token": state.current_enroll_token(),
+        "public_url": state.public_base_url,
     }))
     .into_response()
 }
@@ -242,8 +378,240 @@ async fn api_auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap)
     Json(serde_json::json!({ "ok": true }))
 }
 
-async fn api_qr_create(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let ch = state.auth.create_qr_challenge();
+async fn api_change_password(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordReq>,
+) -> Response {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if req.new_password.len() < 8 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "new password must be at least 8 characters" })),
+        )
+            .into_response();
+    }
+    let Ok(Some(current_hash)) = state.db.get_user_hash(&user) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !AuthManager::verify_password(&req.current_password, &current_hash) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "current password is incorrect" })),
+        )
+            .into_response();
+    }
+    let Ok(new_hash) = AuthManager::hash_password(&req.new_password) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if state.db.update_user_password(&user, &new_hash).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let ip = extract_client_ip(&headers, addr);
+    let _ = state.db.append_audit(
+        &user,
+        "password_changed",
+        None,
+        Some(&ip),
+        "Vault password rotated via Argon2id",
+    );
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn api_totp_setup(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let secret = totp::generate_secret_base32();
+    let otpauth_uri = totp::build_otpauth_uri(&user, &secret);
+    Json(serde_json::json!({
+        "secret": secret,
+        "otpauth_uri": otpauth_uri,
+    }))
+    .into_response()
+}
+
+async fn api_totp_enable(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<TotpEnableReq>,
+) -> Response {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let now = Utc::now().timestamp().max(0) as u64;
+    if !totp::verify_totp(&req.secret, &req.code, now) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid 6-digit authenticator code" })),
+        )
+            .into_response();
+    }
+    if state
+        .db
+        .set_setting(&format!("totp:{}", user), req.secret.trim())
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let ip = extract_client_ip(&headers, addr);
+    let _ = state.db.append_audit(
+        &user,
+        "totp_enabled",
+        None,
+        Some(&ip),
+        "TOTP 2FA enabled on vault account",
+    );
+    Json(serde_json::json!({ "ok": true, "totp_enabled": true })).into_response()
+}
+
+async fn api_totp_disable(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<TotpDisableReq>,
+) -> Response {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(Some(hash)) = state.db.get_user_hash(&user) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !AuthManager::verify_password(&req.password, &hash) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid password" })),
+        )
+            .into_response();
+    }
+    let _ = state.db.delete_setting(&format!("totp:{}", user));
+    let ip = extract_client_ip(&headers, addr);
+    let _ = state.db.append_audit(
+        &user,
+        "totp_disabled",
+        None,
+        Some(&ip),
+        "TOTP 2FA disabled on vault account",
+    );
+    Json(serde_json::json!({ "ok": true, "totp_enabled": false })).into_response()
+}
+
+async fn api_list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((user, _, tok)) = resolve_auth(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let list = state.auth.list_sessions(&user, tok.as_deref());
+    Json(list).into_response()
+}
+
+async fn api_revoke_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Response {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let revoked = state.auth.revoke_session_by_id(&user, &session_id);
+    Json(serde_json::json!({ "ok": true, "revoked": revoked })).into_response()
+}
+
+async fn api_revoke_all_other_sessions(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let Some((user, _, tok)) = resolve_auth(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let revoked_count = state.auth.revoke_other_sessions(&user, tok.as_deref());
+    let ip = extract_client_ip(&headers, addr);
+    let _ = state.db.append_audit(
+        &user,
+        "sessions_revoked",
+        None,
+        Some(&ip),
+        &format!("Revoked {} other active login session(s)", revoked_count),
+    );
+    Json(serde_json::json!({ "ok": true, "revoked_count": revoked_count })).into_response()
+}
+
+async fn api_rotate_enroll_token(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let next = format!("ksl_enroll_{}", AuthManager::random_token(16));
+    if state.db.set_setting("enroll_token", &next).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    *state.enroll_token.write().unwrap() = next.clone();
+    let ip = extract_client_ip(&headers, addr);
+    let _ = state.db.append_audit(
+        &user,
+        "enroll_token_rotated",
+        None,
+        Some(&ip),
+        "Generated new device enrollment token",
+    );
+    Json(serde_json::json!({ "enroll_token": next })).into_response()
+}
+
+async fn api_get_policies(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if resolve_auth(&state, &headers, None).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let policies: FleetPolicies = state
+        .db
+        .get_setting("fleet_policies")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    Json(policies).into_response()
+}
+
+async fn api_put_policies(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(policies): Json<FleetPolicies>,
+) -> Response {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(json) = serde_json::to_string(&policies) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if state.db.set_setting("fleet_policies", &json).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let ip = extract_client_ip(&headers, addr);
+    let _ = state.db.append_audit(
+        &user,
+        "policies_updated",
+        None,
+        Some(&ip),
+        "Updated default fleet capability policies",
+    );
+    Json(policies).into_response()
+}
+
+async fn api_qr_create(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let ip = extract_client_ip(&headers, addr);
+    let ua = extract_user_agent(&headers);
+    let ch = state.auth.create_qr_challenge(ip, ua);
     Json(serde_json::json!({
         "challenge_id": ch.challenge_id,
         "poll_secret": ch.poll_secret,
@@ -258,7 +626,7 @@ async fn api_qr_approve(
     headers: HeaderMap,
     Json(req): Json<QrApproveReq>,
 ) -> Response {
-    let Some((user, _)) = resolve_auth(&state, &headers, None) else {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let clean_id = req
@@ -274,7 +642,7 @@ async fn api_qr_approve(
                 "qr_login_approved",
                 None,
                 Some(&ip),
-                &format!("approved public-PC ephemeral login challenge={}", clean_id),
+                &format!("Approved public-PC ephemeral login ({})", clean_id),
             );
             Json(serde_json::json!({ "ok": true })).into_response()
         }
@@ -321,11 +689,11 @@ async fn api_delete_device(
     headers: HeaderMap,
     Path(device_id): Path<String>,
 ) -> Response {
-    let Some((user, _)) = resolve_auth(&state, &headers, None) else {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if let Some((_, agent)) = state.agents.remove(&device_id) {
-        let _ = agent.tx.send(crate::state::OutgoingWs::Signal(SignalMessage::Error {
+        let _ = agent.tx.send(OutgoingWs::Signal(SignalMessage::Error {
             message: "device revoked by admin".into(),
         }));
     }
@@ -336,12 +704,11 @@ async fn api_delete_device(
         "device_revoked",
         Some(&device_id),
         Some(&ip),
-        "removed from fleet",
+        "Removed device from fleet",
     );
     Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response()
 }
 
-/// Send Wake-on-LAN magic packet both directly from server LAN (great on Unraid!) and via any online LAN agent.
 async fn api_wake_device(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -349,7 +716,7 @@ async fn api_wake_device(
     Path(device_id): Path<String>,
     Json(req): Json<WolReq>,
 ) -> Response {
-    let Some((user, _)) = resolve_auth(&state, &headers, None) else {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let mac = req.mac_address.trim().to_string();
@@ -357,7 +724,7 @@ async fn api_wake_device(
     let mut relays_notified = 0usize;
     for entry in state.agents.iter() {
         if entry.key() != &device_id {
-            let _ = entry.value().tx.send(crate::state::OutgoingWs::Signal(SignalMessage::WakeOnLan {
+            let _ = entry.value().tx.send(OutgoingWs::Signal(SignalMessage::WakeOnLan {
                 mac_address: mac.clone(),
             }));
             relays_notified += 1;
@@ -369,7 +736,7 @@ async fn api_wake_device(
         "wake_on_lan",
         Some(&device_id),
         Some(&ip),
-        &format!("mac={} local={} relays={}", mac, local_sent, relays_notified),
+        &format!("MAC {} (local={}, relays={})", mac, local_sent, relays_notified),
     );
     Json(serde_json::json!({
         "ok": true,
@@ -404,7 +771,7 @@ async fn api_create_support_link(
     headers: HeaderMap,
     Json(req): Json<CreateSupportLinkReq>,
 ) -> Response {
-    let Some((user, _)) = resolve_auth(&state, &headers, None) else {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let token = AuthManager::random_token(8);
@@ -426,7 +793,15 @@ async fn api_create_support_link(
                 "support_link_created",
                 None,
                 Some(&ip),
-                &format!("label={} allow_permanent={}", rec.label, rec.allow_permanent),
+                &format!(
+                    "{} ({})",
+                    rec.label,
+                    if rec.allow_permanent {
+                        "Quick + Permanent"
+                    } else {
+                        "One-Time Only"
+                    }
+                ),
             );
             Json(rec).into_response()
         }
@@ -454,7 +829,6 @@ async fn api_delete_support_link(
     Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response()
 }
 
-/// Public endpoint consumed by `/help/:token` for Friends & Family one-click Quick Support download.
 async fn api_public_support_info(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -477,22 +851,13 @@ async fn api_public_support_info(
         )
             .into_response();
     }
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("http");
-    let host = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost:8443");
-    let base_url = state
-        .public_base_url
-        .clone()
-        .unwrap_or_else(|| format!("{}://{}", proto, host));
+    let base_url = resolve_public_base(&state, &headers);
     let ws_url = base_url
         .replace("https://", "wss://")
         .replace("http://", "ws://")
         + "/ws/agent";
+
+    let exe_present = state.bin_dir.join("kestrel-quicksupport.exe").exists();
 
     Json(serde_json::json!({
         "token": link.token,
@@ -500,8 +865,9 @@ async fn api_public_support_info(
         "allow_permanent": link.allow_permanent,
         "expires_at": link.expires_at,
         "server_ws_url": ws_url,
+        "windows_exe_ready": exe_present,
         "downloads": {
-            "windows_exe": format!("/api/downloads/kestrel-quicksupport-windows.exe?token={}", link.token),
+            "windows_exe": format!("/api/downloads/kestrel-quicksupport.exe?token={}", link.token),
             "windows_cmd": format!("/api/downloads/kestrel-quick-windows.cmd?token={}", link.token),
             "macos_sh": format!("/api/downloads/kestrel-quick-macos.command?token={}", link.token),
             "linux_sh": format!("/api/downloads/kestrel-quick-linux.sh?token={}", link.token),
@@ -510,42 +876,125 @@ async fn api_public_support_info(
     .into_response()
 }
 
-/// Serve pre-configured Quick-Support binary or launcher script for Friends & Family.
+fn inspect_bin(bin_dir: &std::path::Path, filename: &str) -> (bool, Option<u64>, Option<String>) {
+    let p = bin_dir.join(filename);
+    let Ok(bytes) = std::fs::read(&p) else {
+        return (false, None, None);
+    };
+    let size = bytes.len() as u64;
+    let hash = hex::encode(Sha256::digest(&bytes));
+    (true, Some(size), Some(hash))
+}
+
+async fn api_list_downloads(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if resolve_auth(&state, &headers, None).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let catalog: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "desktop-win",
+            "Kestrel Desktop Controller",
+            "Windows 10/11",
+            "kestrel-desktop.exe",
+            "Native WebView2 controller (~4MB) with OS-level shortcut capture for Photoshop/DaVinci.",
+        ),
+        (
+            "agent-win",
+            "Kestrel Host Agent",
+            "Windows 10/11",
+            "kestrel-agent.exe",
+            "Ultra-lightweight background host daemon (<25MB RAM, DXGI/GDI + HW H.264 + 4:4:4 Lossless).",
+        ),
+        (
+            "quicksupport-win",
+            "Friends & Family Quick Support",
+            "Windows 10/11",
+            "kestrel-quicksupport.exe",
+            "Zero-install single-file helper with 6-digit code, live toggles, and instant Panic Revoke.",
+        ),
+        (
+            "android-apk",
+            "Kestrel Mobile App",
+            "Android",
+            "kestrel-android.apk",
+            "Standalone sideloadable Android app (or install directly as a full-screen Chrome PWA).",
+        ),
+        (
+            "agent-macos",
+            "Kestrel Host Agent (macOS)",
+            "macOS Apple Silicon / Intel",
+            "kestrel-agent-macos",
+            "Native ScreenCaptureKit + VideoToolbox host daemon for Mac.",
+        ),
+        (
+            "agent-linux",
+            "Kestrel Host Agent (Linux)",
+            "Linux x86_64",
+            "kestrel-agent-linux",
+            "Native PipeWire/X11 + VAAPI/NVENC host daemon for Linux desktops and headless servers.",
+        ),
+    ];
+
+    let mut out = Vec::with_capacity(catalog.len());
+    for &(id, label, platform, filename, description) in catalog {
+        let (available, size_bytes, sha256) = inspect_bin(&state.bin_dir, filename);
+        out.push(DownloadArtifact {
+            id,
+            label,
+            platform,
+            filename,
+            description,
+            available,
+            size_bytes,
+            sha256,
+            download_url: format!("/api/downloads/{}", filename),
+        });
+    }
+    Json(out).into_response()
+}
+
 async fn api_download_helper(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(filename): Path<String>,
     Query(q): Query<WsTokenQuery>,
 ) -> Response {
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("http");
-    let host = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost:8443");
-    let base_url = state
-        .public_base_url
-        .clone()
-        .unwrap_or_else(|| format!("{}://{}", proto, host));
+    // Allowlist strictly safe filenames (zero path traversal)
+    let allowed_bins = [
+        "kestrel-desktop.exe",
+        "kestrel-agent.exe",
+        "kestrel-quicksupport.exe",
+        "kestrel-quicksupport-windows.exe",
+        "kestrel-android.apk",
+        "kestrel-agent-macos",
+        "kestrel-agent-linux",
+    ];
+
+    let base_url = resolve_public_base(&state, &headers);
     let ws_url = base_url
         .replace("https://", "wss://")
         .replace("http://", "ws://")
         + "/ws/agent";
-    let token = q.token.unwrap_or_default();
 
-    if filename.ends_with(".exe") {
-        let candidate = state.bin_dir.join("kestrel-quicksupport.exe");
+    if allowed_bins.contains(&filename.as_str()) {
+        let actual_name = if filename == "kestrel-quicksupport-windows.exe" {
+            "kestrel-quicksupport.exe"
+        } else {
+            filename.as_str()
+        };
+        let candidate = state.bin_dir.join(actual_name);
         if let Ok(bytes) = tokio::fs::read(&candidate).await {
+            let content_type = if actual_name.ends_with(".apk") {
+                "application/vnd.android.package-archive"
+            } else {
+                "application/octet-stream"
+            };
+            let disp = format!("attachment; filename=\"{}\"", actual_name);
             return (
                 StatusCode::OK,
                 [
-                    ("content-type", "application/octet-stream"),
-                    (
-                        "content-disposition",
-                        "attachment; filename=\"KestrelQuickSupport.exe\"",
-                    ),
+                    ("content-type", content_type),
+                    ("content-disposition", disp.as_str()),
                 ],
                 bytes,
             )
@@ -554,15 +1003,42 @@ async fn api_download_helper(
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
-                "error": "Prebuilt Windows QuickSupport binary not mounted in KESTREL_BIN_DIR yet; use the launcher script or build with `cargo build --release -p kestrel-quicksupport`."
+                "error": format!("{} not placed in KESTREL_BIN_DIR (/bins) yet.", actual_name)
             })),
+        )
+            .into_response();
+    }
+
+    let token = q.token.unwrap_or_default();
+
+    if filename == "kestrel-install-windows.ps1" {
+        // Requires valid auth token in query or header to embed enrollment token
+        let enroll_tok = if resolve_auth(&state, &headers, Some(&token)).is_some() {
+            state.current_enroll_token()
+        } else {
+            "<PASTE_ENROLL_TOKEN>".to_string()
+        };
+        let ps1 = format!(
+            "$ErrorActionPreference = 'Stop'\r\n$installDir = Join-Path $env:LOCALAPPDATA 'Kestrel'\r\nNew-Item -ItemType Directory -Force -Path $installDir | Out-Null\r\n$exe = Join-Path $installDir 'kestrel-agent.exe'\r\nWrite-Host 'Downloading kestrel-agent.exe...' -ForegroundColor Cyan\r\nInvoke-WebRequest -Uri '{}/api/downloads/kestrel-agent.exe' -OutFile $exe\r\n$action = New-ScheduledTaskAction -Execute $exe -Argument '--server \"{}\" --token \"{}\"' \r\n$trigger = New-ScheduledTaskTrigger -AtLogOn\r\nRegister-ScheduledTask -TaskName 'KestrelHostAgent' -Action $action -Trigger $trigger -Force | Out-Null\r\nStart-Process -FilePath $exe -ArgumentList '--server','{}','--token','{}' -WindowStyle Hidden\r\nWrite-Host 'Kestrel Host Agent installed and running (0 open ports)!' -ForegroundColor Green\r\n",
+            base_url, ws_url, enroll_tok, ws_url, enroll_tok
+        );
+        return (
+            StatusCode::OK,
+            [
+                ("content-type", "text/plain; charset=utf-8"),
+                (
+                    "content-disposition",
+                    "attachment; filename=\"kestrel-install-windows.ps1\"",
+                ),
+            ],
+            ps1,
         )
             .into_response();
     }
 
     if filename.ends_with(".cmd") {
         let script = format!(
-            "@echo off\r\ntitle Kestrel Quick Support\r\necho Starting Kestrel Quick Support (Zero-Install E2EE)...\r\nset KESTREL_SERVER={}\r\nset KESTREL_TOKEN={}\r\nif exist kestrel-quicksupport.exe (\r\n  kestrel-quicksupport.exe --server \"%KESTREL_SERVER%\" --token \"%KESTREL_TOKEN%\"\r\n) else (\r\n  echo Downloading Kestrel Quick Support...\r\n  curl -L -o \"%TEMP%\\KestrelQuickSupport.exe\" \"{}/api/downloads/kestrel-quicksupport-windows.exe?token={}\"\r\n  \"%TEMP%\\KestrelQuickSupport.exe\" --server \"%KESTREL_SERVER%\" --token \"%KESTREL_TOKEN%\"\r\n)\r\n",
+            "@echo off\r\ntitle Kestrel Quick Support\r\necho Starting Kestrel Quick Support (Zero-Install E2EE)...\r\nset KESTREL_SERVER={}\r\nset KESTREL_TOKEN={}\r\nif exist kestrel-quicksupport.exe (\r\n  kestrel-quicksupport.exe --server \"%KESTREL_SERVER%\" --token \"%KESTREL_TOKEN%\"\r\n) else (\r\n  echo Downloading Kestrel Quick Support...\r\n  curl -L -o \"%TEMP%\\KestrelQuickSupport.exe\" \"{}/api/downloads/kestrel-quicksupport.exe?token={}\"\r\n  \"%TEMP%\\KestrelQuickSupport.exe\" --server \"%KESTREL_SERVER%\" --token \"%KESTREL_TOKEN%\"\r\n)\r\n",
             ws_url, token, base_url, token
         );
         return (
@@ -580,8 +1056,8 @@ async fn api_download_helper(
     }
 
     let sh_script = format!(
-        "#!/usr/bin/env bash\nset -euo pipefail\nexport KESTREL_SERVER=\"{}\"\nexport KESTREL_TOKEN=\"{}\"\necho \"Launching Kestrel Quick Support (E2EE)...\"\nif command -v kestrel-quicksupport >/dev/null 2>&1; then\n  exec kestrel-quicksupport --server \"$KESTREL_SERVER\" --token \"$KESTREL_TOKEN\"\nelif command -v kestrel-agent >/dev/null 2>&1; then\n  exec kestrel-agent --server \"$KESTREL_SERVER\" --token \"$KESTREL_TOKEN\" --quick-support\nelse\n  echo \"Place kestrel-quicksupport binary in PATH or run from project build.\"\n  exit 1\nfi\n",
-        ws_url, token
+        "#!/usr/bin/env bash\nset -euo pipefail\nexport KESTREL_SERVER=\"{}\"\nexport KESTREL_TOKEN=\"{}\"\necho \"Launching Kestrel Quick Support (E2EE)...\"\nif command -v kestrel-quicksupport >/dev/null 2>&1; then\n  exec kestrel-quicksupport --server \"$KESTREL_SERVER\" --token \"$KESTREL_TOKEN\"\nelif command -v kestrel-agent >/dev/null 2>&1; then\n  exec kestrel-agent --server \"$KESTREL_SERVER\" --token \"$KESTREL_TOKEN\" --quick-support\nelse\n  echo \"Place kestrel-quicksupport binary in PATH or download from {}/api/downloads.\"\n  exit 1\nfi\n",
+        ws_url, token, base_url
     );
     (
         StatusCode::OK,
@@ -601,7 +1077,7 @@ async fn api_audit_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     if resolve_auth(&state, &headers, None).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let logs = state.db.list_audit_logs(100).unwrap_or_default();
+    let logs = state.db.list_audit_logs(200).unwrap_or_default();
     Json(logs).into_response()
 }
 
@@ -623,7 +1099,7 @@ async fn ws_client_upgrade(
     headers: HeaderMap,
     Query(q): Query<WsTokenQuery>,
 ) -> Response {
-    let Some((user, _)) = resolve_auth(&state, &headers, q.token.as_deref()) else {
+    let Some((user, _, _)) = resolve_auth(&state, &headers, q.token.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let ip = extract_client_ip(&headers, addr);
@@ -670,7 +1146,7 @@ async fn main() -> anyhow::Result<()> {
         auth: Arc::new(AuthManager::new()),
         agents: dashmap::DashMap::new(),
         sessions: dashmap::DashMap::new(),
-        enroll_token: enroll_token.clone(),
+        enroll_token: RwLock::new(enroll_token.clone()),
         trust_proxy_header,
         public_base_url,
         bin_dir,
@@ -682,9 +1158,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/auth/setup", post(api_auth_setup))
         .route("/api/auth/login", post(api_auth_login))
         .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/auth/change-password", post(api_change_password))
+        .route("/api/auth/totp/setup", post(api_totp_setup))
+        .route("/api/auth/totp/enable", post(api_totp_enable))
+        .route("/api/auth/totp/disable", post(api_totp_disable))
+        .route("/api/auth/sessions", get(api_list_sessions))
+        .route("/api/auth/sessions/revoke-all", post(api_revoke_all_other_sessions))
+        .route("/api/auth/sessions/{session_id}", delete(api_revoke_session))
         .route("/api/auth/qr/create", post(api_qr_create))
         .route("/api/auth/qr/approve", post(api_qr_approve))
         .route("/api/auth/qr/poll/{challenge_id}", get(api_qr_poll))
+        .route("/api/settings/rotate-enroll-token", post(api_rotate_enroll_token))
+        .route("/api/settings/policies", get(api_get_policies).put(api_put_policies))
         .route("/api/devices", get(api_list_devices))
         .route("/api/devices/{device_id}", delete(api_delete_device))
         .route("/api/devices/{device_id}/wol", post(api_wake_device))
@@ -694,6 +1179,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/support-links/{token}", delete(api_delete_support_link))
         .route("/api/public/support/{token}", get(api_public_support_info))
+        .route("/api/downloads", get(api_list_downloads))
         .route("/api/downloads/{filename}", get(api_download_helper))
         .route("/api/audit-logs", get(api_audit_logs))
         .route("/ws/agent", get(ws_agent_upgrade))
@@ -714,7 +1200,7 @@ async fn main() -> anyhow::Result<()> {
     info!(
         bind = %bind_addr,
         enroll_token = %enroll_token,
-        "Kestrel blind E2EE relay server ready (Pangolin/Unraid 0-port mode)"
+        "Kestrel blind E2EE relay server ready (Pangolin / VPN / LAN 0-port mode)"
     );
     axum::serve(
         listener,

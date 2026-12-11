@@ -1,0 +1,80 @@
+name: Build Store-Ready Windows, macOS, Linux & Android Binaries
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows-binaries:
+    name: Windows Release Binaries (.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p kestrel-desktop -p kestrel-agent -p kestrel-quicksupport
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-windows-x64
+          path: |
+            target/release/kestrel-desktop.exe
+            target/release/kestrel-agent.exe
+            target/release/kestrel-quicksupport.exe
+
+  macos-binaries:
+    name: macOS Release Binary
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo build --release -p kestrel-agent -p kestrel-desktop
+          cp target/release/kestrel-agent target/release/kestrel-agent-macos
+          cp target/release/kestrel-desktop target/release/kestrel-desktop-macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-macos
+          path: |
+            target/release/kestrel-agent-macos
+            target/release/kestrel-desktop-macos
+
+  linux-binaries:
+    name: Linux Release Binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libpipewire-0.3-dev libclang-dev libgbm-dev libdrm-dev libxdo-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo build --release -p kestrel-agent
+          cp target/release/kestrel-agent target/release/kestrel-agent-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-linux-x64
+          path: target/release/kestrel-agent-linux
+
+  android-apk:
+    name: Android Native APK (Sideload & Play Ready)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - working-directory: apps/android
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/kestrel-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-android-apk
+          path: apps/android/app/build/outputs/apk/release/kestrel-android.apk

@@ -6,6 +6,7 @@ members = [
     "crates/kestrel-server",
     "crates/kestrel-agent",
     "crates/kestrel-quicksupport",
+    "crates/kestrel-desktop",
 ]
 
 [workspace.package]
