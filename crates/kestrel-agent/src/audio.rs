@@ -19,6 +19,11 @@ pub fn spawn_audio_streamer(
 ) {
     std::thread::spawn(move || {
         let mut cmd = Command::new("ffmpeg");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
         cmd.args(["-hide_banner", "-loglevel", "error"]);
 
         #[cfg(target_os = "linux")]

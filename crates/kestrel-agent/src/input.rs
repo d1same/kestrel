@@ -106,6 +106,9 @@ impl InputController {
 }
 
 fn monitor_bounds(monitor_idx: u32) -> (i32, i32, u32, u32) {
+    if monitor_idx == crate::capture::ALL_MONITORS_ID {
+        return crate::capture::virtual_desktop_bounds();
+    }
     let monitors = crate::capture::sorted_monitors();
     if let Some(m) = monitors.get(monitor_idx as usize).or_else(|| monitors.first()) {
         return (
@@ -118,11 +121,53 @@ fn monitor_bounds(monitor_idx: u32) -> (i32, i32, u32, u32) {
     (0, 0, 1920, 1080)
 }
 
+#[cfg(target_os = "windows")]
+fn move_abs_virtual_desktop(x: i32, y: i32) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as i64;
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as i64;
+        let vw = (GetSystemMetrics(SM_CXVIRTUALSCREEN) as i64).max(2);
+        let vh = (GetSystemMetrics(SM_CYVIRTUALSCREEN) as i64).max(2);
+        let dx = ((((x as i64 - vx) * 65535) + (vw - 1) / 2) / (vw - 1)).clamp(0, 65535) as i32;
+        let dy = ((((y as i64 - vy) * 65535) + (vh - 1) / 2) / (vh - 1)).clamp(0, 65535) as i32;
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 fn move_abs(enigo: &mut Enigo, monitor_idx: u32, nx: f32, ny: f32) {
     let (mx, my, mw, mh) = monitor_bounds(monitor_idx);
-    let x = mx + ((nx.clamp(0.0, 1.0) * mw as f32).round() as i32);
-    let y = my + ((ny.clamp(0.0, 1.0) * mh as f32).round() as i32);
-    let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+    let x = mx + ((nx.clamp(0.0, 1.0) * (mw.saturating_sub(1)) as f32).round() as i32);
+    let y = my + ((ny.clamp(0.0, 1.0) * (mh.saturating_sub(1)) as f32).round() as i32);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = enigo;
+        move_abs_virtual_desktop(x, y);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+    }
 }
 
 fn run_special_action(enigo: &mut Enigo, action: SpecialActionKind) {

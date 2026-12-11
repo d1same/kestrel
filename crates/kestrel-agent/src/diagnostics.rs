@@ -92,12 +92,17 @@ $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | 
   gpus = $gpus
 } | ConvertTo-Json -Compress
 "#;
-                if let Ok(out) = Command::new("powershell")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                {
+                #[cfg(windows)]
+                let ps_out = {
+                    use std::os::windows::process::CommandExt;
+                    Command::new("powershell")
+                        .creation_flags(0x0800_0000)
+                        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                };
+                if let Ok(out) = ps_out {
                     if out.status.success() {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                             if let Some(s) = v.get("manufacturer").and_then(|x| x.as_str()) {
@@ -301,7 +306,13 @@ pub fn run_maintenance_command(cmd_name: &str) -> (bool, String) {
     match cmd_name {
         "flush_dns" => {
             #[cfg(target_os = "windows")]
-            let res = Command::new("ipconfig").arg("/flushdns").output();
+            let res = {
+                use std::os::windows::process::CommandExt;
+                Command::new("ipconfig")
+                    .creation_flags(0x0800_0000)
+                    .arg("/flushdns")
+                    .output()
+            };
             #[cfg(target_os = "macos")]
             let res = Command::new("dscacheutil").arg("-flushcache").output();
             #[cfg(target_os = "linux")]

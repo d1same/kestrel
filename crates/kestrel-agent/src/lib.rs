@@ -115,6 +115,14 @@ impl AgentControl {
 }
 
 pub fn init_tls_provider() {
+    // Enable Per-Monitor DPI Awareness V2 on Windows so multi-monitor capture & mouse input
+    // always use exact physical pixel coordinates across mixed-DPI (e.g. 4K 150% + 1080p 100%) setups.
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let _ = windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     // ring avoids native CMake/NASM build dependencies required by aws-lc-rs on Windows/cross-builds.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -989,11 +997,13 @@ fn spawn_video_streamer(
         let mut last_hash: Option<[u8; 32]> = None;
         let mut last_change_at = Instant::now();
         let mut sharpened_current = false;
-        let detected_hw = video_hw::detect_hw_encoder();
+        let hw_candidates = video_hw::detect_hw_encoders();
+        let mut hw_candidate_idx: usize = 0;
         let mut hw_enc: Option<video_hw::H264StreamEncoder> = None;
+        let mut hw_empty_streak: u32 = 0;
 
-        if let Some(kind) = detected_hw {
-            info!(encoder = %kind.label(), "hardware/zero-latency H.264 encoder available");
+        if let Some(kind) = hw_candidates.first() {
+            info!(encoder = %kind.label(), candidates = hw_candidates.len(), "hardware/zero-latency H.264 encoder available");
         }
 
         while !*stop_rx.borrow() {
@@ -1029,45 +1039,67 @@ fn spawn_video_streamer(
 
                         let mut sent_h264 = false;
                         if cfg.prefer_hw_h264 {
-                            if let Some(kind) = detected_hw {
+                            if let Some(&kind) = hw_candidates.get(hw_candidate_idx) {
                                 let even_w = (raw.width & !1).max(32);
                                 let even_h = (raw.height & !1).max(32);
-                                let need_spawn = match hw_enc {
-                                    Some(ref e) => e.width != even_w || e.height != even_h || force,
-                                    None => true,
-                                };
-                                if need_spawn {
-                                    let kbps = if cfg.quality >= 85 { 18_000 } else { 10_000 };
-                                    hw_enc = video_hw::H264StreamEncoder::spawn(
-                                        even_w, even_h, cfg.fps, kbps, kind,
-                                    )
-                                    .ok();
-                                }
-                                if let Some(ref mut enc) = hw_enc {
-                                    if raw.width == even_w && raw.height == even_h {
-                                        if let Ok(units) = enc.push_rgb_frame(raw.rgb.as_raw()) {
-                                            for u in units {
-                                                frame_id += 1;
-                                                let capture_ms =
-                                                    t0.elapsed().as_millis().min(65535) as u16;
-                                                send_binary_video_frame(
-                                                    &session_id,
-                                                    frame_id,
-                                                    cfg.monitor_id,
-                                                    even_w,
-                                                    even_h,
-                                                    3, // H.264 Annex-B for browser WebCodecs
-                                                    &u.bytes,
-                                                    u.is_keyframe,
-                                                    false,
-                                                    capture_ms,
-                                                    &cipher,
-                                                    &out_tx,
-                                                );
-                                                sent_h264 = true;
+                                if raw.width == even_w && raw.height == even_h {
+                                    let need_spawn = match hw_enc {
+                                        Some(ref e) => e.width != even_w || e.height != even_h,
+                                        None => true,
+                                    };
+                                    if need_spawn {
+                                        hw_empty_streak = 0;
+                                        let kbps = if cfg.quality >= 85 { 18_000 } else { 10_000 };
+                                        match video_hw::H264StreamEncoder::spawn(
+                                            even_w, even_h, cfg.fps, kbps, kind,
+                                        ) {
+                                            Ok(enc) => hw_enc = Some(enc),
+                                            Err(e) => {
+                                                warn!(encoder = %kind.label(), error = %e, "H.264 encoder failed to start; trying next fallback");
+                                                hw_enc = None;
+                                                hw_candidate_idx += 1;
                                             }
-                                        } else {
-                                            hw_enc = None;
+                                        }
+                                    }
+                                    if let Some(ref mut enc) = hw_enc {
+                                        match enc.push_rgb_frame(raw.rgb.as_raw()) {
+                                            Ok(units) => {
+                                                if units.is_empty() {
+                                                    hw_empty_streak += 1;
+                                                    if hw_empty_streak > 15 {
+                                                        warn!(encoder = %kind.label(), "H.264 encoder produced no output; trying next fallback");
+                                                        hw_enc = None;
+                                                        hw_candidate_idx += 1;
+                                                    }
+                                                } else {
+                                                    hw_empty_streak = 0;
+                                                }
+                                                for u in units {
+                                                    frame_id += 1;
+                                                    let capture_ms =
+                                                        t0.elapsed().as_millis().min(65535) as u16;
+                                                    send_binary_video_frame(
+                                                        &session_id,
+                                                        frame_id,
+                                                        cfg.monitor_id,
+                                                        even_w,
+                                                        even_h,
+                                                        3, // H.264 Annex-B for browser WebCodecs
+                                                        &u.bytes,
+                                                        u.is_keyframe,
+                                                        false,
+                                                        capture_ms,
+                                                        &cipher,
+                                                        &out_tx,
+                                                    );
+                                                    sent_h264 = true;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                warn!(encoder = %kind.label(), error = %e, "H.264 encoder exited; advancing to next fallback");
+                                                hw_enc = None;
+                                                hw_candidate_idx += 1;
+                                            }
                                         }
                                     }
                                 }

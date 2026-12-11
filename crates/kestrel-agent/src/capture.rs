@@ -11,12 +11,43 @@ use xcap::Monitor;
 
 static CAPTURE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+/// Sentinel monitor ID meaning "capture/control ALL monitors combined as one virtual desktop".
+pub const ALL_MONITORS_ID: u32 = 999;
+
 /// Return all physical monitors sorted deterministically left-to-right, then top-to-bottom
 /// by virtual desktop `(x, y)` coordinates so Display 1 / 2 / 3 always match physical desk layout.
 pub fn sorted_monitors() -> Vec<Monitor> {
     let mut monitors = Monitor::all().unwrap_or_default();
     monitors.sort_by_key(|m| (m.x().unwrap_or(0), m.y().unwrap_or(0)));
     monitors
+}
+
+/// Bounding box `(min_x, min_y, total_w, total_h)` spanning all physical monitors.
+pub fn virtual_desktop_bounds() -> (i32, i32, u32, u32) {
+    let monitors = sorted_monitors();
+    if monitors.is_empty() {
+        return (0, 0, 1920, 1080);
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for m in &monitors {
+        let x = m.x().unwrap_or(0);
+        let y = m.y().unwrap_or(0);
+        let w = m.width().unwrap_or(1920) as i32;
+        let h = m.height().unwrap_or(1080) as i32;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x + w);
+        max_y = max_y.max(y + h);
+    }
+    (
+        min_x,
+        min_y,
+        (max_x - min_x).max(1) as u32,
+        (max_y - min_y).max(1) as u32,
+    )
 }
 
 pub fn list_monitors() -> Vec<MonitorInfo> {
@@ -209,32 +240,53 @@ pub fn capture_monitor_raw(
     // Serialize OS capture calls across concurrent multi-monitor sessions (prevents GDI/DXGI contention)
     let _cap_guard = CAPTURE_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
     let monitors = sorted_monitors();
-    let Some(monitor) = monitors
-        .get(monitor_idx as usize)
-        .or_else(|| monitors.first())
-    else {
+    if monitors.is_empty() {
         return Ok(generate_headless_status_frame(
             max_width.unwrap_or(1280).min(1280),
             720,
         ));
-    };
+    }
 
-    let rgba_res = match monitor.capture_image() {
-        Ok(img) => Ok(img),
-        Err(xcap_err) => {
-            #[cfg(windows)]
-            {
-                capture_windows_gdi_region(
-                    monitor.x().unwrap_or(0),
-                    monitor.y().unwrap_or(0),
-                    monitor.width().unwrap_or(1920),
-                    monitor.height().unwrap_or(1080),
-                )
-                .with_context(|| format!("xcap failed ({}) and GDI fallback failed", xcap_err))
+    let rgba_res = if monitor_idx == ALL_MONITORS_ID && monitors.len() > 1 {
+        let (vx, vy, vw, vh) = virtual_desktop_bounds();
+        #[cfg(windows)]
+        {
+            capture_windows_gdi_region(vx, vy, vw, vh)
+        }
+        #[cfg(not(windows))]
+        {
+            let mut combined = image::RgbaImage::from_pixel(vw, vh, image::Rgba([6, 8, 13, 255]));
+            for m in &monitors {
+                if let Ok(img) = m.capture_image() {
+                    let ox = (m.x().unwrap_or(0) - vx).max(0) as i64;
+                    let oy = (m.y().unwrap_or(0) - vy).max(0) as i64;
+                    image::imageops::overlay(&mut combined, &img, ox, oy);
+                }
             }
-            #[cfg(not(windows))]
-            {
-                Err(anyhow::anyhow!("capture screen: {}", xcap_err))
+            Ok(combined)
+        }
+    } else {
+        let monitor = monitors
+            .get(monitor_idx as usize)
+            .or_else(|| monitors.first())
+            .unwrap();
+        match monitor.capture_image() {
+            Ok(img) => Ok(img),
+            Err(xcap_err) => {
+                #[cfg(windows)]
+                {
+                    capture_windows_gdi_region(
+                        monitor.x().unwrap_or(0),
+                        monitor.y().unwrap_or(0),
+                        monitor.width().unwrap_or(1920),
+                        monitor.height().unwrap_or(1080),
+                    )
+                    .with_context(|| format!("xcap failed ({}) and GDI fallback failed", xcap_err))
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(anyhow::anyhow!("capture screen: {}", xcap_err))
+                }
             }
         }
     };

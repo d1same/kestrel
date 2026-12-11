@@ -132,6 +132,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   onExit,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef<E2eeRemoteSession | null>(null);
   const h264PlayerRef = useRef<WebCodecsH264Player | null>(null);
   const audioPlayerRef = useRef<LowLatencyAudioPlayer | null>(null);
@@ -157,9 +158,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [latencyMs, setLatencyMs] = useState<number>(device.latency_ms ?? 12);
   const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
   const [frameSize, setFrameSize] = useState<{ w: number; h: number }>({ w: 1920, h: 1080 });
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
   const [isLosslessFrame, setIsLosslessFrame] = useState<boolean>(false);
   const [activeCodecLabel, setActiveCodecLabel] = useState<string>('4:4:4');
-  const [pixelMode, setPixelMode] = useState<'fit' | 'native'>('fit');
+  const [pixelMode, setPixelMode] = useState<'fit' | 'pan' | 'scroll'>('fit');
+  const [matchLocalRes, setMatchLocalRes] = useState<boolean>(false);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(false);
   const [viewOnly, setViewOnly] = useState<boolean>(false);
   const [curtain, setCurtain] = useState<boolean>(false);
@@ -219,6 +222,48 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const lastTouchRef = useRef<{ x: number; y: number } | null>(null);
   const frameCounterRef = useRef<number>(0);
   const bytesCounterRef = useRef<number>(0);
+
+  // Track live viewport dimensions cleanly for exact aspect-ratio Fit & 1:1 Auto-Pan math
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || backgroundOnly) return;
+    const update = () => {
+      const padX = 12;
+      const padY = hudCollapsed ? 16 : 60;
+      setViewportSize({
+        w: Math.max(240, el.clientWidth - padX),
+        h: Math.max(180, el.clientHeight - padY),
+      });
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [backgroundOnly, hudCollapsed, drawerOpen]);
+
+  // Compute exact display CSS dimensions for Fit (scale up or down cleanly) vs true 1:1 DPI-aware native pixels
+  const displayDims = (() => {
+    const fw = Math.max(16, frameSize.w);
+    const fh = Math.max(16, frameSize.h);
+    const vw = Math.max(240, viewportSize.w);
+    const vh = Math.max(180, viewportSize.h);
+    if (pixelMode === 'fit') {
+      const s = Math.min(vw / fw, vh / fh);
+      return {
+        w: Math.max(16, Math.floor(fw * s)),
+        h: Math.max(16, Math.floor(fh * s)),
+        overflows: false,
+      };
+    }
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const nw = Math.max(16, Math.round(fw / dpr));
+    const nh = Math.max(16, Math.round(fh / dpr));
+    return {
+      w: nw,
+      h: nh,
+      overflows: nw > vw + 2 || nh > vh + 2,
+    };
+  })();
 
   // FPS & live bitrate counter tick
   useEffect(() => {
@@ -556,24 +601,37 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const applyStreamSettings = (
     nextMon: number,
     nextQual: QualityKey,
-    nextAudio: boolean = audioEnabled
+    nextAudio: boolean = audioEnabled,
+    nextMatchLocal: boolean = matchLocalRes
   ) => {
     setMonitorIdx(nextMon);
     setQuality(nextQual);
     setAudioEnabled(nextAudio);
+    setMatchLocalRes(nextMatchLocal);
     if (nextAudio) {
       audioPlayerRef.current?.enable();
     }
     const preset = QUALITY_PRESETS[nextQual];
+    let effectiveScale: number = preset.scale;
+    let effectiveNative: boolean = preset.native_res;
+    if (nextMatchLocal && nextMon !== 999) {
+      const mon = monitors[nextMon];
+      const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+      const localPhysicalW = Math.round(viewportSize.w * dpr);
+      if (mon && mon.width > localPhysicalW && localPhysicalW >= 640) {
+        effectiveScale = Math.max(0.35, Math.min(1.0, localPhysicalW / mon.width));
+        effectiveNative = true;
+      }
+    }
     sessionRef.current?.sendPayload(ChannelId.Control, {
       kind: 'stream_config',
       monitor_id: nextMon,
       fps: preset.fps,
       quality: preset.quality,
-      scale: preset.scale,
+      scale: effectiveScale,
       paused: false,
       lossless_sharpen: preset.lossless_sharpen,
-      native_res: preset.native_res,
+      native_res: effectiveNative,
       prefer_hw_h264: nextQual === 'video_60' && isWebCodecsH264Supported(),
       audio_enabled: nextAudio,
     });
@@ -589,6 +647,23 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   const mapMouseBtn = (btn: number): 'left' | 'right' | 'middle' =>
     btn === 2 ? 'right' : btn === 1 ? 'middle' : 'left';
+
+  const handleViewportMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (pixelMode !== 'pan') return;
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const maxX = vp.scrollWidth - vp.clientWidth;
+    const maxY = vp.scrollHeight - vp.clientHeight;
+    if (maxX <= 2 && maxY <= 2) return;
+    const rect = vp.getBoundingClientRect();
+    const vx = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const vy = (e.clientY - rect.top) / Math.max(1, rect.height);
+    // Smooth proportional edge-to-edge pan with 8% margin so every corner & taskbar is effortlessly reachable
+    const panX = Math.min(1, Math.max(0, (vx - 0.08) / 0.84));
+    const panY = Math.min(1, Math.max(0, (vy - 0.08) / 0.84));
+    if (maxX > 2) vp.scrollLeft = Math.round(panX * maxX);
+    if (maxY > 2) vp.scrollTop = Math.round(panY * maxY);
+  };
 
   const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const { x, y } = normCoords(e);
@@ -1116,13 +1191,16 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           {/* Show quick monitor cycle ONLY when remote PC actually has 2+ displays */}
           {monitors.length > 1 && (
             <button
-              onClick={() => applyStreamSettings((monitorIdx + 1) % monitors.length, quality)}
+              onClick={() => {
+                const next = monitorIdx === 999 ? 0 : (monitorIdx + 1) % monitors.length;
+                applyStreamSettings(next, quality);
+              }}
               className="px-2 py-1 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] text-[11px] font-mono text-slate-200 inline-flex items-center gap-1 shrink-0 transition"
               title="Switch Remote Display (Ctrl+Alt+1..4)"
             >
               <Monitor className="w-3.5 h-3.5 text-cyan-400" />
               <span>
-                {monitorIdx + 1}/{monitors.length}
+                {monitorIdx === 999 ? 'All' : `${monitorIdx + 1}/${monitors.length}`}
               </span>
             </button>
           )}
@@ -1323,6 +1401,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                       Display {i + 1}/{monitors.length} ({m.width}×{m.height})
                     </option>
                   ))}
+                  {monitors.length > 1 && (
+                    <option value={999}>
+                      All Displays Combined ({monitors.length} screens)
+                    </option>
+                  )}
                 </select>
                 <div className="grid grid-cols-2 gap-1.5">
                   {monitors.length > 1 && (
@@ -1379,24 +1462,54 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   </option>
                 ))}
               </select>
-              <div className="grid grid-cols-2 p-0.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-[11px]">
+              <div className="grid grid-cols-3 p-0.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-[11px]">
                 <button
                   onClick={() => setPixelMode('fit')}
                   className={`py-1 rounded-md font-medium transition ${
                     pixelMode === 'fit' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
                   }`}
+                  title="Scale cleanly up or down to fit your screen"
                 >
-                  Fit Window
+                  Fit
                 </button>
                 <button
-                  onClick={() => setPixelMode('native')}
+                  onClick={() => {
+                    setPixelMode('pan');
+                    if (matchLocalRes) applyStreamSettings(monitorIdx, quality, audioEnabled, false);
+                  }}
                   className={`py-1 rounded-md font-medium transition ${
-                    pixelMode === 'native' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                    pixelMode === 'pan' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
                   }`}
+                  title="Full 1:1 native pixels — move mouse to pan smoothly across larger screens"
                 >
-                  1:1 Native
+                  1:1 Pan
+                </button>
+                <button
+                  onClick={() => {
+                    setPixelMode('scroll');
+                    if (matchLocalRes) applyStreamSettings(monitorIdx, quality, audioEnabled, false);
+                  }}
+                  className={`py-1 rounded-md font-medium transition ${
+                    pixelMode === 'scroll' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Full 1:1 native pixels with manual scrollbars"
+                >
+                  1:1 Scroll
                 </button>
               </div>
+              {pixelMode === 'fit' && (
+                <button
+                  type="button"
+                  onClick={() => applyStreamSettings(monitorIdx, quality, audioEnabled, !matchLocalRes)}
+                  className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-300 transition"
+                  title="Downscale larger remote screens to your window resolution to save bandwidth"
+                >
+                  <span>Match My Window Size</span>
+                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${matchLocalRes ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-500'}`}>
+                    {matchLocalRes ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -1531,8 +1644,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       <div className="flex-1 flex min-h-0 relative">
         {!backgroundOnly && (
         <div
-          className={`flex-1 flex bg-[#06080D] relative p-2 ${hudCollapsed ? 'pt-3' : 'pt-14'} ${
-            pixelMode === 'native'
+          ref={viewportRef}
+          onMouseMove={handleViewportMouseMove}
+          className={`flex-1 flex bg-[#06080D] relative p-1.5 ${hudCollapsed ? 'pt-3' : 'pt-14'} ${
+            displayDims.overflows
               ? 'items-start justify-start overflow-auto'
               : 'items-center justify-center overflow-hidden'
           }`}
@@ -1561,7 +1676,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             </div>
           )}
 
-          <div className="relative flex items-center justify-center max-w-full max-h-full">
+          <div
+            className={`relative shrink-0 ${status === 'connected' ? 'block' : 'hidden'}`}
+            style={{ width: `${displayDims.w}px`, height: `${displayDims.h}px` }}
+          >
             <canvas
               ref={canvasRef}
               tabIndex={0}
@@ -1575,10 +1693,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               onWheel={handleCanvasWheel}
               onKeyDown={(e) => handleCanvasKey(e, true)}
               onKeyUp={(e) => handleCanvasKey(e, false)}
+              style={{ width: `${displayDims.w}px`, height: `${displayDims.h}px` }}
               className={`rounded-lg border border-[#1F2937] shadow-2xl focus:outline-none focus:ring-1 focus:ring-zinc-400/50 ${
                 laserMode ? 'cursor-crosshair' : ''
-              } ${
-                pixelMode === 'native' ? 'shrink-0' : 'max-w-full max-h-full object-contain'
               } ${status === 'connected' ? 'block' : 'hidden'}`}
             />
             {laserDot && (

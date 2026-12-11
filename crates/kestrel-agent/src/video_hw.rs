@@ -1,7 +1,19 @@
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
 
 /// Hardware-accelerated H.264 encoder backend detected on the host machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,49 +50,57 @@ impl HwEncoderKind {
     }
 }
 
-/// Detect the fastest available H.264 encoder via `ffmpeg -encoders` (cached once per process).
-pub fn detect_hw_encoder() -> Option<HwEncoderKind> {
-    let out = Command::new("ffmpeg")
+/// Return ordered list of available H.264 encoder candidates (fastest HW first, libx264 fallback last).
+pub fn detect_hw_encoders() -> Vec<HwEncoderKind> {
+    let Ok(out) = hidden_command("ffmpeg")
         .args(["-hide_banner", "-encoders"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     if !out.status.success() {
-        return None;
+        return Vec::new();
     }
     let text = String::from_utf8_lossy(&out.stdout);
+    let mut list = Vec::new();
     #[cfg(target_os = "macos")]
     {
         if text.contains("h264_videotoolbox") {
-            return Some(HwEncoderKind::VideoToolbox);
+            list.push(HwEncoderKind::VideoToolbox);
         }
     }
     #[cfg(target_os = "windows")]
     {
         if text.contains("h264_nvenc") {
-            return Some(HwEncoderKind::Nvenc);
+            list.push(HwEncoderKind::Nvenc);
         }
         if text.contains("h264_qsv") {
-            return Some(HwEncoderKind::Qsv);
+            list.push(HwEncoderKind::Qsv);
         }
         if text.contains("h264_amf") {
-            return Some(HwEncoderKind::Amf);
+            list.push(HwEncoderKind::Amf);
         }
     }
     #[cfg(target_os = "linux")]
     {
         if text.contains("h264_nvenc") {
-            return Some(HwEncoderKind::Nvenc);
+            list.push(HwEncoderKind::Nvenc);
         }
         if text.contains("h264_vaapi") {
-            return Some(HwEncoderKind::Vaapi);
+            list.push(HwEncoderKind::Vaapi);
         }
     }
     if text.contains("libx264") {
-        return Some(HwEncoderKind::Libx264);
+        list.push(HwEncoderKind::Libx264);
     }
-    None
+    list
+}
+
+/// Detect the fastest available H.264 encoder via `ffmpeg -encoders`.
+pub fn detect_hw_encoder() -> Option<HwEncoderKind> {
+    detect_hw_encoders().into_iter().next()
 }
 
 pub struct EncodedH264Unit {
@@ -109,7 +129,7 @@ impl H264StreamEncoder {
         let br_s = format!("{}k", bitrate_kbps.clamp(1500, 45_000));
         let max_s = format!("{}k", (bitrate_kbps * 3 / 2).clamp(2500, 60_000));
 
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = hidden_command("ffmpeg");
         cmd.args([
             "-hide_banner",
             "-loglevel",
