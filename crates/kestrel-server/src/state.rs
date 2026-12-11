@@ -59,6 +59,7 @@ impl AppState {
 
         if let Ok(stored) = self.db.list_devices() {
             for d in stored {
+                let (notes, tags) = self.get_device_meta(&d.device_id);
                 by_id.insert(
                     d.device_id.clone(),
                     DeviceSummary {
@@ -76,6 +77,8 @@ impl AppState {
                         last_seen: d.last_seen,
                         telemetry: None,
                         pairing_code_active: false,
+                        notes,
+                        tags,
                     },
                 );
             }
@@ -93,6 +96,7 @@ impl AppState {
                 "Pangolin WSS Relay".to_string()
             };
 
+            let (notes, tags) = self.get_device_meta(&a.device_id);
             by_id.insert(
                 a.device_id.clone(),
                 DeviceSummary {
@@ -110,6 +114,8 @@ impl AppState {
                     last_seen: chrono::Utc::now().to_rfc3339(),
                     telemetry: a.telemetry.clone(),
                     pairing_code_active: a.pairing_code.is_some(),
+                    notes,
+                    tags,
                 },
             );
         }
@@ -117,6 +123,29 @@ impl AppState {
         let mut list: Vec<DeviceSummary> = by_id.into_values().collect();
         list.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
         list
+    }
+
+    pub fn get_device_meta(&self, device_id: &str) -> (String, Vec<String>) {
+        if let Ok(Some(raw)) = self.db.get_setting(&format!("device_meta:{}", device_id)) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let notes = v
+                    .get("notes")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let tags = v
+                    .get("tags")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return (notes, tags);
+            }
+        }
+        (String::new(), Vec::new())
     }
 
     pub fn persist_connected_agent(&self, agent: &ConnectedAgent) {

@@ -165,6 +165,10 @@ pub struct DeviceSummary {
     pub last_seen: String,
     pub telemetry: Option<DeviceTelemetry>,
     pub pairing_code_active: bool,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Messages sent over the signaling WebSocket between Agent <-> Server <-> Controller.

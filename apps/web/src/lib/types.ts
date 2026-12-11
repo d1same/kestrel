@@ -80,6 +80,55 @@ export interface DeviceSummary {
   last_seen: string;
   telemetry?: DeviceTelemetry | null;
   pairing_code_active: boolean;
+  notes?: string;
+  tags?: string[];
+}
+
+export interface FullDiagnosticsReport {
+  hardware: {
+    manufacturer: string;
+    model: string;
+    serial_number: string;
+    bios_version: string;
+    gpus: string[];
+    hw_encoder?: string | null;
+  };
+  hostname: string;
+  os_name: string;
+  os_version: string;
+  kernel_version: string;
+  arch: string;
+  uptime_secs: number;
+  cpu_brand: string;
+  physical_cores: number;
+  logical_cores: number;
+  cpu_freq_mhz: number;
+  cpu_usage_percent: number;
+  ram_used_mb: number;
+  ram_total_mb: number;
+  swap_used_mb: number;
+  swap_total_mb: number;
+  disks: Array<{
+    name: string;
+    mount_point: string;
+    file_system: string;
+    used_gb: number;
+    total_gb: number;
+    is_removable: boolean;
+  }>;
+  networks: Array<{
+    name: string;
+    mac: string;
+    ips: string[];
+    rx_mb: number;
+    tx_mb: number;
+  }>;
+  processes: Array<{
+    pid: number;
+    name: string;
+    memory_mb: number;
+    cpu_percent: number;
+  }>;
 }
 
 export interface SupportLinkRecord {

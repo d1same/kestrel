@@ -25,6 +25,10 @@ import {
   ChevronRight,
   ArrowUp,
   RefreshCw,
+  Camera,
+  Crosshair,
+  Keyboard,
+  RotateCcw,
 } from 'lucide-react';
 import { E2eeRemoteSession } from '../lib/session';
 import { blake3Hex, fromBase64, toBase64 } from '../lib/crypto';
@@ -33,19 +37,21 @@ import {
   LowLatencyAudioPlayer,
   WebCodecsH264Player,
 } from '../lib/media';
+import { DeviceDiagnosticsTab } from './DeviceDiagnosticsTab';
 import {
   Capabilities,
   ChannelId,
   DeviceSummary,
   E2eePayload,
   FileEntry,
+  FullDiagnosticsReport,
   MonitorInfo,
 } from '../lib/types';
 
 interface RemoteSessionViewProps {
   device: DeviceSummary;
   username: string;
-  initialTab?: 'files' | 'terminal' | 'tools' | 'chat';
+  initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat';
   initialMonitor?: number;
   pairingCode?: string;
   onExit: () => void;
@@ -137,9 +143,16 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [clipboardSync, setClipboardSync] = useState<boolean>(true);
   const [recording, setRecording] = useState<boolean>(false);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(Boolean(initialTab));
-  const [drawerTab, setDrawerTab] = useState<'files' | 'terminal' | 'tools' | 'chat'>(
-    initialTab || 'files'
+  const [drawerTab, setDrawerTab] = useState<'info' | 'files' | 'terminal' | 'tools' | 'chat'>(
+    initialTab || 'info'
   );
+  const [laserMode, setLaserMode] = useState<boolean>(false);
+  const [laserDot, setLaserDot] = useState<{ x: number; y: number } | null>(null);
+  const [typeSecretText, setTypeSecretText] = useState<string>('');
+  const [latencyHistory, setLatencyHistory] = useState<number[]>([]);
+  const [diagReport, setDiagReport] = useState<FullDiagnosticsReport | null>(null);
+  const [diagLoading, setDiagLoading] = useState<boolean>(false);
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [mobilePadOpen, setMobilePadOpen] = useState<boolean>(
     typeof window !== 'undefined' && window.innerWidth < 768
   );
@@ -152,13 +165,6 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   // Chat state
   const [chatMessages, setChatMessages] = useState<Array<{ sender: string; text: string }>>([]);
   const [chatInput, setChatInput] = useState<string>('');
-
-  // Plugin Inspector state
-  const [inspectorData, setInspectorData] = useState<{
-    host?: string;
-    kernel?: string;
-    processes?: Array<{ pid: number; name: string; memory_mb: number; cpu: number }>;
-  } | null>(null);
 
   // Mobile trackpad cursor state
   const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
@@ -237,7 +243,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             });
           }
         },
-        onLatency: (ms) => setLatencyMs(ms),
+        onLatency: (ms) => {
+          setLatencyMs(ms);
+          setLatencyHistory((prev) => [...prev.slice(-29), ms]);
+        },
         onPayload: (_channel, payload) => handleIncomingPayload(payload),
         onClosed: (reason) => {
           setStatus('error');
@@ -261,6 +270,24 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [device.device_id]);
+
+  // Auto-fetch deep hardware & serial report when Info tab is opened
+  const fetchDiagnostics = () => {
+    setDiagLoading(true);
+    sessionRef.current?.sendPayload(ChannelId.Plugin, {
+      kind: 'plugin_message',
+      plugin_id: 'system-inspector',
+      action: 'full_report',
+      payload_json: '{}',
+    });
+  };
+
+  useEffect(() => {
+    if (drawerOpen && drawerTab === 'info' && status === 'connected' && !diagReport) {
+      fetchDiagnostics();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drawerOpen, drawerTab, status]);
 
   // Initialize xterm.js when Terminal tab is opened
   useEffect(() => {
@@ -418,11 +445,18 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         break;
       }
       case 'plugin_message': {
-        if (payload.plugin_id === 'system-inspector' && payload.action === 'summary_result') {
+        if (payload.plugin_id === 'system-inspector') {
           try {
-            setInspectorData(JSON.parse(payload.payload_json));
+            const parsed = JSON.parse(payload.payload_json);
+            if (payload.action === 'full_report_result') {
+              setDiagReport(parsed as FullDiagnosticsReport);
+              setDiagLoading(false);
+            } else if (payload.action === 'action_result') {
+              setActionFeedback(parsed.message || (parsed.ok ? 'Done' : 'Failed'));
+              setTimeout(() => setActionFeedback(null), 3500);
+            }
           } catch {
-            // ignore
+            setDiagLoading(false);
           }
         }
         break;
@@ -468,21 +502,66 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     btn === 2 ? 'right' : btn === 1 ? 'middle' : 'left';
 
   const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (viewOnly || !grantedCaps.input_control) return;
     const { x, y } = normCoords(e);
+    if (laserMode) {
+      if (e.buttons === 1) {
+        setLaserDot({ x, y });
+        sessionRef.current?.sendPayload(ChannelId.Annotation, {
+          kind: 'annotation_point',
+          x,
+          y,
+          color: '#ef4444',
+          clear: false,
+        });
+      }
+      return;
+    }
+    if (viewOnly || !grantedCaps.input_control) return;
     sessionRef.current?.sendPayload(ChannelId.Input, { kind: 'mouse_move', x, y });
   };
 
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const { x, y } = normCoords(e);
+    if (laserMode) {
+      setLaserDot({ x, y });
+      sessionRef.current?.sendPayload(ChannelId.Annotation, {
+        kind: 'annotation_point',
+        x,
+        y,
+        color: '#ef4444',
+        clear: false,
+      });
+      setTimeout(() => setLaserDot(null), 1600);
+      return;
+    }
     if (viewOnly || !grantedCaps.input_control) return;
     e.currentTarget.focus();
-    const { x, y } = normCoords(e);
     sessionRef.current?.sendPayload(ChannelId.Input, {
       kind: 'mouse_button',
       button: mapMouseBtn(e.button),
       pressed: true,
       x,
       y,
+    });
+  };
+
+  const handleTakeScreenshot = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const url = canvas.toDataURL('image/png');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `kestrel-${device.name}-${Date.now()}.png`;
+    a.click();
+  };
+
+  const handleRunMaintenance = (cmd: string, confirmMsg?: string) => {
+    if (confirmMsg && !window.confirm(confirmMsg)) return;
+    sessionRef.current?.sendPayload(ChannelId.Plugin, {
+      kind: 'plugin_message',
+      plugin_id: 'system-inspector',
+      action: 'maintenance',
+      payload_json: JSON.stringify({ cmd }),
     });
   };
 
@@ -744,6 +823,26 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </button>
 
           <button
+            onClick={handleTakeScreenshot}
+            className="p-1.5 rounded-lg border shrink-0 bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white transition"
+            title="Save Instant 4:4:4 PNG Screenshot"
+          >
+            <Camera className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={() => setLaserMode((v) => !v)}
+            className={`p-1.5 rounded-lg border shrink-0 transition ${
+              laserMode
+                ? 'bg-red-500/20 border-red-500/50 text-red-400'
+                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+            }`}
+            title={laserMode ? 'Exit Laser Pointer Mode' : 'Laser Pointer (Point without clicking)'}
+          >
+            <Crosshair className="w-3.5 h-3.5" />
+          </button>
+
+          <button
             onClick={toggleRecording}
             className={`p-1.5 rounded-lg border transition ${
               recording
@@ -824,20 +923,30 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             </div>
           )}
 
-          <canvas
-            ref={canvasRef}
-            tabIndex={0}
-            onContextMenu={(e) => e.preventDefault()}
-            onMouseMove={handleCanvasMouseMove}
-            onMouseDown={handleCanvasMouseDown}
-            onMouseUp={handleCanvasMouseUp}
-            onWheel={handleCanvasWheel}
-            onKeyDown={(e) => handleCanvasKey(e, true)}
-            onKeyUp={(e) => handleCanvasKey(e, false)}
-            className={`rounded-lg border border-[#1F2937] shadow-2xl focus:outline-none focus:ring-1 focus:ring-cyan-400/50 ${
-              pixelMode === 'native' ? 'shrink-0' : 'max-w-full max-h-full object-contain'
-            } ${status === 'connected' ? 'block' : 'hidden'}`}
-          />
+          <div className="relative flex items-center justify-center max-w-full max-h-full">
+            <canvas
+              ref={canvasRef}
+              tabIndex={0}
+              onContextMenu={(e) => e.preventDefault()}
+              onMouseMove={handleCanvasMouseMove}
+              onMouseDown={handleCanvasMouseDown}
+              onMouseUp={handleCanvasMouseUp}
+              onWheel={handleCanvasWheel}
+              onKeyDown={(e) => handleCanvasKey(e, true)}
+              onKeyUp={(e) => handleCanvasKey(e, false)}
+              className={`rounded-lg border border-[#1F2937] shadow-2xl focus:outline-none focus:ring-1 focus:ring-zinc-400/50 ${
+                laserMode ? 'cursor-crosshair' : ''
+              } ${
+                pixelMode === 'native' ? 'shrink-0' : 'max-w-full max-h-full object-contain'
+              } ${status === 'connected' ? 'block' : 'hidden'}`}
+            />
+            {laserDot && (
+              <div
+                className="pointer-events-none absolute w-7 h-7 -ml-3.5 -mt-3.5 rounded-full border-2 border-red-500 bg-red-500/30 animate-ping"
+                style={{ left: `${laserDot.x * 100}%`, top: `${laserDot.y * 100}%` }}
+              />
+            )}
+          </div>
 
           {/* Bottom-Left Zero-Trust E2EE Watermark */}
           <div className="absolute bottom-3 left-3 pointer-events-none hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#131822]/85 backdrop-blur border border-[#1F2937] text-[11px] text-slate-300">
@@ -849,11 +958,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         {/* Right-Edge Collapsible Glass Drawer */}
         {drawerOpen && (
           <aside className="w-80 max-w-[90vw] bg-[#131822] border-l border-[#1F2937] flex flex-col pt-14 z-20">
-            <div className="grid grid-cols-4 gap-1 p-2 border-b border-[#1F2937]">
+            <div className="grid grid-cols-5 gap-1 p-2 border-b border-zinc-800">
               {(
                 [
+                  { id: 'info', label: 'Info', icon: Cpu },
                   { id: 'files', label: 'Files', icon: FolderOpen },
-                  { id: 'terminal', label: 'Terminal', icon: Terminal },
+                  { id: 'terminal', label: 'Shell', icon: Terminal },
                   { id: 'tools', label: 'Tools', icon: Wrench },
                   { id: 'chat', label: 'Chat', icon: MessageSquare },
                 ] as const
@@ -861,10 +971,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 <button
                   key={id}
                   onClick={() => setDrawerTab(id)}
-                  className={`flex flex-col items-center gap-1 py-1.5 rounded-lg text-[11px] font-medium transition ${
+                  className={`flex flex-col items-center gap-1 py-1.5 rounded-lg text-[10px] font-medium transition ${
                     drawerTab === id
-                      ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
-                      : 'text-slate-400 hover:text-white'
+                      ? 'bg-zinc-800 text-zinc-100 border border-zinc-700'
+                      : 'text-zinc-400 hover:text-white'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5" />
@@ -874,6 +984,25 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             </div>
 
             <div className="flex-1 overflow-y-auto p-3">
+              {drawerTab === 'info' && (
+                <DeviceDiagnosticsTab
+                  report={diagReport}
+                  loading={diagLoading}
+                  latencyHistory={latencyHistory}
+                  actionFeedback={actionFeedback}
+                  onRefresh={fetchDiagnostics}
+                  onKillProcess={(pid, name) => {
+                    if (!window.confirm(`End process ${name} (PID ${pid}) on ${device.name}?`)) return;
+                    sessionRef.current?.sendPayload(ChannelId.Plugin, {
+                      kind: 'plugin_message',
+                      plugin_id: 'system-inspector',
+                      action: 'kill_process',
+                      payload_json: JSON.stringify({ pid }),
+                    });
+                    setTimeout(fetchDiagnostics, 600);
+                  }}
+                />
+              )}
               {drawerTab === 'files' && (
                 <div className="space-y-3">
                   <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
@@ -1094,40 +1223,84 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                     </button>
                   </div>
 
-                  {/* Built-in Extensible Plugin Demo: System Inspector */}
-                  <div className="pt-2 border-t border-[#1F2937] space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold flex items-center gap-1.5">
-                        <Cpu className="w-3.5 h-3.5 text-cyan-400" />
-                        Plugin: System Inspector
-                      </span>
-                      <button
-                        onClick={() =>
-                          sessionRef.current?.sendPayload(ChannelId.Plugin, {
-                            kind: 'plugin_message',
-                            plugin_id: 'system-inspector',
-                            action: 'summary',
-                            payload_json: '{}',
-                          })
-                        }
-                        className="text-[11px] text-cyan-400 hover:text-cyan-300"
-                      >
-                        Fetch
-                      </button>
+                  {/* Paste-Bypass: Type Secret Directly as Keystrokes (Never touches remote clipboard!) */}
+                  <div className="pt-2 border-t border-zinc-800 space-y-2">
+                    <div className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold flex items-center gap-1.5">
+                      <Keyboard className="w-3.5 h-3.5" />
+                      Type Secret (Bypass Paste-Block)
                     </div>
-                    {inspectorData?.processes && (
-                      <div className="space-y-1 max-h-48 overflow-y-auto font-mono text-[10px]">
-                        {inspectorData.processes.map((p) => (
-                          <div
-                            key={p.pid}
-                            className="flex justify-between px-2 py-1 rounded bg-[#0B0E14] text-slate-300"
-                          >
-                            <span className="truncate max-w-[140px]">{p.name}</span>
-                            <span className="text-cyan-400">{p.memory_mb} MB</span>
-                          </div>
-                        ))}
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!typeSecretText) return;
+                        sessionRef.current?.sendPayload(ChannelId.Input, {
+                          kind: 'text_input',
+                          text: typeSecretText,
+                        });
+                        setTypeSecretText('');
+                        setActionFeedback('Typed text directly as keystrokes');
+                        setTimeout(() => setActionFeedback(null), 2500);
+                      }}
+                      className="flex gap-1.5"
+                    >
+                      <input
+                        type="password"
+                        value={typeSecretText}
+                        onChange={(e) => setTypeSecretText(e.target.value)}
+                        placeholder="Password / command to type..."
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="px-2.5 py-1.5 rounded-lg bg-zinc-100 text-zinc-950 text-xs font-medium shrink-0"
+                      >
+                        Type
+                      </button>
+                    </form>
+                  </div>
+
+                  {/* IT Quick Maintenance Actions */}
+                  <div className="pt-2 border-t border-zinc-800 space-y-2">
+                    <div className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold">
+                      IT Support Actions
+                    </div>
+                    {actionFeedback && (
+                      <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-400">
+                        {actionFeedback}
                       </div>
                     )}
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                      <button
+                        onClick={() => handleRunMaintenance('flush_dns')}
+                        className="py-2 px-2 rounded-lg bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-zinc-200"
+                      >
+                        Flush DNS
+                      </button>
+                      <button
+                        onClick={() => handleRunMaintenance('open_device_manager')}
+                        className="py-2 px-2 rounded-lg bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-zinc-200"
+                      >
+                        Device Mgr
+                      </button>
+                      <button
+                        onClick={() => handleRunMaintenance('open_system_info')}
+                        className="py-2 px-2 rounded-lg bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-zinc-200"
+                      >
+                        msinfo32
+                      </button>
+                      <button
+                        onClick={() =>
+                          handleRunMaintenance(
+                            'reboot',
+                            `Reboot ${device.name} in 5 seconds?`
+                          )
+                        }
+                        className="py-2 px-2 rounded-lg bg-red-500/10 hover:bg-red-500/20 border border-red-500/25 text-red-400 flex items-center justify-center gap-1"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Reboot PC
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

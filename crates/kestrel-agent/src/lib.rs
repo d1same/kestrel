@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod capture;
+pub mod diagnostics;
 pub mod files;
 pub mod input;
 pub mod shell;
@@ -1004,34 +1005,54 @@ fn handle_e2ee_payload(
             action,
             payload_json,
         } => {
-            if plugin_id == "system-inspector" && action == "summary" {
-                let mut sys = System::new_all();
-                sys.refresh_all();
-                let top_procs: Vec<serde_json::Value> = sys
-                    .processes()
-                    .values()
-                    .take(15)
-                    .map(|p| {
-                        serde_json::json!({
-                            "pid": p.pid().as_u32(),
-                            "name": p.name().to_string_lossy(),
-                            "memory_mb": p.memory() / (1024 * 1024),
-                            "cpu": p.cpu_usage(),
-                        })
-                    })
-                    .collect();
-                let resp = E2eePayload::PluginMessage {
-                    plugin_id,
-                    action: "summary_result".into(),
-                    payload_json: serde_json::json!({
-                        "host": System::host_name().unwrap_or_default(),
-                        "kernel": System::kernel_version().unwrap_or_default(),
-                        "processes": top_procs,
-                        "echo": payload_json,
-                    })
-                    .to_string(),
-                };
-                send_encrypted_payload(session_id, ChannelId::Plugin, &resp, &sess.cipher, out_tx);
+            if plugin_id == "system-inspector" {
+                match action.as_str() {
+                    "summary" | "full_report" => {
+                        let sid = session_id.to_string();
+                        let cipher = Arc::clone(&sess.cipher);
+                        let tx = out_tx.clone();
+                        std::thread::spawn(move || {
+                            let report = diagnostics::collect_full_report();
+                            if let Ok(json) = serde_json::to_string(&report) {
+                                let resp = E2eePayload::PluginMessage {
+                                    plugin_id: "system-inspector".into(),
+                                    action: "full_report_result".into(),
+                                    payload_json: json,
+                                };
+                                send_encrypted_payload(&sid, ChannelId::Plugin, &resp, &cipher, &tx);
+                            }
+                        });
+                    }
+                    "kill_process" if caps.shell || caps.input_control => {
+                        let pid = serde_json::from_str::<serde_json::Value>(&payload_json)
+                            .ok()
+                            .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+                            .unwrap_or(0) as u32;
+                        let (ok, message) = diagnostics::kill_process_by_pid(pid);
+                        let resp = E2eePayload::PluginMessage {
+                            plugin_id: "system-inspector".into(),
+                            action: "action_result".into(),
+                            payload_json: serde_json::json!({ "ok": ok, "message": message })
+                                .to_string(),
+                        };
+                        send_encrypted_payload(session_id, ChannelId::Plugin, &resp, &sess.cipher, out_tx);
+                    }
+                    "maintenance" if caps.input_control => {
+                        let cmd = serde_json::from_str::<serde_json::Value>(&payload_json)
+                            .ok()
+                            .and_then(|v| v.get("cmd").and_then(|c| c.as_str()).map(|s| s.to_string()))
+                            .unwrap_or_default();
+                        let (ok, message) = diagnostics::run_maintenance_command(&cmd);
+                        let resp = E2eePayload::PluginMessage {
+                            plugin_id: "system-inspector".into(),
+                            action: "action_result".into(),
+                            payload_json: serde_json::json!({ "ok": ok, "message": message })
+                                .to_string(),
+                        };
+                        send_encrypted_payload(session_id, ChannelId::Plugin, &resp, &sess.cipher, out_tx);
+                    }
+                    _ => {}
+                }
             }
         }
         _ => {}

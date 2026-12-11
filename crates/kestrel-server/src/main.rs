@@ -98,6 +98,14 @@ struct WolReq {
     mac_address: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct DeviceMetaReq {
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FleetPolicies {
     default_capabilities: Capabilities,
@@ -684,6 +692,39 @@ async fn api_list_devices(State(state): State<Arc<AppState>>, headers: HeaderMap
     Json(state.list_device_summaries()).into_response()
 }
 
+async fn api_update_device_meta(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(req): Json<DeviceMetaReq>,
+) -> Response {
+    if resolve_auth(&state, &headers, None).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let clean_tags: Vec<String> = req
+        .tags
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .take(8)
+        .collect();
+    let payload = DeviceMetaReq {
+        notes: req.notes.chars().take(500).collect(),
+        tags: clean_tags,
+    };
+    let Ok(json) = serde_json::to_string(&payload) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if state
+        .db
+        .set_setting(&format!("device_meta:{}", device_id), &json)
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    Json(payload).into_response()
+}
+
 async fn api_delete_device(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -1236,6 +1277,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/settings/policies", get(api_get_policies).put(api_put_policies))
         .route("/api/devices", get(api_list_devices))
         .route("/api/devices/{device_id}", delete(api_delete_device))
+        .route("/api/devices/{device_id}/meta", axum::routing::put(api_update_device_meta))
         .route("/api/devices/{device_id}/wol", post(api_wake_device))
         .route(
             "/api/support-links",

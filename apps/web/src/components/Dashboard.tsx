@@ -23,6 +23,8 @@ import {
   RefreshCw,
   Sun,
   Moon,
+  Cpu,
+  StickyNote,
 } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
 import { buildAgentWsUrl, buildPublicBaseUrl, copyText } from '../lib/clipboard';
@@ -84,9 +86,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const [activeSession, setActiveSession] = useState<{
     device: DeviceSummary;
-    initialTab?: 'files' | 'terminal' | 'tools' | 'chat';
+    initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat';
     initialMonitor?: number;
     pairingCode?: string;
+  } | null>(null);
+
+  const [editingMeta, setEditingMeta] = useState<{
+    device: DeviceSummary;
+    notes: string;
+    tagsText: string;
   } | null>(null);
 
   useEffect(() => {
@@ -103,7 +111,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const [pairingPrompt, setPairingPrompt] = useState<{
     device: DeviceSummary;
-    initialTab?: 'files' | 'terminal' | 'tools' | 'chat';
+    initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat';
   } | null>(null);
   const [pairingInput, setPairingInput] = useState('');
   const [toast, setToast] = useState<string | null>(null);
@@ -199,7 +207,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const startConnect = (
     device: DeviceSummary,
-    initialTab?: 'files' | 'terminal' | 'tools' | 'chat'
+    initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat'
   ) => {
     if (!device.online) {
       showToast(`${device.name} is offline. Use Wake-on-LAN if it is on your LAN.`);
@@ -517,6 +525,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             )}
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              onClick={() =>
+                                setEditingMeta({
+                                  device: d,
+                                  notes: d.notes || '',
+                                  tagsText: (d.tags || []).join(', '),
+                                })
+                              }
+                              aria-label={`Edit notes for ${d.name}`}
+                              title="Edit Device Notes & Tags"
+                              className="text-[var(--k-text-subtle)] hover:text-[var(--k-text)]"
+                            >
+                              <StickyNote className="w-3.5 h-3.5" />
+                            </button>
                             <Lock
                               className={`w-3.5 h-3.5 ${
                                 d.online ? 'text-emerald-500' : 'text-[var(--k-text-subtle)]'
@@ -586,7 +608,29 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                        {(d.notes || (d.tags && d.tags.length > 0)) && (
+                          <div className="space-y-1">
+                            {d.tags && d.tags.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {d.tags.map((t) => (
+                                  <span
+                                    key={t}
+                                    className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)]"
+                                  >
+                                    {t}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {d.notes && (
+                              <p className="text-[11px] text-[var(--k-text-muted)] line-clamp-2">
+                                {d.notes}
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-4 gap-1.5 pt-0.5">
                           {d.online ? (
                             <>
                               <button
@@ -594,6 +638,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 className="py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs transition"
                               >
                                 Connect
+                              </button>
+                              <button
+                                onClick={() => startConnect(d, 'info')}
+                                className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1"
+                                title="Hardware Specs, Serial Number, Disks & Processes"
+                              >
+                                <Cpu className="w-3.5 h-3.5" />
+                                Info
                               </button>
                               <button
                                 onClick={() => startConnect(d, 'terminal')}
@@ -613,7 +665,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           ) : (
                             <button
                               onClick={() => handleWol(d)}
-                              className="col-span-3 py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1.5"
+                              className="col-span-4 py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1.5"
                             >
                               <Power className="w-3.5 h-3.5" />
                               Send Wake-on-LAN
@@ -868,6 +920,63 @@ export const Dashboard: React.FC<DashboardProps> = ({
           )}
         </main>
       </div>
+
+      {editingMeta && (
+        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-md bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-5 space-y-3.5"
+          >
+            <h2 className="text-sm font-semibold">Notes & Tags — {editingMeta.device.name}</h2>
+            <div>
+              <label className="block text-xs text-[var(--k-text-muted)] mb-1">
+                Tags (comma-separated)
+              </label>
+              <input
+                type="text"
+                value={editingMeta.tagsText}
+                onChange={(e) => setEditingMeta({ ...editingMeta, tagsText: e.target.value })}
+                placeholder="Studio, Family, Editing, Linux"
+                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[var(--k-text-muted)] mb-1">Support Notes</label>
+              <textarea
+                rows={3}
+                value={editingMeta.notes}
+                onChange={(e) => setEditingMeta({ ...editingMeta, notes: e.target.value })}
+                placeholder="e.g. Purchase date, GPU model, warranty or BitLocker hint..."
+                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs resize-none"
+              />
+            </div>
+            <div className="flex gap-2">
+              <button
+                onClick={() => setEditingMeta(null)}
+                className="flex-1 py-2 rounded-lg bg-[var(--k-surface-2)] text-xs font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={async () => {
+                  const tags = editingMeta.tagsText
+                    .split(',')
+                    .map((t) => t.trim())
+                    .filter(Boolean);
+                  await api.updateDeviceMeta(editingMeta.device.device_id, editingMeta.notes, tags);
+                  setEditingMeta(null);
+                  await refreshDevices(true);
+                  showToast('Device notes & tags saved');
+                }}
+                className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showSupportModal && (
         <SupportLinkModal
