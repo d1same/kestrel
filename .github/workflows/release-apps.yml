@@ -19,14 +19,26 @@ jobs:
       - name: Build Inno Setup Installer (KestrelSetup-x64.exe)
         shell: pwsh
         run: |
-          iscc packaging\windows\kestrel-setup.iss
+          $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+          $iscc = if ($cmd) { $cmd.Source } else { $null }
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc packaging\windows\kestrel-setup.iss
       - name: Optional Authenticode Code Signing (when cert secrets configured)
-        if: ${{ secrets.WINDOWS_SIGN_CERT_B64 != '' }}
         shell: pwsh
         env:
           CERT_B64: ${{ secrets.WINDOWS_SIGN_CERT_B64 }}
           CERT_PASS: ${{ secrets.WINDOWS_SIGN_CERT_PASS }}
         run: |
+          if (-not $env:CERT_B64) {
+            Write-Host "Skipping Authenticode signing (WINDOWS_SIGN_CERT_B64 secret not set)."
+            exit 0
+          }
           $pfx = Join-Path $env:TEMP "kestrel-sign.pfx"
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
           $st = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Select-Object -Last 1 -ExpandProperty FullName

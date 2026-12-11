@@ -32,6 +32,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+SIGN_IDENTITY="${APPLE_SIGN_IDENTITY:--}"
+codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" "$APP_DIR" 2>/dev/null || codesign --force --deep --sign - "$APP_DIR"
+
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "Kestrel ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$OUT_DIR/Kestrel-macOS.dmg"
 rm -rf "$STAGE"
