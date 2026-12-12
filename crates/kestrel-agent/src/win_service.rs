@@ -44,6 +44,42 @@ pub fn run_windows_service() -> anyhow::Result<()> {
     }
 }
 
+/// Register (or update) and start the `KestrelHostAgent` LocalSystem boot service via native Win32 SCM APIs.
+pub fn install_windows_service() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        imp::install_windows_service()
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("--install-service is only supported on Windows")
+    }
+}
+
+/// Stop the `KestrelHostAgent` service cleanly via native Win32 SCM APIs (no-op if not installed).
+pub fn stop_windows_service() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        imp::stop_windows_service()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+/// Stop and remove the `KestrelHostAgent` service via native Win32 SCM APIs (no-op if not installed).
+pub fn uninstall_windows_service() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        imp::uninstall_windows_service()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
@@ -51,7 +87,8 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GENERIC_ALL, HANDLE, WAIT_OBJECT_0,
+        CloseHandle, GetLastError, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+        ERROR_SERVICE_NOT_ACTIVE, GENERIC_ALL, HANDLE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::{
         DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary,
@@ -59,12 +96,17 @@ mod imp {
     };
     use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows_sys::Win32::System::Services::{
+        ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+        CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-        SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
-        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
-        SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-        SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
-        SERVICE_WIN32_OWN_PROCESS,
+        StartServiceW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
+        SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
+        SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+        SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP,
+        SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_READOBJECTS,
@@ -325,6 +367,190 @@ mod imp {
             anyhow::bail!(
                 "StartServiceCtrlDispatcherW failed (run via Windows Service Manager, not interactively)"
             );
+        }
+        Ok(())
+    }
+
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+
+    unsafe fn stop_and_wait(svc: SC_HANDLE) {
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        if ControlService(svc, SERVICE_CONTROL_STOP, &mut status) == 0 {
+            let err = GetLastError();
+            if err == ERROR_SERVICE_NOT_ACTIVE {
+                return;
+            }
+        }
+        for _ in 0..32 {
+            if QueryServiceStatus(svc, &mut status) == 0 || status.dwCurrentState == SERVICE_STOPPED {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    pub fn stop_windows_service() -> anyhow::Result<()> {
+        let name_w = wide(SERVICE_NAME);
+        unsafe {
+            let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+            if scm.is_null() {
+                anyhow::bail!("OpenSCManagerW failed (error {})", GetLastError());
+            }
+            let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_STOP | SERVICE_QUERY_STATUS);
+            if svc.is_null() {
+                let err = GetLastError();
+                CloseServiceHandle(scm);
+                if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                    return Ok(());
+                }
+                anyhow::bail!("OpenServiceW failed (error {})", err);
+            }
+            stop_and_wait(svc);
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+        }
+        Ok(())
+    }
+
+    pub fn uninstall_windows_service() -> anyhow::Result<()> {
+        let name_w = wide(SERVICE_NAME);
+        unsafe {
+            let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+            if scm.is_null() {
+                anyhow::bail!("OpenSCManagerW failed (error {})", GetLastError());
+            }
+            let svc = OpenServiceW(
+                scm,
+                name_w.as_ptr(),
+                SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE_ACCESS,
+            );
+            if svc.is_null() {
+                let err = GetLastError();
+                CloseServiceHandle(scm);
+                if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                    return Ok(());
+                }
+                anyhow::bail!("OpenServiceW failed (error {})", err);
+            }
+            stop_and_wait(svc);
+            let del_ok = DeleteService(svc);
+            let del_err = GetLastError();
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            if del_ok == 0 && del_err != ERROR_SERVICE_DOES_NOT_EXIST {
+                anyhow::bail!("DeleteService failed (error {})", del_err);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn install_windows_service() -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        let bin_path = format!("\"{}\" --service", exe.display());
+        let name_w = wide(SERVICE_NAME);
+        let display_w = wide("Kestrel Host Agent");
+        let bin_w = wide(&bin_path);
+        let mut desc_w = wide("Zero-port E2EE Kestrel Remote Host Agent (starts at boot before login)");
+
+        unsafe {
+            let scm = OpenSCManagerW(null(), null(), SC_MANAGER_ALL_ACCESS);
+            if scm.is_null() {
+                anyhow::bail!(
+                    "OpenSCManagerW failed (error {} — run as Administrator)",
+                    GetLastError()
+                );
+            }
+
+            let existing = OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS);
+            let svc = if !existing.is_null() {
+                stop_and_wait(existing);
+                let cfg_ok = ChangeServiceConfigW(
+                    existing,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    bin_w.as_ptr(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    null(),
+                    null(),
+                    display_w.as_ptr(),
+                );
+                if cfg_ok == 0 {
+                    let err = GetLastError();
+                    CloseServiceHandle(existing);
+                    CloseServiceHandle(scm);
+                    anyhow::bail!("ChangeServiceConfigW failed (error {})", err);
+                }
+                existing
+            } else {
+                let created = CreateServiceW(
+                    scm,
+                    name_w.as_ptr(),
+                    display_w.as_ptr(),
+                    SERVICE_ALL_ACCESS,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    bin_w.as_ptr(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    null(),
+                    null(),
+                );
+                if created.is_null() {
+                    let err = GetLastError();
+                    CloseServiceHandle(scm);
+                    anyhow::bail!("CreateServiceW failed (error {})", err);
+                }
+                created
+            };
+
+            let desc = SERVICE_DESCRIPTIONW {
+                lpDescription: desc_w.as_mut_ptr(),
+            };
+            let _ = ChangeServiceConfig2W(
+                svc,
+                SERVICE_CONFIG_DESCRIPTION,
+                (&desc as *const SERVICE_DESCRIPTIONW).cast(),
+            );
+
+            let mut actions = [
+                SC_ACTION {
+                    Type: SC_ACTION_RESTART,
+                    Delay: 3_000,
+                },
+                SC_ACTION {
+                    Type: SC_ACTION_RESTART,
+                    Delay: 5_000,
+                },
+                SC_ACTION {
+                    Type: SC_ACTION_RESTART,
+                    Delay: 10_000,
+                },
+            ];
+            let fail = SERVICE_FAILURE_ACTIONSW {
+                dwResetPeriod: 86_400,
+                lpRebootMsg: null_mut(),
+                lpCommand: null_mut(),
+                cActions: actions.len() as u32,
+                lpsaActions: actions.as_mut_ptr(),
+            };
+            let _ = ChangeServiceConfig2W(
+                svc,
+                SERVICE_CONFIG_FAILURE_ACTIONS,
+                (&fail as *const SERVICE_FAILURE_ACTIONSW).cast(),
+            );
+
+            let start_ok = StartServiceW(svc, 0, null());
+            let start_err = GetLastError();
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            if start_ok == 0 && start_err != ERROR_SERVICE_ALREADY_RUNNING {
+                anyhow::bail!("StartServiceW failed (error {})", start_err);
+            }
         }
         Ok(())
     }

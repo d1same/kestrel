@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Download, ShieldCheck, Clock, Terminal, CheckCircle2, AlertTriangle } from 'lucide-react';
+import { Download, ShieldCheck, Clock, Terminal, CheckCircle2, AlertTriangle, Copy, Check } from 'lucide-react';
 import { api } from '../lib/api';
+import { copyText } from '../lib/clipboard';
 
 interface PublicHelpPortalProps {
   token: string;
@@ -9,6 +10,14 @@ interface PublicHelpPortalProps {
 export const PublicHelpPortal: React.FC<PublicHelpPortalProps> = ({ token }) => {
   const [info, setInfo] = useState<Awaited<ReturnType<typeof api.publicSupportInfo>> | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+
+  const doCopy = async (id: string, val: string) => {
+    if (await copyText(val)) {
+      setCopied(id);
+      setTimeout(() => setCopied(null), 1600);
+    }
+  };
 
   useEffect(() => {
     api
@@ -75,18 +84,18 @@ export const PublicHelpPortal: React.FC<PublicHelpPortalProps> = ({ token }) => 
               {info.windows_exe_ready ? (
                 <>
                   <a
-                    href={info.downloads.windows_exe}
+                    href={info.downloads.windows_cmd}
                     className="w-full py-2.5 px-4 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-sm flex items-center justify-center gap-2 transition"
                   >
                     <Download className="w-4 h-4" />
-                    Download Kestrel Quick Support (.exe)
+                    Auto-Connect Quick Support for Windows (.cmd)
                   </a>
                   <a
-                    href={info.downloads.windows_cmd}
+                    href={info.downloads.windows_exe}
                     className="w-full py-2 px-4 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-2 transition"
                   >
-                    <Terminal className="w-3.5 h-3.5" />
-                    Pre-Filled Auto-Connect Launcher (.cmd)
+                    <Download className="w-3.5 h-3.5" />
+                    Or download kestrel-quicksupport.exe directly
                   </a>
                 </>
               ) : (
@@ -113,6 +122,34 @@ export const PublicHelpPortal: React.FC<PublicHelpPortalProps> = ({ token }) => 
                   <Terminal className="w-3.5 h-3.5" />
                   Linux Launcher
                 </a>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] space-y-1.5 text-[11px]">
+              <div className="text-[var(--k-text-muted)] font-medium">Manual connection details (if launching .exe directly):</div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--k-text-muted)]">Server:</span>
+                <code className="font-mono truncate flex-1 text-right">{info.server_ws_url}</code>
+                <button
+                  type="button"
+                  onClick={() => void doCopy('srv', info.server_ws_url)}
+                  className="p-1 rounded hover:bg-[var(--k-surface-2)]"
+                  aria-label="Copy server URL"
+                >
+                  {copied === 'srv' ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--k-text-muted)]">Token:</span>
+                <code className="font-mono truncate flex-1 text-right">{info.token}</code>
+                <button
+                  type="button"
+                  onClick={() => void doCopy('tok', info.token)}
+                  className="p-1 rounded hover:bg-[var(--k-surface-2)]"
+                  aria-label="Copy invite token"
+                >
+                  {copied === 'tok' ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                </button>
               </div>
             </div>
 

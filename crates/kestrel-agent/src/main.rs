@@ -62,6 +62,18 @@ struct Cli {
     #[arg(long)]
     service: bool,
 
+    /// Install/update and start the Windows LocalSystem boot service (requires Administrator)
+    #[arg(long)]
+    install_service: bool,
+
+    /// Stop the Windows LocalSystem boot service cleanly
+    #[arg(long)]
+    stop_service: bool,
+
+    /// Stop and uninstall the Windows LocalSystem boot service
+    #[arg(long)]
+    uninstall_service: bool,
+
     /// Internal flag: active-console child process managed by the Windows boot service
     #[arg(long, hide = true)]
     service_child: bool,
@@ -147,6 +159,15 @@ fn main() -> anyhow::Result<()> {
 
     if cli.service {
         return win_service::run_windows_service();
+    }
+    if cli.install_service {
+        return win_service::install_windows_service();
+    }
+    if cli.stop_service {
+        return win_service::stop_windows_service();
+    }
+    if cli.uninstall_service {
+        return win_service::uninstall_windows_service();
     }
 
     if cli.check_permissions {

@@ -1642,14 +1642,6 @@ fn consume_download_ticket(state: &AppState, ticket: Option<&str>) -> bool {
     false
 }
 
-fn tagged_download_filename(actual_name: &str, tag: &str) -> String {
-    if let Some((stem, ext)) = actual_name.rsplit_once('.') {
-        format!("{}{}.{}", stem, tag, ext)
-    } else {
-        format!("{}{}", actual_name, tag)
-    }
-}
-
 async fn api_download_helper(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -1738,36 +1730,8 @@ async fn api_download_helper(
             } else {
                 "application/octet-stream"
             };
-            // Pre-configure downloaded installers/executables via signature-preserving filename tag
-            let download_name = match actual_name {
-                "Kestrel-Full-Setup.exe" | "Kestrel-HostAgent-Setup.exe" | "kestrel-agent.exe"
-                    if is_admin_authed =>
-                {
-                    let enroll = state.current_enroll_token();
-                    let tag = kestrel_proto::encode_bootstrap_tag(&base_url, Some(&enroll));
-                    tagged_download_filename(actual_name, &tag)
-                }
-                "Kestrel-Full-Setup.exe" | "Kestrel-Console-Setup.exe" | "kestrel-desktop.exe" => {
-                    let tag = kestrel_proto::encode_bootstrap_tag(&base_url, None);
-                    tagged_download_filename(actual_name, &tag)
-                }
-                "kestrel-quicksupport.exe" => {
-                    let valid_support = q.token.as_deref().filter(|t| {
-                        is_valid_hex_token(t)
-                            && state
-                                .db
-                                .get_support_link(t)
-                                .ok()
-                                .flatten()
-                                .map(|l| is_support_link_usable(&l))
-                                .unwrap_or(false)
-                    });
-                    let tag = kestrel_proto::encode_bootstrap_tag(&ws_url, valid_support);
-                    tagged_download_filename(actual_name, &tag)
-                }
-                _ => actual_name.to_string(),
-            };
-            let disp = format!("attachment; filename=\"{}\"", download_name);
+            // Serve clean standard filenames (no Base64 suffixes in .exe names, which trigger AV heuristics).
+            let disp = format!("attachment; filename=\"{}\"", actual_name);
             return (
                 StatusCode::OK,
                 [
@@ -1828,7 +1792,7 @@ async fn api_download_helper(
             "PASTE_ENROLL_TOKEN".to_string()
         };
         let ps1 = format!(
-            "$ErrorActionPreference = 'Stop'\r\n$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\r\n$installDir = if ($isAdmin) {{ Join-Path $env:ProgramFiles 'Kestrel Host Agent' }} else {{ Join-Path $env:LOCALAPPDATA 'Kestrel' }}\r\nNew-Item -ItemType Directory -Force -Path $installDir | Out-Null\r\nif ($isAdmin) {{ sc.exe stop KestrelHostAgent 2>$null | Out-Null; Start-Sleep -Milliseconds 500 }}\r\nStop-Process -Name 'kestrel-agent' -Force -ErrorAction SilentlyContinue\r\nStart-Sleep -Milliseconds 300\r\n$exe = Join-Path $installDir 'kestrel-agent.exe'\r\nRemove-Item -Force (Join-Path $installDir 'kestrel-agent.exe*.old') -ErrorAction SilentlyContinue\r\n$tmpExe = Join-Path $installDir '.kestrel-agent.download.exe'\r\nWrite-Host 'Downloading kestrel-agent.exe...' -ForegroundColor Cyan\r\nInvoke-WebRequest -Uri '{}/api/downloads/kestrel-agent.exe' -OutFile $tmpExe\r\n$hdr = [IO.File]::ReadAllBytes($tmpExe)\r\nif ($hdr.Length -lt 1024 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {{ Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue; throw 'Downloaded file is not a valid Windows executable (check Pangolin bypass for /api/downloads/*)' }}\r\nMove-Item -Force $tmpExe $exe\r\n$cfgJson = @{{ server = '{}'; token = '{}'; name = '' }} | ConvertTo-Json\r\n$utf8NoBom = [Text.UTF8Encoding]::new($false)\r\n[IO.File]::WriteAllText((Join-Path $installDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\nif ($isAdmin) {{\r\n  $svcDir = Join-Path $env:ProgramData 'Kestrel'\r\n  New-Item -ItemType Directory -Force -Path $svcDir | Out-Null\r\n  [IO.File]::WriteAllText((Join-Path $svcDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\n  $oldId = Join-Path $env:APPDATA 'kestrel\\kestrel-agent\\config\\identity.json'\r\n  $svcId = Join-Path $svcDir 'agent-identity.json'\r\n  if ((Test-Path $oldId) -and -not (Test-Path $svcId)) {{ Copy-Item $oldId $svcId -Force }}\r\n  Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'KestrelHostAgent' -ErrorAction SilentlyContinue\r\n  Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{9F4E2B71-6A1C-4E33-8D20-4B9A1F7C2002}}_is1' -Recurse -Force -ErrorAction SilentlyContinue\r\n  Unregister-ScheduledTask -TaskName 'KestrelHostAgent' -Confirm:$false -ErrorAction SilentlyContinue\r\n  foreach ($oldDir in @((Join-Path $env:LOCALAPPDATA 'Programs\\Kestrel Host Agent'), (Join-Path $env:LOCALAPPDATA 'Kestrel'))) {{ if ((Test-Path $oldDir) -and ($oldDir -ne $installDir)) {{ Remove-Item -Recurse -Force $oldDir -ErrorAction SilentlyContinue }} }}\r\n  sc.exe delete KestrelHostAgent 2>$null | Out-Null\r\n  Start-Sleep -Milliseconds 400\r\n  New-Service -Name 'KestrelHostAgent' -BinaryPathName \"`\"$exe`\" --service\" -DisplayName 'Kestrel Host Agent' -Description 'Zero-port E2EE Kestrel Remote Host Agent (starts at boot before login)' -StartupType Automatic | Out-Null\r\n  sc.exe failure KestrelHostAgent reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null\r\n  Start-Service -Name 'KestrelHostAgent'\r\n  Write-Host 'Kestrel Host Agent installed as Windows Boot Service (online even at Login Screen after reboot)!' -ForegroundColor Green\r\n}} else {{\r\n  $action = New-ScheduledTaskAction -Execute $exe -Argument '--server \"{}\" --token \"{}\" --background'\r\n  $trigger = New-ScheduledTaskTrigger -AtLogOn\r\n  Register-ScheduledTask -TaskName 'KestrelHostAgent' -Action $action -Trigger $trigger -Force | Out-Null\r\n  Start-Process -FilePath $exe -ArgumentList '--server','{}','--token','{}','--background' -WindowStyle Hidden\r\n  Write-Host 'Kestrel Host Agent installed (user-logon mode). Re-run PowerShell as Administrator to install the pre-login Boot Service.' -ForegroundColor Green\r\n}}\r\n",
+            "$ErrorActionPreference = 'Stop'\r\n$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\r\n$installDir = if ($isAdmin) {{ Join-Path $env:ProgramFiles 'Kestrel Host Agent' }} else {{ Join-Path $env:LOCALAPPDATA 'Kestrel' }}\r\nNew-Item -ItemType Directory -Force -Path $installDir | Out-Null\r\n$exe = Join-Path $installDir 'kestrel-agent.exe'\r\nif ($isAdmin -and (Test-Path $exe)) {{ & $exe --stop-service 2>$null | Out-Null; Start-Sleep -Milliseconds 400 }}\r\nStop-Process -Name 'kestrel-agent' -Force -ErrorAction SilentlyContinue\r\nStart-Sleep -Milliseconds 300\r\nRemove-Item -Force (Join-Path $installDir 'kestrel-agent.exe*.old') -ErrorAction SilentlyContinue\r\n$tmpExe = Join-Path $installDir '.kestrel-agent.download.exe'\r\nWrite-Host 'Downloading kestrel-agent.exe...' -ForegroundColor Cyan\r\nInvoke-WebRequest -Uri '{}/api/downloads/kestrel-agent.exe' -OutFile $tmpExe\r\n$hdr = [IO.File]::ReadAllBytes($tmpExe)\r\nif ($hdr.Length -lt 1024 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {{ Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue; throw 'Downloaded file is not a valid Windows executable (check Pangolin bypass for /api/downloads/*)' }}\r\nMove-Item -Force $tmpExe $exe\r\n$cfgJson = @{{ server = '{}'; token = '{}'; name = '' }} | ConvertTo-Json\r\n$utf8NoBom = [Text.UTF8Encoding]::new($false)\r\n[IO.File]::WriteAllText((Join-Path $installDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\nif ($isAdmin) {{\r\n  $svcDir = Join-Path $env:ProgramData 'Kestrel'\r\n  New-Item -ItemType Directory -Force -Path $svcDir | Out-Null\r\n  [IO.File]::WriteAllText((Join-Path $svcDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\n  $oldId = Join-Path $env:APPDATA 'kestrel\\kestrel-agent\\config\\identity.json'\r\n  $svcId = Join-Path $svcDir 'agent-identity.json'\r\n  if ((Test-Path $oldId) -and -not (Test-Path $svcId)) {{ Copy-Item $oldId $svcId -Force }}\r\n  Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'KestrelHostAgent' -ErrorAction SilentlyContinue\r\n  Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{9F4E2B71-6A1C-4E33-8D20-4B9A1F7C2002}}_is1' -Recurse -Force -ErrorAction SilentlyContinue\r\n  Unregister-ScheduledTask -TaskName 'KestrelHostAgent' -Confirm:$false -ErrorAction SilentlyContinue\r\n  foreach ($oldDir in @((Join-Path $env:LOCALAPPDATA 'Programs\\Kestrel Host Agent'), (Join-Path $env:LOCALAPPDATA 'Kestrel'))) {{ if ((Test-Path $oldDir) -and ($oldDir -ne $installDir)) {{ Remove-Item -Recurse -Force $oldDir -ErrorAction SilentlyContinue }} }}\r\n  & $exe --install-service\r\n  Write-Host 'Kestrel Host Agent installed as Windows Boot Service (online even at Login Screen after reboot)!' -ForegroundColor Green\r\n}} else {{\r\n  $action = New-ScheduledTaskAction -Execute $exe -Argument '--server \"{}\" --token \"{}\" --background'\r\n  $trigger = New-ScheduledTaskTrigger -AtLogOn\r\n  Register-ScheduledTask -TaskName 'KestrelHostAgent' -Action $action -Trigger $trigger -Force | Out-Null\r\n  Start-Process -FilePath $exe -ArgumentList '--server','{}','--token','{}','--background' -WindowStyle Hidden\r\n  Write-Host 'Kestrel Host Agent installed (user-logon mode). Re-run PowerShell as Administrator to install the pre-login Boot Service.' -ForegroundColor Green\r\n}}\r\n",
             base_url, ws_url, enroll_tok, ws_url, enroll_tok, ws_url, enroll_tok
         );
         return (

@@ -20,13 +20,19 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\..\dist-installers
 OutputBaseFilename=Kestrel-Console-Setup
-Compression=lzma2/ultra64
-SolidCompression=yes
+Compression=zip/6
+SolidCompression=no
+CloseApplications=yes
+RestartApplications=no
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=..\..\assets\kestrel.ico
 UninstallDisplayName=Kestrel Console
 UninstallDisplayIcon={app}\KestrelConsole.exe
+VersionInfoVersion={#MyAppVersion}
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoProductName=Kestrel Console
+VersionInfoDescription=Kestrel Console Desktop Viewer Installer
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -52,81 +58,56 @@ begin
   StringChangeEx(Result, '"', '\"', True);
 end;
 
-function B64UrlVal(Ch: Char): Integer;
-begin
-  if (Ch >= 'A') and (Ch <= 'Z') then Result := Ord(Ch) - Ord('A')
-  else if (Ch >= 'a') and (Ch <= 'z') then Result := Ord(Ch) - Ord('a') + 26
-  else if (Ch >= '0') and (Ch <= '9') then Result := Ord(Ch) - Ord('0') + 52
-  else if Ch = '-' then Result := 62
-  else if Ch = '_' then Result := 63
-  else Result := -1;
-end;
-
-function DecodeBase64Url(const Enc: string): string;
+function ExtractJsonField(const JsonText, FieldName: string): string;
 var
-  I, Len, V0, V1, V2, V3: Integer;
+  Key, Rest: string;
+  P, I: Integer;
 begin
   Result := '';
-  Len := Length(Enc);
-  I := 1;
-  while I <= Len do
-  begin
-    V0 := B64UrlVal(Enc[I]);
-    if (V0 < 0) or (I + 1 > Len) then Exit;
-    V1 := B64UrlVal(Enc[I + 1]);
-    if V1 < 0 then Exit;
-    Result := Result + Chr((V0 shl 2) or (V1 shr 4));
-    if I + 2 <= Len then
-    begin
-      V2 := B64UrlVal(Enc[I + 2]);
-      if V2 < 0 then Exit;
-      Result := Result + Chr(((V1 and $0F) shl 4) or (V2 shr 2));
-      if I + 3 <= Len then
-      begin
-        V3 := B64UrlVal(Enc[I + 3]);
-        if V3 < 0 then Exit;
-        Result := Result + Chr(((V2 and $03) shl 6) or V3);
-      end;
-    end;
-    I := I + 4;
-  end;
-end;
-
-function ExtractServerFromExeName: string;
-var
-  ExeName, Rest, Enc, Decoded: string;
-  P, I, PipePos: Integer;
-begin
-  Result := '';
-  ExeName := ExtractFileName(ExpandConstant('{srcexe}'));
-  P := Pos('__ksl_', ExeName);
+  Key := '"' + FieldName + '"';
+  P := Pos(Key, JsonText);
   if P = 0 then Exit;
-  Rest := Copy(ExeName, P + 6, Length(ExeName));
-  Enc := '';
-  for I := 1 to Length(Rest) do
+  Rest := Copy(JsonText, P + Length(Key), Length(JsonText));
+  P := Pos(':', Rest);
+  if P = 0 then Exit;
+  Rest := Trim(Copy(Rest, P + 1, Length(Rest)));
+  if (Length(Rest) < 2) or (Rest[1] <> '"') then Exit;
+  I := 2;
+  while I <= Length(Rest) do
   begin
-    if B64UrlVal(Rest[I]) >= 0 then
-      Enc := Enc + Rest[I]
+    if (Rest[I] = '\') and (I < Length(Rest)) then
+    begin
+      Result := Result + Rest[I + 1];
+      I := I + 2;
+    end
+    else if Rest[I] = '"' then
+      Exit
     else
-      Break;
+    begin
+      Result := Result + Rest[I];
+      I := I + 1;
+    end;
   end;
-  if Length(Enc) < 8 then Exit;
-  Decoded := DecodeBase64Url(Enc);
-  PipePos := Pos('|', Decoded);
-  if PipePos > 1 then
-    Result := Trim(Copy(Decoded, 1, PipePos - 1))
-  else
-    Result := Trim(Decoded);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  ServerUrl, ConfigDir, ConfigPath: string;
-  JsonText: AnsiString;
+  ServerUrl, BootPath, ConfigDir, ConfigPath: string;
+  Raw, JsonText: AnsiString;
 begin
   if CurStep = ssPostInstall then
   begin
-    ServerUrl := ExtractServerFromExeName;
+    ServerUrl := Trim(ExpandConstant('{param:SERVER|}'));
+    if ServerUrl = '' then
+    begin
+      BootPath := ExpandConstant('{src}\kestrel-bootstrap.json');
+      if FileExists(BootPath) and LoadStringFromFile(BootPath, Raw) then
+      begin
+        ServerUrl := Trim(ExtractJsonField(String(Raw), 'server_url'));
+        if ServerUrl = '' then
+          ServerUrl := Trim(ExtractJsonField(String(Raw), 'server'));
+      end;
+    end;
     if (ServerUrl <> '') and ((Pos('https://', ServerUrl) = 1) or (Pos('http://', ServerUrl) = 1)) then
     begin
       ConfigDir := ExpandConstant('{userappdata}\kestrel\kestrel-desktop\config');

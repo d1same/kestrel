@@ -260,12 +260,12 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
         </button>
       </div>
 
-      {/* Auto-Configured Notice + Optional Copy Credentials */}
+      {/* Server Credentials Helper Bar */}
       <div className="p-3 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex items-center gap-2 text-xs text-[var(--k-text-muted)]">
           <KeyRound className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
           <span>
-            <strong className="text-[var(--k-text)]">Zero manual config:</strong> Installers &amp; one-line commands automatically include your Server URL and Enrollment Token.
+            <strong className="text-[var(--k-text)]">Easy setup:</strong> macOS &amp; Linux commands auto-configure everything. On fresh Windows installs, paste your URL &amp; Token (upgrades pre-fill automatically).
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -328,7 +328,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
             {fullWin?.available ? (
               <button
                 type="button"
-                onClick={() => void triggerDownload(fullWin.download_url, true)}
+                onClick={() => void triggerDownload(fullWin.download_url, false)}
                 className="w-full py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center justify-center gap-1.5 transition"
               >
                 <Download className="w-3.5 h-3.5" />
@@ -466,7 +466,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
               {agentWin?.available ? (
                 <button
                   type="button"
-                  onClick={() => void triggerDownload(agentWin.download_url, true)}
+                  onClick={() => void triggerDownload(agentWin.download_url, false)}
                   className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center justify-center gap-1.5 transition"
                 >
                   <Download className="w-3.5 h-3.5" />

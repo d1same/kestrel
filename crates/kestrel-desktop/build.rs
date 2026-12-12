@@ -8,6 +8,10 @@ fn main() {
         res.set("FileDescription", "Kestrel Console — Native Remote Desktop Viewer");
         res.set("CompanyName", "Kestrel Open Source");
         res.set("LegalCopyright", "MIT License - Kestrel Contributors");
+        res.set("OriginalFilename", "KestrelConsole.exe");
+        res.set("InternalName", "kestrel-desktop");
+        res.set("FileVersion", env!("CARGO_PKG_VERSION"));
+        res.set("ProductVersion", env!("CARGO_PKG_VERSION"));
         res.set_manifest(
             r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

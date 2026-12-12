@@ -26,6 +26,10 @@ fn main() {
         res.set("FileDescription", "Kestrel Zero-Port E2EE Remote Host Agent");
         res.set("CompanyName", "Kestrel Open Source");
         res.set("LegalCopyright", "MIT License - Kestrel Contributors");
+        res.set("OriginalFilename", "kestrel-agent.exe");
+        res.set("InternalName", "kestrel-agent");
+        res.set("FileVersion", env!("CARGO_PKG_VERSION"));
+        res.set("ProductVersion", env!("CARGO_PKG_VERSION"));
         res.set_manifest(
             r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
