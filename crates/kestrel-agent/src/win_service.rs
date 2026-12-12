@@ -25,11 +25,24 @@ pub fn service_data_dir() -> PathBuf {
 }
 
 /// Attach the calling thread (capture or input) to the currently active Windows input desktop
-/// (`Winlogon` login/lock/UAC desktop OR `Default` user desktop). Safe no-op on non-Windows or
-/// when running as a standard non-elevated user.
-pub fn sync_thread_to_input_desktop() {
+/// (`Winlogon` login/lock/UAC desktop OR `Default` user desktop). Returns `true` when the active
+/// desktop switched so callers can invalidate cached GDI surfaces & monitor bounds.
+/// Safe no-op (`false`) on non-Windows or when running as a standard non-elevated user.
+pub fn sync_thread_to_input_desktop() -> bool {
     #[cfg(windows)]
-    imp::sync_thread_to_input_desktop();
+    {
+        imp::sync_thread_to_input_desktop()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Gently wake a sleeping or post-RDP-blanked Windows console display (throttled to once every 3s).
+pub fn wake_windows_display() {
+    #[cfg(windows)]
+    imp::wake_windows_display();
 }
 
 /// Entry point for `kestrel-agent.exe --service` (invoked by Windows SCM).
@@ -82,10 +95,11 @@ pub fn uninstall_windows_service() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 mod imp {
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
         ERROR_SERVICE_NOT_ACTIVE, GENERIC_ALL, HANDLE, WAIT_OBJECT_0,
@@ -94,7 +108,13 @@ mod imp {
         DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary,
         TokenSessionId, TOKEN_ALL_ACCESS,
     };
-    use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    };
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+        WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+    };
     use windows_sys::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
         CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
@@ -109,35 +129,151 @@ mod imp {
         SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows_sys::Win32::System::StationsAndDesktops::{
-        CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_READOBJECTS,
-        DESKTOP_WRITEOBJECTS,
+        CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
+        DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, UOI_NAME,
     };
     use windows_sys::Win32::System::Threading::{
         CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, TerminateProcess,
         WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SC_MONITORPOWER, SMTO_ABORTIFHUNG, WM_SYSCOMMAND,
+    };
 
     const SERVICE_NAME: &str = "KestrelHostAgent";
     const INVALID_SESSION_ID: u32 = 0xFFFF_FFFF;
+    const WTS_CONSOLE_CONNECT: u32 = 1;
+    const WTS_CONSOLE_DISCONNECT: u32 = 2;
+    const WTS_REMOTE_CONNECT: u32 = 3;
+    const WTS_REMOTE_DISCONNECT: u32 = 4;
+    const WTS_SESSION_LOGON: u32 = 5;
+    const WTS_SESSION_UNLOCK: u32 = 8;
 
     static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
     static SESSION_CHANGED: AtomicBool = AtomicBool::new(false);
+    static FORCE_RESPAWN: AtomicBool = AtomicBool::new(false);
+    static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
     static STATUS_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+    thread_local! {
+        static LAST_DESKTOP_NAME: RefCell<String> = const { RefCell::new(String::new()) };
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn sync_thread_to_input_desktop() {
+    fn desktop_name(hdesk: *mut c_void) -> String {
+        let mut buf = [0u16; 128];
+        let mut needed: u32 = 0;
+        let ok = unsafe {
+            GetUserObjectInformationW(
+                hdesk,
+                UOI_NAME,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * std::mem::size_of::<u16>()) as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return String::new();
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    pub fn sync_thread_to_input_desktop() -> bool {
         unsafe {
             let mut hdesk = OpenInputDesktop(0, 0, GENERIC_ALL);
             if hdesk.is_null() {
                 hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
             }
-            if !hdesk.is_null() {
-                let _ = SetThreadDesktop(hdesk);
-                CloseDesktop(hdesk);
+            if hdesk.is_null() {
+                return false;
             }
+            let name = desktop_name(hdesk);
+            let changed = LAST_DESKTOP_NAME.with(|slot| {
+                let mut prev = slot.borrow_mut();
+                if *prev != name || prev.is_empty() {
+                    let was_non_empty = !prev.is_empty();
+                    *prev = name;
+                    was_non_empty
+                } else {
+                    false
+                }
+            });
+            let _ = SetThreadDesktop(hdesk);
+            CloseDesktop(hdesk);
+            changed
+        }
+    }
+
+    pub fn wake_windows_display() {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = LAST_WAKE_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < 3_000 {
+            return;
+        }
+        LAST_WAKE_MS.store(now_ms, Ordering::Relaxed);
+
+        unsafe {
+            // Wake display from DPMS power-save / post-RDP blanking without moving cursor
+            let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            let inp = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let _ = SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32);
+            let mut result: usize = 0;
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SYSCOMMAND,
+                SC_MONITORPOWER as usize,
+                -1isize,
+                SMTO_ABORTIFHUNG,
+                150,
+                &mut result,
+            );
+        }
+    }
+
+    /// Choose the best interactive Windows session to host the capture/input child:
+    /// 1. Prefer any non-zero `WTSActive` session (follows active Console OR active RDP sessions).
+    /// 2. Otherwise fall back to `WTSGetActiveConsoleSessionId()` (physical Console / Winlogon
+    ///    after an RDP session disconnects).
+    fn pick_best_interactive_session() -> u32 {
+        unsafe {
+            let mut ptr: *mut WTS_SESSION_INFOW = null_mut();
+            let mut count: u32 = 0;
+            if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut ptr, &mut count) != 0
+                && !ptr.is_null()
+            {
+                let sessions = std::slice::from_raw_parts(ptr, count as usize);
+                let active_user_sid = sessions
+                    .iter()
+                    .find(|s| s.SessionId != 0 && s.State == WTSActive)
+                    .map(|s| s.SessionId);
+                WTSFreeMemory(ptr.cast());
+                if let Some(sid) = active_user_sid {
+                    return sid;
+                }
+            }
+            WTSGetActiveConsoleSessionId()
         }
     }
 
@@ -167,7 +303,7 @@ mod imp {
 
     unsafe extern "system" fn service_ctrl_handler(
         control: u32,
-        _event_type: u32,
+        event_type: u32,
         _event_data: *mut c_void,
         _context: *mut c_void,
     ) -> u32 {
@@ -179,6 +315,17 @@ mod imp {
             }
             SERVICE_CONTROL_SESSIONCHANGE => {
                 SESSION_CHANGED.store(true, Ordering::SeqCst);
+                if matches!(
+                    event_type,
+                    WTS_CONSOLE_CONNECT
+                        | WTS_CONSOLE_DISCONNECT
+                        | WTS_REMOTE_CONNECT
+                        | WTS_REMOTE_DISCONNECT
+                        | WTS_SESSION_LOGON
+                        | WTS_SESSION_UNLOCK
+                ) {
+                    FORCE_RESPAWN.store(true, Ordering::SeqCst);
+                }
                 0
             }
             SERVICE_CONTROL_INTERROGATE => 0,
@@ -307,13 +454,19 @@ mod imp {
         crate::updater::cleanup_old_binary();
         STOP_REQUESTED.store(false, Ordering::SeqCst);
         SESSION_CHANGED.store(false, Ordering::SeqCst);
+        FORCE_RESPAWN.store(false, Ordering::SeqCst);
         report_status(SERVICE_RUNNING, 0, 0);
 
         let mut child: Option<ManagedChild> = None;
 
         while !STOP_REQUESTED.load(Ordering::SeqCst) {
             let _ = SESSION_CHANGED.swap(false, Ordering::SeqCst);
-            let active_sid = WTSGetActiveConsoleSessionId();
+            let force_respawn = FORCE_RESPAWN.swap(false, Ordering::SeqCst);
+            if force_respawn {
+                // Allow Windows 450ms to finish transitioning RdpDD <-> physical GPU display driver
+                std::thread::sleep(Duration::from_millis(450));
+            }
+            let active_sid = pick_best_interactive_session();
 
             if active_sid == INVALID_SESSION_ID {
                 if let Some(c) = child.take() {
@@ -323,12 +476,13 @@ mod imp {
                 continue;
             }
 
-            let need_spawn = match child.as_ref() {
-                None => true,
-                Some(c) if c.session_id != active_sid => true,
-                Some(c) if !c.is_alive() => true,
-                Some(_) => false,
-            };
+            let need_spawn = force_respawn
+                || match child.as_ref() {
+                    None => true,
+                    Some(c) if c.session_id != active_sid => true,
+                    Some(c) if !c.is_alive() => true,
+                    Some(_) => false,
+                };
 
             if need_spawn {
                 if let Some(c) = child.take() {

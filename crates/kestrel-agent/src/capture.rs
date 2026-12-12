@@ -95,6 +95,34 @@ fn ensure_linux_display_env() {
     }
 }
 
+pub fn invalidate_bounds_cache() {
+    if let Some(cache) = BOUNDS_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Fast sampled check (~512 pixels in <5us) to detect a 100% pure-black GDI capture frame
+/// (the classic signature of a stale post-RDP GDI context or sleeping Winlogon console display).
+#[cfg(windows)]
+fn is_bgra_all_black(bgra: &[u8]) -> bool {
+    let pixel_count = bgra.len() / 4;
+    if pixel_count == 0 {
+        return true;
+    }
+    let step = (pixel_count / 512).max(1);
+    let mut idx = 0usize;
+    while idx < pixel_count {
+        let off = idx * 4;
+        if bgra[off] > 2 || bgra[off + 1] > 2 || bgra[off + 2] > 2 {
+            return false;
+        }
+        idx += step;
+    }
+    true
+}
+
 /// Fast cached `(x, y, w, h)` lookup for mouse input (refreshes at most every 2s instead of
 /// enumerating Win32 displays on every mouse pixel!).
 pub fn cached_monitor_bounds(monitor_idx: u32) -> (i32, i32, u32, u32) {
@@ -254,7 +282,10 @@ fn capture_windows_gdi_reuse(
 
     // Follow the active Windows input desktop (Winlogon login/lock/UAC screen OR Default user desktop)
     // seamlessly when running inside the LocalSystem boot service console child!
-    crate::win_service::sync_thread_to_input_desktop();
+    if crate::win_service::sync_thread_to_input_desktop() {
+        *scratch_slot = None;
+        invalidate_bounds_cache();
+    }
 
     let screen_dc = unsafe { GetDC(std::ptr::null_mut()) };
     if screen_dc.is_null() {
@@ -332,6 +363,12 @@ fn capture_windows_gdi_reuse(
 
     let bgra_len = (orig_w as usize) * (orig_h as usize) * 4;
     let bgra = unsafe { std::slice::from_raw_parts(scratch.bits, bgra_len) };
+    if is_bgra_all_black(bgra) {
+        *scratch_slot = None;
+        invalidate_bounds_cache();
+        crate::win_service::wake_windows_display();
+        anyhow::bail!("GDI BitBlt returned all-black frame (post-RDP or sleeping display)");
+    }
     let bgra_hash = fast_frame_hash(bgra);
 
     if skip_if_unchanged && prev_bgra_hash == Some(bgra_hash) {
@@ -514,6 +551,10 @@ fn capture_monitor_internal(
     // reusing both the GDI surface and `reuse_rgb` buffer across frames!
     #[cfg(windows)]
     {
+        if crate::win_service::sync_thread_to_input_desktop() {
+            *cap_guard = None;
+            invalidate_bounds_cache();
+        }
         let (x, y, orig_w, orig_h) = cached_monitor_bounds(monitor_idx);
         let mut target_w = ((orig_w as f32) * scale.clamp(0.2, 1.0)).round() as u32;
         let mut target_h = ((orig_h as f32) * scale.clamp(0.2, 1.0)).round() as u32;

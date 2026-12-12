@@ -238,7 +238,13 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [hudCollapsed, setHudCollapsed] = useState<boolean>(false);
   const [hudMenu, setHudMenu] = useState<'none' | 'display' | 'more'>('none');
   const [dismissPermBanner, setDismissPermBanner] = useState<boolean>(false);
-  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return Boolean(
+      document.fullscreenElement ||
+        (window as unknown as { __KESTREL_FULLSCREEN__?: boolean }).__KESTREL_FULLSCREEN__
+    );
+  });
   const [dictating, setDictating] = useState<boolean>(false);
   const [dictationPreview, setDictationPreview] = useState<string>('');
   const isPopoutWindow =
@@ -259,9 +265,16 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [diagReport, setDiagReport] = useState<FullDiagnosticsReport | null>(null);
   const [diagLoading, setDiagLoading] = useState<boolean>(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  // Strictly enable mobile/touchpad/scroller/lower-bar UI ONLY on real phones, Fold phones, tablets, or Android APK —
+  // NEVER on Kestrel Desktop Console or desktop browsers (even on touchscreen Windows laptops or narrow desktop windows!).
   const isTouchDevice =
     typeof window !== 'undefined' &&
-    (window.matchMedia?.('(pointer: coarse)').matches || (navigator.maxTouchPoints ?? 0) > 0);
+    !isDesktopConsole &&
+    (Boolean((window as unknown as { KestrelAndroid?: unknown }).KestrelAndroid) ||
+      /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(navigator.userAgent) ||
+      (Boolean(window.matchMedia?.('(pointer: coarse)').matches) &&
+        !Boolean(window.matchMedia?.('(pointer: fine)').matches) &&
+        window.innerWidth <= 1024));
   const [touchInputMode, setTouchInputMode] = useState<'mouse' | 'touch'>(() => {
     try {
       const saved = localStorage.getItem('kestrel_touch_mode');
@@ -312,8 +325,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
     return null;
   });
-  const showScrollWheel =
-    scrollWheelPref !== null ? scrollWheelPref : isTouchDevice || viewportSize.w < 900;
+  const showScrollWheel = isTouchDevice && (scrollWheelPref !== null ? scrollWheelPref : true);
   const [kbViewportStyle, setKbViewportStyle] = useState<{ height: number; top: number } | null>(
     null
   );
@@ -701,7 +713,19 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         setHudCollapsed((v) => !v);
       }
     };
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onFsChange = () =>
+      setIsFullscreen(
+        Boolean(
+          document.fullscreenElement ||
+            (window as unknown as { __KESTREL_FULLSCREEN__?: boolean }).__KESTREL_FULLSCREEN__
+        )
+      );
+    const onDesktopFsChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ fullscreen?: boolean }>).detail;
+      if (typeof detail?.fullscreen === 'boolean') {
+        setIsFullscreen(detail.fullscreen);
+      }
+    };
     const onWindowFocus = () => {
       if (clipboardSyncRef.current && grantedCaps.clipboard && status === 'connected') {
         void syncLocalClipboardToRemote();
@@ -709,10 +733,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     };
     window.addEventListener('keydown', onGlobalKey);
     document.addEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('kestrel-fullscreen-change', onDesktopFsChange);
     window.addEventListener('focus', onWindowFocus);
     return () => {
       window.removeEventListener('keydown', onGlobalKey);
       document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('kestrel-fullscreen-change', onDesktopFsChange);
       window.removeEventListener('focus', onWindowFocus);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2441,11 +2467,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const showMobileLowerBar =
-    !backgroundOnly &&
-    !keyboardOpen &&
-    !mobilePadOpen &&
-    !foldMode &&
-    (isTouchDevice || viewportSize.w < 900);
+    isTouchDevice && !backgroundOnly && !keyboardOpen && !mobilePadOpen && !foldMode;
 
   return (
     <div
@@ -2709,40 +2731,42 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             </>
           )}
 
-          {/* Touch Trackpad / Fold Phone Laptop Mode Button (always visible on ALL screen widths, including unfolded foldables!) */}
-          <button
-            onClick={() => {
-              if (mobilePadOpen && !foldMode) {
-                setFoldMode(true);
-                setShowSoftwareCursor(true);
-                flashFeedback('Fold / Laptop Mode ON — top screen, bottom trackpad');
-              } else if (foldMode) {
-                setFoldMode(false);
-                setMobilePadOpen(false);
-                flashFeedback('Trackpad Dock hidden');
-              } else {
-                setMobilePadOpen(true);
-                setShowSoftwareCursor(true);
+          {/* Touch Trackpad / Fold Phone Laptop Mode Button (mobile/tablet/Fold ONLY — never shown on desktop) */}
+          {isTouchDevice && (
+            <button
+              onClick={() => {
+                if (mobilePadOpen && !foldMode) {
+                  setFoldMode(true);
+                  setShowSoftwareCursor(true);
+                  flashFeedback('Fold / Laptop Mode ON — top screen, bottom trackpad');
+                } else if (foldMode) {
+                  setFoldMode(false);
+                  setMobilePadOpen(false);
+                  flashFeedback('Trackpad Dock hidden');
+                } else {
+                  setMobilePadOpen(true);
+                  setShowSoftwareCursor(true);
+                }
+              }}
+              className={`p-1.5 rounded-lg border shrink-0 transition ${
+                foldMode
+                  ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                  : mobilePadOpen
+                    ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                    : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+              }`}
+              title={
+                foldMode
+                  ? 'Fold / Laptop Mode Active — tap to hide dock'
+                  : mobilePadOpen
+                    ? 'Trackpad Open — tap for Fold / Laptop Split Mode'
+                    : 'Touch Trackpad & Fold Phone Mode'
               }
-            }}
-            className={`p-1.5 rounded-lg border shrink-0 transition ${
-              foldMode
-                ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
-                : mobilePadOpen
-                  ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                  : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
-            }`}
-            title={
-              foldMode
-                ? 'Fold / Laptop Mode Active — tap to hide dock'
-                : mobilePadOpen
-                  ? 'Trackpad Open — tap for Fold / Laptop Split Mode'
-                  : 'Touch Trackpad & Fold Phone Mode'
-            }
-            aria-label="Toggle touch trackpad or foldable phone mode"
-          >
-            {foldMode ? <Laptop className="w-3.5 h-3.5" /> : <Smartphone className="w-3.5 h-3.5" />}
-          </button>
+              aria-label="Toggle touch trackpad or foldable phone mode"
+            >
+              {foldMode ? <Laptop className="w-3.5 h-3.5" /> : <Smartphone className="w-3.5 h-3.5" />}
+            </button>
+          )}
 
           <button
             onClick={() => {
@@ -2961,77 +2985,79 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               )}
             </div>
 
-            {/* Mobile Pointer Mode, Speed & Foldable Laptop Split */}
-            <div className="space-y-1.5 pt-2 border-t border-[#1F2937]">
-              <div className="flex items-center justify-between text-[11px] text-slate-400">
-                <span>Pointer &amp; Foldable Mode</span>
-                <span className="font-mono text-[10px] text-slate-500">{pointerSpeed.toFixed(2)}×</span>
-              </div>
-              <div className="grid grid-cols-2 p-0.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-[11px]">
+            {/* Mobile Pointer Mode, Speed & Foldable Laptop Split (mobile/tablet/Fold ONLY) */}
+            {isTouchDevice && (
+              <div className="space-y-1.5 pt-2 border-t border-[#1F2937]">
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Pointer &amp; Foldable Mode</span>
+                  <span className="font-mono text-[10px] text-slate-500">{pointerSpeed.toFixed(2)}×</span>
+                </div>
+                <div className="grid grid-cols-2 p-0.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => updateTouchInputMode('mouse')}
+                    className={`py-1 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
+                      touchInputMode === 'mouse'
+                        ? 'bg-cyan-500/20 text-cyan-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <MousePointer2 className="w-3 h-3" />
+                    Mouse Mode
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateTouchInputMode('touch')}
+                    className={`py-1 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
+                      touchInputMode === 'touch'
+                        ? 'bg-cyan-500/20 text-cyan-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Hand className="w-3 h-3" />
+                    Touch Mode
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min={0.3}
+                  max={2.0}
+                  step={0.05}
+                  value={pointerSpeed}
+                  onChange={(e) => updatePointerSpeed(Number(e.target.value))}
+                  aria-label="Touch pointer speed"
+                  className="w-full accent-cyan-400 h-1.5"
+                />
                 <button
                   type="button"
-                  onClick={() => updateTouchInputMode('mouse')}
-                  className={`py-1 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
-                    touchInputMode === 'mouse'
-                      ? 'bg-cyan-500/20 text-cyan-300'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                  onClick={toggleFoldMode}
+                  className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-200 transition"
+                  title="Splits top half for remote screen and bottom half for a full laptop trackpad (ideal for Galaxy Z Fold / Pixel Fold)"
                 >
-                  <MousePointer2 className="w-3 h-3" />
-                  Mouse Mode
+                  <span className="inline-flex items-center gap-1.5">
+                    <Laptop className={`w-3.5 h-3.5 ${foldMode ? 'text-emerald-400' : 'text-slate-400'}`} />
+                    Fold / Laptop Split Mode
+                  </span>
+                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${foldMode ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-500'}`}>
+                    {foldMode ? 'ON' : 'OFF'}
+                  </span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => updateTouchInputMode('touch')}
-                  className={`py-1 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
-                    touchInputMode === 'touch'
-                      ? 'bg-cyan-500/20 text-cyan-300'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                  onClick={toggleScrollWheel}
+                  className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-200 transition"
+                  title="Translucent right-edge mouse scroll wheel with up/down arrows"
                 >
-                  <Hand className="w-3 h-3" />
-                  Touch Mode
+                  <span className="inline-flex items-center gap-1.5">
+                    <ScrollText className={`w-3.5 h-3.5 ${showScrollWheel ? 'text-cyan-400' : 'text-slate-400'}`} />
+                    Right-Edge Scroll Wheel
+                  </span>
+                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${showScrollWheel ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-500'}`}>
+                    {showScrollWheel ? 'ON' : 'OFF'}
+                  </span>
                 </button>
               </div>
-              <input
-                type="range"
-                min={0.3}
-                max={2.0}
-                step={0.05}
-                value={pointerSpeed}
-                onChange={(e) => updatePointerSpeed(Number(e.target.value))}
-                aria-label="Touch pointer speed"
-                className="w-full accent-cyan-400 h-1.5"
-              />
-              <button
-                type="button"
-                onClick={toggleFoldMode}
-                className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-200 transition"
-                title="Splits top half for remote screen and bottom half for a full laptop trackpad (ideal for Galaxy Z Fold / Pixel Fold)"
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <Laptop className={`w-3.5 h-3.5 ${foldMode ? 'text-emerald-400' : 'text-slate-400'}`} />
-                  Fold / Laptop Split Mode
-                </span>
-                <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${foldMode ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-500'}`}>
-                  {foldMode ? 'ON' : 'OFF'}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={toggleScrollWheel}
-                className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-200 transition"
-                title="Translucent right-edge mouse scroll wheel with up/down arrows"
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <ScrollText className={`w-3.5 h-3.5 ${showScrollWheel ? 'text-cyan-400' : 'text-slate-400'}`} />
-                  Right-Edge Scroll Wheel
-                </span>
-                <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${showScrollWheel ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-500'}`}>
-                  {showScrollWheel ? 'ON' : 'OFF'}
-                </span>
-              </button>
-            </div>
+            )}
 
             {/* Quick Switch Computer (1-click jump to another online PC without returning to Dashboard) */}
             {otherOnlineDevices.length > 0 && onSwitchDevice && (

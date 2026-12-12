@@ -12,7 +12,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use tao::{
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     window::{Fullscreen, Icon, Window, WindowBuilder, WindowId},
@@ -321,6 +321,7 @@ const LAUNCHER_HTML: &str = r#"<!doctype html>
 /// without browser tab interception (`F11` fullscreen, `Ctrl+Shift+L` server switcher).
 const DESKTOP_INIT_SCRIPT: &str = r#"
   window.__KESTREL_DESKTOP__ = true;
+  window.__KESTREL_FULLSCREEN__ = false;
   window.addEventListener('keydown', (e) => {
     if (e.key === 'F11') {
       e.preventDefault();
@@ -334,6 +335,43 @@ const DESKTOP_INIT_SCRIPT: &str = r#"
     }
   }, true);
 "#;
+
+type SavedWindowBounds = Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>;
+
+fn toggle_window_fullscreen(win: &Window, wv: &WebView, saved_bounds: &mut SavedWindowBounds) {
+    let currently_fs = win.fullscreen().is_some();
+    if !currently_fs {
+        if !win.is_maximized() {
+            if let Ok(pos) = win.outer_position() {
+                let sz = win.inner_size();
+                if sz.width >= 400 && sz.height >= 300 {
+                    *saved_bounds = Some((pos, sz));
+                }
+            }
+        } else {
+            // Un-maximize before entering borderless fullscreen so Windows restores cleanly later
+            win.set_maximized(false);
+        }
+        win.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        let _ = wv.evaluate_script(
+            "window.__KESTREL_FULLSCREEN__=true;window.dispatchEvent(new CustomEvent('kestrel-fullscreen-change',{detail:{fullscreen:true}}));",
+        );
+    } else {
+        win.set_fullscreen(None);
+        win.set_maximized(false);
+        win.set_decorations(true);
+        win.set_resizable(true);
+        if let Some((pos, sz)) = *saved_bounds {
+            win.set_inner_size(sz);
+            win.set_outer_position(pos);
+        } else {
+            win.set_inner_size(LogicalSize::new(1280.0, 768.0));
+        }
+        let _ = wv.evaluate_script(
+            "window.__KESTREL_FULLSCREEN__=false;window.dispatchEvent(new CustomEvent('kestrel-fullscreen-change',{detail:{fullscreen:false}}));",
+        );
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     updater::cleanup_old_binary();
@@ -378,7 +416,7 @@ fn main() -> anyhow::Result<()> {
         .with_title("Kestrel Console")
         .with_window_icon(window_icon.clone())
         .with_inner_size(LogicalSize::new(1366.0, 768.0))
-        .with_min_inner_size(LogicalSize::new(900.0, 560.0))
+        .with_min_inner_size(LogicalSize::new(640.0, 420.0))
         .build(&event_loop)?;
     let main_window_id = window.id();
 
@@ -499,8 +537,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     let webview = builder.build(&window)?;
-    let mut is_fullscreen = false;
-    let mut secondary_windows: HashMap<WindowId, (Window, WebView, bool)> = HashMap::new();
+    let mut main_saved_bounds: SavedWindowBounds = None;
+    let mut secondary_windows: HashMap<WindowId, (Window, WebView, SavedWindowBounds)> =
+        HashMap::new();
     let loop_proxy = proxy.clone();
 
     event_loop.run(move |event, elwt, control_flow| {
@@ -524,19 +563,9 @@ fn main() -> anyhow::Result<()> {
             Event::UserEvent(UserEvent::ToggleFullscreen(target_id)) => {
                 let tid = target_id.unwrap_or(main_window_id);
                 if tid == main_window_id {
-                    is_fullscreen = !is_fullscreen;
-                    window.set_fullscreen(if is_fullscreen {
-                        Some(Fullscreen::Borderless(None))
-                    } else {
-                        None
-                    });
-                } else if let Some((swin, _, fs)) = secondary_windows.get_mut(&tid) {
-                    *fs = !*fs;
-                    swin.set_fullscreen(if *fs {
-                        Some(Fullscreen::Borderless(None))
-                    } else {
-                        None
-                    });
+                    toggle_window_fullscreen(&window, &webview, &mut main_saved_bounds);
+                } else if let Some((swin, swv, sbounds)) = secondary_windows.get_mut(&tid) {
+                    toggle_window_fullscreen(swin, swv, sbounds);
                 }
             }
             Event::UserEvent(UserEvent::MinimizeWindow(target_id)) => {
@@ -570,7 +599,9 @@ fn main() -> anyhow::Result<()> {
                 // Place main window (Display 1 / index 0) cleanly on the leftmost local monitor
                 if let Some(m0) = local_mons.first() {
                     window.set_fullscreen(None);
-                    is_fullscreen = false;
+                    let _ = webview.evaluate_script(
+                        "window.__KESTREL_FULLSCREEN__=false;window.dispatchEvent(new CustomEvent('kestrel-fullscreen-change',{detail:{fullscreen:false}}));",
+                    );
                     window.set_maximized(false);
                     window.set_outer_position(m0.position());
                     window.set_maximized(true);
@@ -588,7 +619,7 @@ fn main() -> anyhow::Result<()> {
                         .with_title(format!("Kestrel Console — Display {}", remote_idx + 1))
                         .with_window_icon(window_icon.clone())
                         .with_inner_size(LogicalSize::new(1280.0, 800.0))
-                        .with_min_inner_size(LogicalSize::new(800.0, 500.0));
+                        .with_min_inner_size(LogicalSize::new(640.0, 420.0));
                     if let Some(m) = local_mons.get(remote_idx) {
                         wb = wb.with_position(m.position());
                     }
@@ -623,7 +654,7 @@ fn main() -> anyhow::Result<()> {
                         .with_url(&target_url)
                         .build(&sec_win);
                     if let Ok(wv) = sec_wv {
-                        secondary_windows.insert(sec_id, (sec_win, wv, false));
+                        secondary_windows.insert(sec_id, (sec_win, wv, None));
                     }
                 }
             }
@@ -639,7 +670,7 @@ fn main() -> anyhow::Result<()> {
                     .with_title(format!("Kestrel Console — Display {}", monitor_idx + 1))
                     .with_window_icon(window_icon.clone())
                     .with_inner_size(LogicalSize::new(1280.0, 800.0))
-                    .with_min_inner_size(LogicalSize::new(800.0, 500.0));
+                    .with_min_inner_size(LogicalSize::new(640.0, 420.0));
                 if let Some(m) = local_mons.get(monitor_idx) {
                     wb = wb.with_position(m.position());
                 }
@@ -669,7 +700,7 @@ fn main() -> anyhow::Result<()> {
                         .with_url(&url)
                         .build(&sec_win)
                     {
-                        secondary_windows.insert(sec_id, (sec_win, wv, false));
+                        secondary_windows.insert(sec_id, (sec_win, wv, None));
                     }
                 }
             }
