@@ -76,7 +76,7 @@ jobs:
           security set-keychain-settings "$KC"
           security unlock-keychain -p "$KC_PASS" "$KC"
           security import "$TMP/k.p12" -k "$KC" -f pkcs12 -P "$KC_PASS" -T /usr/bin/codesign -A >/dev/null
-          sudo security add-trusted-cert -d -r trustAsRoot -p codeSign -k /Library/Keychains/System.keychain "$TMP/k.crt"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$TMP/k.crt"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC" >/dev/null
           KCS=()
           while IFS= read -r kc_line; do

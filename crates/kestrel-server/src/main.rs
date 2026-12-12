@@ -2270,7 +2270,7 @@ fn render_macos_install_script(
             "       security set-keychain-settings \"$SIGN_KC\" && \\\n",
             "       security unlock-keychain -p \"$KC_PASS\" \"$SIGN_KC\" && \\\n",
             "       security import \"$TMP_SIGN/k.p12\" -k \"$SIGN_KC\" -f pkcs12 -P \"$KC_PASS\" -T /usr/bin/codesign -A >/dev/null && \\\n",
-            "       sudo security add-trusted-cert -d -r trustAsRoot -p codeSign -k /Library/Keychains/System.keychain \"$TMP_SIGN/k.crt\"; then\n",
+            "       sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain \"$TMP_SIGN/k.crt\"; then\n",
             "      security set-key-partition-list -S apple-tool:,apple: -s -k \"$KC_PASS\" \"$SIGN_KC\" >/dev/null 2>&1 || true\n",
             "      KCS=()\n",
             "      while IFS= read -r kc_line; do\n",
