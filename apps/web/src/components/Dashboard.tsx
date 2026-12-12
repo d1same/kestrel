@@ -31,6 +31,8 @@ import {
   KeyRound,
   Star,
   ShieldCheck,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
 import {
@@ -94,6 +96,25 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [osFilter, setOsFilter] = useState<OsFilter>('all');
   const [showSupportModal, setShowSupportModal] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('kestrel_sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleSidebar = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('kestrel_sidebar_collapsed', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   const [activeSession, setActiveSession] = useState<{
     device: DeviceSummary;
@@ -122,6 +143,27 @@ export const Dashboard: React.FC<DashboardProps> = ({
   } | null>(null);
 
   const popoutConsumedRef = useRef<boolean>(false);
+  const resumeConsumedRef = useRef<boolean>(false);
+
+  // Persist active session in sessionStorage so Fold open/close or mobile tab reload never drops you back to the Dashboard
+  useEffect(() => {
+    try {
+      if (activeSession && !activeSession.pairingCode) {
+        sessionStorage.setItem(
+          'kestrel_active_session_v1',
+          JSON.stringify({
+            deviceId: activeSession.device.device_id,
+            initialTab: activeSession.initialTab,
+            initialMonitor: activeSession.initialMonitor,
+            backgroundOnly: Boolean(activeSession.backgroundOnly),
+            savedAt: Date.now(),
+          })
+        );
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeSession]);
 
   useEffect(() => {
     if (popoutConsumedRef.current) return;
@@ -132,8 +174,46 @@ export const Dashboard: React.FC<DashboardProps> = ({
       const target = devices.find((d) => d.device_id === popId && d.online);
       if (target) {
         popoutConsumedRef.current = true;
+        resumeConsumedRef.current = true;
         setActiveSession({ device: target, initialMonitor: Number.isNaN(popMon) ? 0 : popMon });
       }
+    }
+  }, [devices, activeSession]);
+
+  useEffect(() => {
+    if (resumeConsumedRef.current || activeSession || devices.length === 0) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('popout')) return;
+    try {
+      const raw = sessionStorage.getItem('kestrel_active_session_v1');
+      if (!raw) {
+        resumeConsumedRef.current = true;
+        return;
+      }
+      const saved = JSON.parse(raw) as {
+        deviceId?: string;
+        initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat';
+        initialMonitor?: number;
+        backgroundOnly?: boolean;
+        savedAt?: number;
+      };
+      if (!saved.deviceId || (saved.savedAt && Date.now() - saved.savedAt > 4 * 60 * 60 * 1000)) {
+        sessionStorage.removeItem('kestrel_active_session_v1');
+        resumeConsumedRef.current = true;
+        return;
+      }
+      const target = devices.find((d) => d.device_id === saved.deviceId && d.online);
+      resumeConsumedRef.current = true;
+      if (target && !target.pairing_code_active) {
+        setActiveSession({
+          device: target,
+          initialTab: saved.initialTab,
+          initialMonitor: saved.initialMonitor,
+          backgroundOnly: saved.backgroundOnly,
+        });
+      }
+    } catch {
+      resumeConsumedRef.current = true;
     }
   }, [devices, activeSession]);
 
@@ -158,9 +238,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (activeSessionRef.current) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         searchInputRef.current?.focus();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+        e.preventDefault();
+        toggleSidebar();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -416,17 +502,48 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   return (
     <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text)] flex flex-col md:flex-row">
-      {/* Slim Left Sidebar */}
-      <aside className="w-full md:w-56 bg-[var(--k-surface)] border-b md:border-b-0 md:border-r border-[var(--k-border)] flex flex-col shrink-0">
-        <div className="px-4 py-3.5 flex items-center justify-between border-b border-[var(--k-border)]">
-          <div className="flex items-center gap-2">
-            <img src="/icon-192.png" alt="Kestrel" className="w-7 h-7 rounded-md" />
-            <span className="font-semibold text-sm tracking-tight">Kestrel</span>
+      {/* Slim Collapsible Left Sidebar */}
+      <aside
+        className={`w-full ${
+          sidebarCollapsed ? 'md:w-16' : 'md:w-56'
+        } bg-[var(--k-surface)] border-b md:border-b-0 md:border-r border-[var(--k-border)] flex flex-col shrink-0 transition-[width] duration-200`}
+      >
+        <div
+          className={`px-3.5 py-3.5 flex items-center ${
+            sidebarCollapsed ? 'md:flex-col md:justify-center md:gap-2 md:px-2' : 'justify-between'
+          } border-b border-[var(--k-border)]`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <img src="/icon-192.png" alt="Kestrel" className="w-7 h-7 rounded-md shrink-0" />
+            <span
+              className={`font-semibold text-sm tracking-tight truncate ${
+                sidebarCollapsed ? 'md:hidden' : ''
+              }`}
+            >
+              Kestrel
+            </span>
           </div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)]">
+          <div className="flex items-center gap-1">
+            <span
+              className={`text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)] ${
+                sidebarCollapsed ? 'md:hidden' : ''
+              }`}
+            >
               v{serverVersion}
             </span>
+            <button
+              type="button"
+              onClick={toggleSidebar}
+              aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              title={sidebarCollapsed ? 'Expand sidebar (Ctrl+B)' : 'Collapse sidebar (Ctrl+B)'}
+              className="hidden md:inline-flex p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)] transition"
+            >
+              {sidebarCollapsed ? (
+                <PanelLeftOpen className="w-3.5 h-3.5" />
+              ) : (
+                <PanelLeftClose className="w-3.5 h-3.5" />
+              )}
+            </button>
             <button
               onClick={onToggleTheme}
               aria-label="Toggle dark or light theme"
@@ -437,6 +554,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </button>
             <button
               onClick={async () => {
+                try {
+                  sessionStorage.removeItem('kestrel_active_session_v1');
+                } catch {
+                  // ignore
+                }
                 await api.logout().catch(() => {});
                 setAuthToken(null, true);
                 onLogout();
@@ -464,41 +586,38 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <button
               key={id}
               onClick={() => setNav(id)}
+              title={sidebarCollapsed ? label : undefined}
+              aria-label={label}
               className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap transition ${
+                sidebarCollapsed ? 'md:justify-center md:px-0' : ''
+              } ${
                 nav === id
                   ? 'bg-[var(--k-surface-2)] text-[var(--k-text)] border border-[var(--k-border)]'
                   : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]/60 border border-transparent'
               }`}
             >
               <Icon className="w-3.5 h-3.5 shrink-0" />
-              {label}
+              <span className={sidebarCollapsed ? 'md:hidden' : ''}>{label}</span>
             </button>
           ))}
         </nav>
 
         {/* Footer: Connectivity + Theme + User */}
         <div className="p-2.5 border-t border-[var(--k-border)] space-y-2 hidden md:block">
-          <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)]">
-            <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-500">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-              {pangolinDetected ? 'Tunnel Ready' : 'LAN / VPN Ready'}
-            </div>
-            <div className="text-[10px] font-mono text-[var(--k-text-muted)] truncate mt-0.5" title={tunnelHost}>
-              {tunnelHost} • 0 Ports
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between px-1.5 py-1 text-xs">
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="w-6 h-6 rounded-md bg-[var(--k-surface-2)] border border-[var(--k-border)] flex items-center justify-center text-[11px] font-semibold uppercase">
+          {sidebarCollapsed ? (
+            <div className="flex flex-col items-center gap-2">
+              <div
+                className="w-8 h-8 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex items-center justify-center"
+                title={`${pangolinDetected ? 'Tunnel Ready' : 'LAN / VPN Ready'} • ${tunnelHost} • 0 Ports`}
+              >
+                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+              </div>
+              <div
+                className="w-7 h-7 rounded-md bg-[var(--k-surface-2)] border border-[var(--k-border)] flex items-center justify-center text-[11px] font-semibold uppercase"
+                title={ephemeral ? `${username} (RAM-Only)` : username}
+              >
                 {username.slice(0, 1)}
               </div>
-              <div className="truncate">
-                <div className="font-medium text-xs truncate">{username}</div>
-                {ephemeral && <div className="text-[10px] text-amber-500">RAM-Only</div>}
-              </div>
-            </div>
-            <div className="flex items-center gap-0.5">
               <button
                 onClick={onToggleTheme}
                 aria-label="Toggle dark or light theme"
@@ -509,6 +628,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
               </button>
               <button
                 onClick={async () => {
+                  try {
+                    sessionStorage.removeItem('kestrel_active_session_v1');
+                  } catch {
+                    // ignore
+                  }
                   await api.logout().catch(() => {});
                   setAuthToken(null, true);
                   onLogout();
@@ -520,7 +644,58 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 <LogOut className="w-3.5 h-3.5" />
               </button>
             </div>
-          </div>
+          ) : (
+            <>
+              <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)]">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-500">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                  {pangolinDetected ? 'Tunnel Ready' : 'LAN / VPN Ready'}
+                </div>
+                <div className="text-[10px] font-mono text-[var(--k-text-muted)] truncate mt-0.5" title={tunnelHost}>
+                  {tunnelHost} • 0 Ports
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between px-1.5 py-1 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-6 h-6 rounded-md bg-[var(--k-surface-2)] border border-[var(--k-border)] flex items-center justify-center text-[11px] font-semibold uppercase">
+                    {username.slice(0, 1)}
+                  </div>
+                  <div className="truncate">
+                    <div className="font-medium text-xs truncate">{username}</div>
+                    {ephemeral && <div className="text-[10px] text-amber-500">RAM-Only</div>}
+                  </div>
+                </div>
+                <div className="flex items-center gap-0.5">
+                  <button
+                    onClick={onToggleTheme}
+                    aria-label="Toggle dark or light theme"
+                    title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+                    className="p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
+                  >
+                    {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                  </button>
+                  <button
+                    onClick={async () => {
+                      try {
+                        sessionStorage.removeItem('kestrel_active_session_v1');
+                      } catch {
+                        // ignore
+                      }
+                      await api.logout().catch(() => {});
+                      setAuthToken(null, true);
+                      onLogout();
+                    }}
+                    aria-label="Sign out"
+                    title="Lock & Sign Out"
+                    className="p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-red-400 hover:bg-red-500/10"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
         </div>
       </aside>
 
@@ -1430,6 +1605,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
             );
           }}
           onExit={() => {
+            try {
+              sessionStorage.removeItem('kestrel_active_session_v1');
+            } catch {
+              // ignore
+            }
             setActiveSession(null);
             refreshDevices(false);
           }}

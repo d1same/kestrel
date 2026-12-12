@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -194,6 +195,14 @@ class MainActivity : AppCompatActivity() {
             checkForApkUpdate(allowedOrigin!!)
         } else {
             loadLauncher()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Preserve live WebView & E2EE WebSocket session cleanly across foldable open/close & rotation
+        if (::webView.isInitialized) {
+            webView.requestLayout()
         }
     }
 

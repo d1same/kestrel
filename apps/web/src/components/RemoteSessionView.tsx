@@ -280,17 +280,29 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
     return 0.85;
   });
+  const isInitialUnfoldedTouch =
+    typeof window !== 'undefined' &&
+    isTouchDevice &&
+    window.innerWidth >= 600 &&
+    window.innerWidth < 1100;
   const [foldMode, setFoldMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
-    return Boolean(window.matchMedia?.('(vertical-viewport-segments: 2)').matches);
+    return (
+      Boolean(window.matchMedia?.('(vertical-viewport-segments: 2)').matches) ||
+      isInitialUnfoldedTouch
+    );
   });
   const [mobilePadOpen, setMobilePadOpen] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     const isHalfFolded = Boolean(window.matchMedia?.('(vertical-viewport-segments: 2)').matches);
-    return isHalfFolded || (window.innerWidth < 768 && isTouchDevice);
+    // Option C Auto-Adaptive Fold Layout:
+    // - Closed/narrow cover screen (< 600px): full-screen + lower bar + draggable scroll wheel
+    // - Unfolded Fold / tablet (600px..1100px) or half-folded Flex posture: resizable Laptop Trackpad Deck
+    return isHalfFolded || isInitialUnfoldedTouch;
   });
+  const lastUnfoldedRef = useRef<boolean>(isInitialUnfoldedTouch);
   const [lowerBarCollapsed, setLowerBarCollapsed] = useState<boolean>(false);
-  const [showScrollWheel, setShowScrollWheel] = useState<boolean>(() => {
+  const [scrollWheelPref, setScrollWheelPref] = useState<boolean | null>(() => {
     try {
       const saved = localStorage.getItem('kestrel_scroll_wheel');
       if (saved === '1') return true;
@@ -298,8 +310,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     } catch {
       // ignore
     }
-    return isTouchDevice || (typeof window !== 'undefined' && window.innerWidth < 900);
+    return null;
   });
+  const showScrollWheel =
+    scrollWheelPref !== null ? scrollWheelPref : isTouchDevice || viewportSize.w < 900;
   const [kbViewportStyle, setKbViewportStyle] = useState<{ height: number; top: number } | null>(
     null
   );
@@ -362,19 +376,43 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   });
 
   // Auto-engage Fold / Laptop Split Mode when a foldable phone bends into Flex / Tabletop posture
+  // OR crosses the 600px cover-screen <-> unfolded-inner-display boundary (Option C Auto-Adaptive Fold Layout).
   useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mq = window.matchMedia('(vertical-viewport-segments: 2)');
-    const onChange = (e: MediaQueryListEvent) => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia?.('(vertical-viewport-segments: 2)');
+    const onPostureChange = (e: MediaQueryListEvent) => {
       if (e.matches) {
         setFoldMode(true);
         setMobilePadOpen(true);
         setShowSoftwareCursor(true);
       }
     };
-    mq.addEventListener?.('change', onChange);
-    return () => mq.removeEventListener?.('change', onChange);
-  }, []);
+    mq?.addEventListener?.('change', onPostureChange);
+
+    const onFoldResize = () => {
+      if (!isTouchDevice) return;
+      const w = window.innerWidth;
+      const nowUnfolded = w >= 600 && w < 1100;
+      if (nowUnfolded === lastUnfoldedRef.current) return;
+      lastUnfoldedRef.current = nowUnfolded;
+      if (nowUnfolded) {
+        setFoldMode(true);
+        setMobilePadOpen(true);
+        setShowSoftwareCursor(true);
+        flashFeedback('Unfolded — Resizable Trackpad & Scroll Rail ON');
+      } else if (w < 600) {
+        setFoldMode(false);
+        setMobilePadOpen(false);
+        flashFeedback('Cover Screen — Full-Screen Mode');
+      }
+    };
+    window.addEventListener('resize', onFoldResize);
+    return () => {
+      mq?.removeEventListener?.('change', onPostureChange);
+      window.removeEventListener('resize', onFoldResize);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isTouchDevice]);
 
   // Track Android / iOS soft keyboard via visualViewport so the typing bar & remote screen
   // always lift cleanly ABOVE the on-screen keyboard with zero overlap.
@@ -412,16 +450,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   }, [keyboardOpen]);
 
   const toggleScrollWheel = () => {
-    setShowScrollWheel((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem('kestrel_scroll_wheel', next ? '1' : '0');
-      } catch {
-        // ignore
-      }
-      flashFeedback(next ? 'Right-edge scroll wheel shown' : 'Right-edge scroll wheel hidden');
-      return next;
-    });
+    const next = !showScrollWheel;
+    setScrollWheelPref(next);
+    try {
+      localStorage.setItem('kestrel_scroll_wheel', next ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    flashFeedback(next ? 'Right-edge scroll wheel shown' : 'Right-edge scroll wheel hidden');
   };
 
   const updateTouchInputMode = (mode: 'mouse' | 'touch') => {
@@ -904,6 +940,26 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [device.device_id, reconnectNonce]);
+
+  // Instant fold/unfold & foreground resume: if a phone folds/unfolds or briefly backgrounds,
+  // immediately reconnect instead of waiting for countdown, or request a fresh keyframe on the new screen size.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible' || manualExitRef.current) return;
+      if (status === 'reconnecting') {
+        clearReconnectTimers();
+        reconnectAttemptRef.current = 0;
+        setReconnectAttempt(0);
+        setReconnectInSec(0);
+        setReconnectNonce((n) => n + 1);
+      } else if (status === 'connected' && sessionRef.current) {
+        sessionRef.current.sendPayload(ChannelId.Control, { kind: 'request_keyframe' });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status]);
 
   // Auto-fetch deep hardware & serial report when Info tab is opened
   const fetchDiagnostics = () => {
@@ -3382,10 +3438,13 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         </div>
         )}
 
-        {/* Unobtrusive Translucent Right-Edge Mouse Scroll Wheel (auto-hides when drawer is open) */}
-        {!backgroundOnly && !drawerOpen && status === 'connected' && showScrollWheel && (
-          <RightEdgeScrollWheel onScroll={sendVirtualScroll} />
-        )}
+        {/* Unobtrusive Translucent Right-Edge Mouse Scroll Wheel (auto-hides when drawer or Split Trackpad Deck with its own 52px scroll rail is open) */}
+        {!backgroundOnly &&
+          !drawerOpen &&
+          !mobilePadOpen &&
+          !foldMode &&
+          status === 'connected' &&
+          showScrollWheel && <RightEdgeScrollWheel onScroll={sendVirtualScroll} />}
 
         {/* Right-Edge Collapsible Glass Drawer OR Full-Width Background Backstage Workspace */}
         {(drawerOpen || backgroundOnly) && (
@@ -3976,10 +4035,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         />
       )}
 
-      {/* Ergonomic Lower Phone Bar (thumb-zone Keys, Mouse/Touch, R-Click, Fold/Pad, Scroll Wheel) */}
+      {/* Ergonomic Lower Phone Bar (thumb-zone Keys, Mouse/Touch, R-Click, Trackpad, Scroll Wheel) */}
       {showMobileLowerBar && (
         <MobileLowerBar
           collapsed={lowerBarCollapsed}
+          keyboardOpen={keyboardOpen}
           touchInputMode={touchInputMode}
           touchZoom={touchZoom}
           showScrollWheel={showScrollWheel}
@@ -3996,17 +4056,17 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         />
       )}
 
-      {/* Responsive Android / Foldable Laptop Split Deck + Precision Trackpad + Sticky Modifiers */}
+      {/* Responsive Android / Foldable Resizable Laptop Trackpad Deck + 52px Scroll Rail + Collapsible Fn/Ctrl */}
       {(mobilePadOpen || foldMode) && !keyboardOpen && !backgroundOnly && (
         <MobileFoldDeck
           foldMode={foldMode}
+          isUnfoldedViewport={viewportSize.w >= 600}
           touchInputMode={touchInputMode}
           pointerSpeed={pointerSpeed}
           touchZoom={touchZoom}
           keyboardOpen={keyboardOpen}
           stickyMods={stickyMods}
           dragLocked={dragLocked}
-          onToggleFoldMode={toggleFoldMode}
           onChangeInputMode={updateTouchInputMode}
           onChangePointerSpeed={updatePointerSpeed}
           onToggleKeyboard={toggleMobileKeyboard}
