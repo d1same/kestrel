@@ -11,10 +11,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static VERIFIED_ENCODERS: OnceLock<Vec<HwEncoderKind>> = OnceLock::new();
 
 fn hidden_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
+    {
+        let mut cmd = Command::new(program);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
 }
 
 /// Hardware-accelerated H.264 encoder backend detected on the host machine.

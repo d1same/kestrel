@@ -1,5 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(target_os = "windows")]
+use std::sync::Mutex;
+#[cfg(target_os = "windows")]
 use tracing::info;
 
 /// Fail-safe per-session controller for physical privacy curtain (screen blanking)
@@ -71,11 +74,11 @@ impl PrivacyController {
             let _ = std::process::Command::new("xset")
                 .args(["dpms", "force", arg])
                 .spawn();
-            return if enabled {
+            if enabled {
                 "Sent DPMS display blank to Linux host".into()
             } else {
                 "Restored Linux display output".into()
-            };
+            }
         }
 
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
