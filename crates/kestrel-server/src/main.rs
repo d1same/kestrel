@@ -1792,10 +1792,7 @@ async fn api_download_helper(
         let is_mac = filename.contains("macos");
         let bin_name = if is_mac { "kestrel-agent-macos" } else { "kestrel-agent-linux" };
         let install_sh = if is_mac {
-            format!(
-                "#!/usr/bin/env bash\nset -euo pipefail\nAPP_DIR=\"/Applications/Kestrel Host Agent.app\"\nBIN=\"$APP_DIR/Contents/MacOS/kestrel-agent\"\nSYS_DATA=\"/Library/Application Support/Kestrel\"\nPLIST=\"/Library/LaunchAgents/io.kestrel.agent.plist\"\nOLD_USER_PLIST=\"$HOME/Library/LaunchAgents/io.kestrel.agent.plist\"\nOLD_USER_APP=\"$HOME/Applications/Kestrel Host Agent.app\"\nCUR_USER=\"$(id -un)\"\nCUR_UID=\"$(id -u)\"\necho \"Stopping any previous Kestrel Host Agent...\"\nlaunchctl bootout \"gui/$CUR_UID\" \"$OLD_USER_PLIST\" 2>/dev/null || launchctl unload \"$OLD_USER_PLIST\" 2>/dev/null || true\nrm -f \"$OLD_USER_PLIST\"\nlaunchctl bootout \"gui/$CUR_UID\" \"$PLIST\" 2>/dev/null || sudo launchctl bootout \"gui/$CUR_UID\" \"$PLIST\" 2>/dev/null || launchctl unload \"$PLIST\" 2>/dev/null || true\nsudo pkill -x kestrel-agent 2>/dev/null || true\nrm -rf \"$OLD_USER_APP\"\nsudo mkdir -p \"$APP_DIR/Contents/MacOS\" \"$APP_DIR/Contents/Resources\" \"$SYS_DATA\" /Library/LaunchAgents\nmkdir -p \"$HOME/.local/bin\"\necho \"Downloading Kestrel Host Agent for macOS...\"\nTMP_BIN=\"$(mktemp)\"\ncurl -fSL '{}/api/downloads/{}' -o \"$TMP_BIN\"\nif ! file \"$TMP_BIN\" | grep -q 'Mach-O'; then\n  rm -f \"$TMP_BIN\"\n  echo \"ERROR: Downloaded file is not a valid macOS Mach-O binary (check Pangolin bypass for /api/downloads/*).\"\n  exit 1\nfi\nsudo mv \"$TMP_BIN\" \"$BIN\"\nsudo chmod 755 \"$BIN\"\nsudo tee \"$APP_DIR/Contents/Info.plist\" >/dev/null <<'EOF'\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n  <key>CFBundleName</key><string>Kestrel Host Agent</string>\n  <key>CFBundleDisplayName</key><string>Kestrel Host Agent</string>\n  <key>CFBundleIdentifier</key><string>io.kestrel.agent</string>\n  <key>CFBundleVersion</key><string>0.1.0</string>\n  <key>CFBundleShortVersionString</key><string>0.1.0</string>\n  <key>CFBundleExecutable</key><string>kestrel-agent</string>\n  <key>CFBundlePackageType</key><string>APPL</string>\n  <key>LSUIElement</key><true/>\n  <key>NSScreenCaptureUsageDescription</key><string>Kestrel Host Agent needs Screen Recording permission to stream your Mac screen over E2EE remote access.</string>\n  <key>NSMicrophoneUsageDescription</key><string>Kestrel Host Agent optionally uses audio capture when remote host audio streaming is enabled.</string>\n  <key>NSLocalNetworkUsageDescription</key><string>Kestrel Host Agent connects to your Kestrel server over local network and supports Wake-on-LAN.</string>\n</dict></plist>\nEOF\nOLD_ID=\"$HOME/Library/Application Support/io.kestrel.kestrel-agent/agent-identity.json\"\nif [ -f \"$OLD_ID\" ] && [ ! -f \"$SYS_DATA/agent-identity.json\" ]; then\n  sudo cp \"$OLD_ID\" \"$SYS_DATA/agent-identity.json\"\nfi\nsudo chown -R \"$CUR_USER\":staff \"$APP_DIR\" \"$SYS_DATA\"\nsudo chmod 775 \"$SYS_DATA\"\n[ -f \"$SYS_DATA/agent-identity.json\" ] && sudo chmod 660 \"$SYS_DATA/agent-identity.json\" || true\nxattr -dr com.apple.quarantine \"$APP_DIR\" 2>/dev/null || true\ncodesign --force --deep --sign - \"$APP_DIR\" 2>/dev/null || true\ntccutil reset Accessibility io.kestrel.agent 2>/dev/null || true\ntccutil reset ScreenCapture io.kestrel.agent 2>/dev/null || true\nln -sf \"$BIN\" \"$HOME/.local/bin/kestrel-agent\"\nsudo tee \"$PLIST\" >/dev/null <<'EOF'\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n  <key>Label</key><string>io.kestrel.agent</string>\n  <key>LimitLoadToSessionType</key>\n  <array>\n    <string>LoginWindow</string>\n    <string>Aqua</string>\n  </array>\n  <key>ProgramArguments</key>\n  <array>\n    <string>__BIN__</string>\n    <string>--server</string><string>__WS__</string>\n    <string>--token</string><string>__TOK__</string>\n    <string>--identity</string><string>__ID__</string>\n  </array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n</dict></plist>\nEOF\nsudo sed -i '' \"s|__BIN__|$BIN|g; s|__WS__|{}|g; s|__TOK__|{}|g; s|__ID__|$SYS_DATA/agent-identity.json|g\" \"$PLIST\"\nsudo chown root:wheel \"$PLIST\"\nsudo chmod 644 \"$PLIST\"\necho \"Requesting macOS Screen Recording, Accessibility, and Full Disk Access permissions...\"\nopen -W \"$APP_DIR\" --args --request-permissions 2>/dev/null || \"$BIN\" --request-permissions || true\nlaunchctl bootstrap \"gui/$CUR_UID\" \"$PLIST\" 2>/dev/null || launchctl load \"$PLIST\"\necho \"\"\necho \"Kestrel Host Agent.app installed as system-wide boot LaunchAgent (LoginWindow + Aqua, 0 open ports)!\"\necho \"Starts automatically after every reboot — even at the macOS Login Screen!\"\necho \"In System Settings -> Privacy & Security, if an old 'kestrel-agent' entry exists, remove it with '-' first.\"\necho \"Then enable 'Kestrel Host Agent' under Screen Recording / Accessibility / Device Control (and optional Full Disk Access).\"\necho \"After toggling permissions, restart once: launchctl kickstart -k gui/$CUR_UID/io.kestrel.agent\"\n",
-                base_url, bin_name, ws_url, enroll_tok
-            )
+            render_macos_install_script(&base_url, bin_name, &ws_url, &enroll_tok)
         } else {
             format!(
                 "#!/usr/bin/env bash\nset -euo pipefail\nif [ -n \"${{DISPLAY:-}}\" ] || [ -n \"${{WAYLAND_DISPLAY:-}}\" ]; then\n  # Desktop Linux: install as a user systemd service so it inherits X11/Wayland, PipeWire, Clipboard & Audio!\n  mkdir -p \"$HOME/.local/bin\" \"$HOME/.config/kestrel\" \"$HOME/.config/systemd/user\"\n  curl -fSL '{}/api/downloads/{}' -o \"$HOME/.local/bin/kestrel-agent\"\n  chmod 755 \"$HOME/.local/bin/kestrel-agent\"\n  printf 'KESTREL_SERVER=%s\\nKESTREL_TOKEN=%s\\n' '{}' '{}' > \"$HOME/.config/kestrel/agent.env\"\n  chmod 600 \"$HOME/.config/kestrel/agent.env\"\n  cat > \"$HOME/.config/systemd/user/kestrel-agent.service\" <<'EOF'\n[Unit]\nDescription=Kestrel Zero-Port E2EE Remote Host Agent\nAfter=graphical-session.target network-online.target\n[Service]\nType=simple\nEnvironmentFile=%h/.config/kestrel/agent.env\nExecStart=%h/.local/bin/kestrel-agent\nRestart=always\nRestartSec=3\n[Install]\nWantedBy=default.target\nEOF\n  systemctl --user daemon-reload\n  systemctl --user enable --now kestrel-agent\n  loginctl enable-linger \"$USER\" 2>/dev/null || true\n  echo \"Kestrel Host Agent installed & running as user desktop service (0 open ports)!\"\n  if [ -n \"${{WAYLAND_DISPLAY:-}}\" ]; then\n    echo \"Note (Wayland): Accept the desktop Screen Share portal prompt on first connect. For full mouse/keyboard input on Ubuntu/GNOME, X11 session is recommended.\"\n  fi\nelse\n  # Headless Linux server: install as a system-wide systemd service (Backstage Shell, Files & Diagnostics)\n  sudo curl -fSL '{}/api/downloads/{}' -o /usr/local/bin/kestrel-agent\n  sudo chmod 755 /usr/local/bin/kestrel-agent\n  sudo mkdir -p /etc/kestrel\n  printf 'KESTREL_SERVER=%s\\nKESTREL_TOKEN=%s\\n' '{}' '{}' | sudo tee /etc/kestrel/agent.env >/dev/null\n  sudo chmod 600 /etc/kestrel/agent.env\n  sudo tee /etc/systemd/system/kestrel-agent.service >/dev/null <<'EOF'\n[Unit]\nDescription=Kestrel Zero-Port E2EE Remote Host Agent\nAfter=network-online.target\n[Service]\nType=simple\nEnvironmentFile=/etc/kestrel/agent.env\nExecStart=/usr/local/bin/kestrel-agent\nRestart=always\nRestartSec=3\n[Install]\nWantedBy=multi-user.target\nEOF\n  sudo systemctl daemon-reload\n  sudo systemctl enable --now kestrel-agent\n  echo \"Kestrel Host Agent installed & running as headless systemd service (0 open ports)!\"\nfi\n",
@@ -2174,6 +2171,200 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn render_macos_install_script(
+    base_url: &str,
+    bin_name: &str,
+    ws_url: &str,
+    enroll_tok: &str,
+) -> String {
+    format!(
+        concat!(
+            "#!/usr/bin/env bash\n",
+            "set -euo pipefail\n",
+            "APP_DIR=\"/Applications/Kestrel Host Agent.app\"\n",
+            "BIN=\"$APP_DIR/Contents/MacOS/kestrel-agent\"\n",
+            "SYS_DATA=\"/Library/Application Support/Kestrel\"\n",
+            "SIGN_KC=\"$SYS_DATA/signing.keychain-db\"\n",
+            "SIGN_PASS=\"$SYS_DATA/signing.pass\"\n",
+            "CERT_CN=\"Kestrel Local Signing\"\n",
+            "PLIST=\"/Library/LaunchAgents/io.kestrel.agent.plist\"\n",
+            "OLD_USER_PLIST=\"$HOME/Library/LaunchAgents/io.kestrel.agent.plist\"\n",
+            "OLD_USER_APP=\"$HOME/Applications/Kestrel Host Agent.app\"\n",
+            "CUR_USER=\"$(id -un)\"\n",
+            "CUR_UID=\"$(id -u)\"\n",
+            "echo \"Stopping any previous Kestrel Host Agent...\"\n",
+            "launchctl bootout \"gui/$CUR_UID\" \"$OLD_USER_PLIST\" 2>/dev/null || launchctl unload \"$OLD_USER_PLIST\" 2>/dev/null || true\n",
+            "rm -f \"$OLD_USER_PLIST\"\n",
+            "launchctl bootout \"gui/$CUR_UID\" \"$PLIST\" 2>/dev/null || sudo launchctl bootout \"gui/$CUR_UID\" \"$PLIST\" 2>/dev/null || launchctl unload \"$PLIST\" 2>/dev/null || true\n",
+            "sudo pkill -x kestrel-agent 2>/dev/null || true\n",
+            "rm -rf \"$OLD_USER_APP\"\n",
+            "sudo mkdir -p \"$APP_DIR/Contents/MacOS\" \"$APP_DIR/Contents/Resources\" \"$SYS_DATA\" /Library/LaunchAgents\n",
+            "mkdir -p \"$HOME/.local/bin\"\n",
+            "echo \"Downloading Kestrel Host Agent for macOS...\"\n",
+            "TMP_BIN=\"$(mktemp)\"\n",
+            "curl -fSL '{}/api/downloads/{}' -o \"$TMP_BIN\"\n",
+            "if ! file \"$TMP_BIN\" | grep -q 'Mach-O'; then\n",
+            "  rm -f \"$TMP_BIN\"\n",
+            "  echo \"ERROR: Downloaded file is not a valid macOS Mach-O binary (check Pangolin bypass for /api/downloads/*).\"\n",
+            "  exit 1\n",
+            "fi\n",
+            "sudo mv \"$TMP_BIN\" \"$BIN\"\n",
+            "sudo chmod 755 \"$BIN\"\n",
+            "sudo tee \"$APP_DIR/Contents/Info.plist\" >/dev/null <<'EOF'\n",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\"><dict>\n",
+            "  <key>CFBundleName</key><string>Kestrel Host Agent</string>\n",
+            "  <key>CFBundleDisplayName</key><string>Kestrel Host Agent</string>\n",
+            "  <key>CFBundleIdentifier</key><string>io.kestrel.agent</string>\n",
+            "  <key>CFBundleVersion</key><string>0.1.0</string>\n",
+            "  <key>CFBundleShortVersionString</key><string>0.1.0</string>\n",
+            "  <key>CFBundleExecutable</key><string>kestrel-agent</string>\n",
+            "  <key>CFBundlePackageType</key><string>APPL</string>\n",
+            "  <key>LSUIElement</key><true/>\n",
+            "  <key>NSScreenCaptureUsageDescription</key><string>Kestrel Host Agent needs Screen Recording permission to stream your Mac screen over E2EE remote access.</string>\n",
+            "  <key>NSMicrophoneUsageDescription</key><string>Kestrel Host Agent optionally uses audio capture when remote host audio streaming is enabled.</string>\n",
+            "  <key>NSLocalNetworkUsageDescription</key><string>Kestrel Host Agent connects to your Kestrel server over local network and supports Wake-on-LAN.</string>\n",
+            "</dict></plist>\n",
+            "EOF\n",
+            "OLD_ID=\"$HOME/Library/Application Support/io.kestrel.kestrel-agent/agent-identity.json\"\n",
+            "if [ -f \"$OLD_ID\" ] && [ ! -f \"$SYS_DATA/agent-identity.json\" ]; then\n",
+            "  sudo cp \"$OLD_ID\" \"$SYS_DATA/agent-identity.json\"\n",
+            "fi\n",
+            "sudo chown -R \"$CUR_USER\":staff \"$APP_DIR\" \"$SYS_DATA\"\n",
+            "sudo chmod 775 \"$SYS_DATA\"\n",
+            "[ -f \"$SYS_DATA/agent-identity.json\" ] && sudo chmod 660 \"$SYS_DATA/agent-identity.json\" || true\n",
+            "xattr -dr com.apple.quarantine \"$APP_DIR\" 2>/dev/null || true\n",
+            "# Provision a persistent local code-signing identity so macOS TCC permissions survive future updates!\n",
+            "CERT_CREATED=0\n",
+            "HAS_SIGN_CERT=0\n",
+            "if [ -f \"$SIGN_KC\" ] && [ -f \"$SIGN_PASS\" ]; then\n",
+            "  security unlock-keychain -p \"$(cat \"$SIGN_PASS\")\" \"$SIGN_KC\" 2>/dev/null || true\n",
+            "  if security find-identity -v -p codesigning \"$SIGN_KC\" 2>/dev/null | grep -q \"$CERT_CN\"; then\n",
+            "    HAS_SIGN_CERT=1\n",
+            "  fi\n",
+            "fi\n",
+            "if [ \"$HAS_SIGN_CERT\" -eq 0 ]; then\n",
+            "  echo \"Creating persistent local signing identity ('$CERT_CN') so macOS permissions never reset on update...\"\n",
+            "  TMP_SIGN=\"$(mktemp -d)\"\n",
+            "  KC_PASS=\"$(openssl rand -hex 24)\"\n",
+            "  cat > \"$TMP_SIGN/cert.cnf\" <<'EOF'\n",
+            "[req]\n",
+            "distinguished_name = dn\n",
+            "x509_extensions = v3_ext\n",
+            "prompt = no\n",
+            "[dn]\n",
+            "CN = Kestrel Local Signing\n",
+            "O = Kestrel Remote\n",
+            "[v3_ext]\n",
+            "basicConstraints = critical,CA:FALSE\n",
+            "keyUsage = critical,digitalSignature\n",
+            "extendedKeyUsage = critical,codeSigning\n",
+            "EOF\n",
+            "  if openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -keyout \"$TMP_SIGN/k.key\" -out \"$TMP_SIGN/k.crt\" -config \"$TMP_SIGN/cert.cnf\" 2>/dev/null && \\\n",
+            "     (openssl pkcs12 -export -legacy -in \"$TMP_SIGN/k.crt\" -inkey \"$TMP_SIGN/k.key\" -out \"$TMP_SIGN/k.p12\" -passout \"pass:$KC_PASS\" 2>/dev/null || \\\n",
+            "      openssl pkcs12 -export -in \"$TMP_SIGN/k.crt\" -inkey \"$TMP_SIGN/k.key\" -out \"$TMP_SIGN/k.p12\" -passout \"pass:$KC_PASS\" 2>/dev/null); then\n",
+            "    rm -f \"$SIGN_KC\" \"$SIGN_PASS\"\n",
+            "    sudo security delete-certificate -c \"$CERT_CN\" /Library/Keychains/System.keychain 2>/dev/null || true\n",
+            "    if security create-keychain -p \"$KC_PASS\" \"$SIGN_KC\" && \\\n",
+            "       security set-keychain-settings \"$SIGN_KC\" && \\\n",
+            "       security unlock-keychain -p \"$KC_PASS\" \"$SIGN_KC\" && \\\n",
+            "       security import \"$TMP_SIGN/k.p12\" -k \"$SIGN_KC\" -P \"$KC_PASS\" -T /usr/bin/codesign -A >/dev/null && \\\n",
+            "       sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain \"$TMP_SIGN/k.crt\"; then\n",
+            "      security set-key-partition-list -S apple-tool:,apple: -s -k \"$KC_PASS\" \"$SIGN_KC\" >/dev/null 2>&1 || true\n",
+            "      (umask 077; printf '%s' \"$KC_PASS\" > \"$SIGN_PASS\")\n",
+            "      chmod 600 \"$SIGN_KC\" \"$SIGN_PASS\"\n",
+            "      HAS_SIGN_CERT=1\n",
+            "      CERT_CREATED=1\n",
+            "    fi\n",
+            "  fi\n",
+            "  rm -rf \"$TMP_SIGN\"\n",
+            "fi\n",
+            "SIGNED_OK=0\n",
+            "if [ \"$HAS_SIGN_CERT\" -eq 1 ]; then\n",
+            "  security unlock-keychain -p \"$(cat \"$SIGN_PASS\")\" \"$SIGN_KC\" 2>/dev/null || true\n",
+            "  if codesign --force --deep --keychain \"$SIGN_KC\" --identifier io.kestrel.agent --sign \"$CERT_CN\" \"$APP_DIR\" 2>/dev/null; then\n",
+            "    SIGNED_OK=1\n",
+            "  fi\n",
+            "fi\n",
+            "if [ \"$SIGNED_OK\" -eq 0 ]; then\n",
+            "  codesign --force --deep --identifier io.kestrel.agent --sign - \"$APP_DIR\" 2>/dev/null || true\n",
+            "  CERT_CREATED=1\n",
+            "fi\n",
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$APP_DIR\" 2>/dev/null || true\n",
+            "if [ \"$CERT_CREATED\" -eq 1 ]; then\n",
+            "  # Clear any stale ad-hoc TCC entries once when migrating to the persistent signing certificate\n",
+            "  sudo tccutil reset Accessibility io.kestrel.agent 2>/dev/null || tccutil reset Accessibility io.kestrel.agent 2>/dev/null || true\n",
+            "  sudo tccutil reset ScreenCapture io.kestrel.agent 2>/dev/null || tccutil reset ScreenCapture io.kestrel.agent 2>/dev/null || true\n",
+            "fi\n",
+            "ln -sf \"$BIN\" \"$HOME/.local/bin/kestrel-agent\"\n",
+            "sudo tee \"$PLIST\" >/dev/null <<'EOF'\n",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\"><dict>\n",
+            "  <key>Label</key><string>io.kestrel.agent</string>\n",
+            "  <key>AssociatedBundleIdentifiers</key>\n",
+            "  <array>\n",
+            "    <string>io.kestrel.agent</string>\n",
+            "  </array>\n",
+            "  <key>LimitLoadToSessionType</key>\n",
+            "  <array>\n",
+            "    <string>LoginWindow</string>\n",
+            "    <string>Aqua</string>\n",
+            "  </array>\n",
+            "  <key>ProgramArguments</key>\n",
+            "  <array>\n",
+            "    <string>__BIN__</string>\n",
+            "    <string>--server</string><string>__WS__</string>\n",
+            "    <string>--token</string><string>__TOK__</string>\n",
+            "    <string>--identity</string><string>__ID__</string>\n",
+            "  </array>\n",
+            "  <key>RunAtLoad</key><true/>\n",
+            "  <key>KeepAlive</key><true/>\n",
+            "</dict></plist>\n",
+            "EOF\n",
+            "sudo sed -i '' \"s|__BIN__|$BIN|g; s|__WS__|{}|g; s|__TOK__|{}|g; s|__ID__|$SYS_DATA/agent-identity.json|g\" \"$PLIST\"\n",
+            "sudo chown root:wheel \"$PLIST\"\n",
+            "sudo chmod 644 \"$PLIST\"\n",
+            "TMP_STAT=\"$(mktemp)\"\n",
+            "check_app_perms() {{\n",
+            "  : > \"$TMP_STAT\"\n",
+            "  open -W -n \"$APP_DIR\" --args --check-permissions --status-file \"$TMP_STAT\" 2>/dev/null || true\n",
+            "  grep -q '^STATUS=GRANTED$' \"$TMP_STAT\" 2>/dev/null\n",
+            "}}\n",
+            "if ! check_app_perms; then\n",
+            "  echo \"\"\n",
+            "  echo \"=== macOS Permission Setup (one-time — preserved across future updates) ===\"\n",
+            "  open -W -n \"$APP_DIR\" --args --request-permissions 2>/dev/null || true\n",
+            "  echo \"In System Settings -> Privacy & Security:\"\n",
+            "  echo \"  1. If an old 'kestrel-agent' entry exists, select it and click '-' to remove it.\"\n",
+            "  echo \"  2. Toggle ON 'Kestrel Host Agent' under BOTH:\"\n",
+            "  echo \"       - Screen & System Audio Recording\"\n",
+            "  echo \"       - Accessibility  (shown as 'Device Control and Data Access' on macOS Tahoe)\"\n",
+            "  echo \"  3. (Optional) Toggle ON 'Kestrel Host Agent' under Full Disk Access for remote file browsing.\"\n",
+            "  if [ -r /dev/tty ]; then\n",
+            "    echo \"\"\n",
+            "    printf \"Press Enter AFTER enabling 'Kestrel Host Agent' in System Settings: \"\n",
+            "    read -r </dev/tty || true\n",
+            "    if ! check_app_perms; then\n",
+            "      open -W -n \"$APP_DIR\" --args --request-permissions 2>/dev/null || true\n",
+            "      printf \"One permission still needs toggling in System Settings — enable it, then press Enter to launch: \"\n",
+            "      read -r </dev/tty || true\n",
+            "    fi\n",
+            "  fi\n",
+            "fi\n",
+            "launchctl bootstrap \"gui/$CUR_UID\" \"$PLIST\" 2>/dev/null || launchctl load \"$PLIST\"\n",
+            "launchctl kickstart -k \"gui/$CUR_UID/io.kestrel.agent\" 2>/dev/null || true\n",
+            "echo \"\"\n",
+            "check_app_perms || true\n",
+            "grep -v '^STATUS=' \"$TMP_STAT\" 2>/dev/null || true\n",
+            "rm -f \"$TMP_STAT\"\n",
+            "echo \"Kestrel Host Agent.app installed as system-wide boot LaunchAgent (LoginWindow + Aqua, persistent signing cert, 0 open ports)!\"\n"
+        ),
+        base_url, bin_name, ws_url, enroll_tok
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2259,5 +2450,33 @@ mod tests {
         assert!(!db.try_advance_totp_step("admin", 99).unwrap());
         assert!(db.try_advance_totp_step("admin", 101).unwrap());
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn macos_install_script_renders_valid_bash_with_persistent_signing_and_bundle_id() {
+        let script = render_macos_install_script(
+            "https://remote.example.com",
+            "kestrel-agent-macos",
+            "wss://remote.example.com/ws/agent",
+            "ksl_testtoken123",
+        );
+        assert!(script.contains("Kestrel Local Signing"));
+        assert!(script.contains("AssociatedBundleIdentifiers"));
+        assert!(script.contains("signing.keychain-db"));
+        assert!(script.contains("open -W -n \"$APP_DIR\" --args --check-permissions"));
+        assert!(!script.contains("{{"));
+        assert!(!script.contains("}}"));
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir().join(format!("kestrel_mac_sh_{}.sh", std::process::id()));
+            std::fs::write(&tmp, &script).unwrap();
+            let status = std::process::Command::new("bash")
+                .args(["-n"])
+                .arg(&tmp)
+                .status()
+                .expect("bash -n should execute on unix");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(status.success(), "macOS install script must pass bash -n syntax check");
+        }
     }
 }

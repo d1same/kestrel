@@ -217,7 +217,15 @@ pub fn resolve_same_origin_artifact_url(
 
 fn friendly_update_reason(reason: &str) -> String {
     let lower = reason.to_ascii_lowercase();
-    if lower.contains("access is denied") || lower.contains("permission denied") || lower.contains("os error 5") {
+    if lower.starts_with("relaunch failed:") {
+        format!(
+            "Updated binary could not restart (locked or blocked by Windows/antivirus): {}",
+            reason.trim_start_matches("relaunch failed:").trim()
+        )
+    } else if lower.contains("access is denied")
+        || lower.contains("permission denied")
+        || lower.contains("os error 5")
+    {
         "Install folder is read-only (e.g. Program Files). Re-run Kestrel-HostAgent-Setup.exe as Administrator to update.".into()
     } else if lower.contains("non-https") {
         "Server URL uses http:// — switch Settings to your https:// URL to allow verified updates.".into()
@@ -228,12 +236,109 @@ fn friendly_update_reason(reason: &str) -> String {
     }
 }
 
+/// Sign a macOS binary or `.app` bundle using the persistent local signing certificate
+/// (`Kestrel Local Signing` in `/Library/Application Support/Kestrel/signing.keychain-db`) when
+/// installed, preserving macOS TCC (Screen Recording & Device Control / Accessibility) permissions
+/// across every self-update. Falls back to ad-hoc signing (`-`) only on legacy installs that do
+/// not yet have a dedicated local signing keychain.
+#[cfg(target_os = "macos")]
+fn codesign_macos_target(target: &Path, deep: bool) -> anyhow::Result<()> {
+    let kc_dir = Path::new("/Library/Application Support/Kestrel");
+    let kc_path = kc_dir.join("signing.keychain-db");
+    let pass_path = kc_dir.join("signing.pass");
+
+    if kc_path.exists() && pass_path.exists() {
+        let pass = std::fs::read_to_string(&pass_path)?.trim().to_string();
+        let _ = std::process::Command::new("security")
+            .args(["unlock-keychain", "-p", &pass])
+            .arg(&kc_path)
+            .status();
+        let mut cmd = std::process::Command::new("codesign");
+        cmd.arg("--force");
+        if deep {
+            cmd.arg("--deep");
+        }
+        let status = cmd
+            .arg("--keychain")
+            .arg(&kc_path)
+            .args(["--identifier", "io.kestrel.agent", "--sign", "Kestrel Local Signing"])
+            .arg(target)
+            .status()?;
+        if !status.success() {
+            anyhow::bail!(
+                "codesign with persistent Kestrel Local Signing identity failed (exit {:?}); aborting update to preserve macOS permissions",
+                status.code()
+            );
+        }
+        return Ok(());
+    }
+
+    let mut cmd = std::process::Command::new("codesign");
+    cmd.arg("--force");
+    if deep {
+        cmd.arg("--deep");
+    }
+    let _ = cmd
+        .args(["--identifier", "io.kestrel.agent", "--sign", "-"])
+        .arg(target)
+        .status();
+    Ok(())
+}
+
+/// Relaunch `exe` cleanly after an in-place swap.
+/// - On Windows, detaches stdio (`Stdio::null()`) and sets `CREATE_NO_WINDOW` so processes that
+///   called `FreeConsole()` (`--background`) never fail `CreateProcessW` with `ERROR_INVALID_HANDLE`
+///   (os error 6), and retries across transient Defender/AV scan locks (`os error 5` / `os error 32`).
+fn spawn_relaunched_agent(exe: &Path, args: &[std::ffi::OsString]) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let backoffs_ms = [0u64, 200, 350, 500, 750, 1000, 1000, 1000];
+        let mut last_err: Option<std::io::Error> = None;
+        for delay in backoffs_ms {
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            match cmd.spawn() {
+                Ok(child) => return Ok(child),
+                Err(e) => {
+                    let retryable = matches!(
+                        e.raw_os_error(),
+                        Some(5) | Some(32) | Some(33) | Some(267)
+                    ) || e.kind() == std::io::ErrorKind::PermissionDenied;
+                    last_err = Some(e);
+                    if !retryable {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::other("failed to spawn updated agent")
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new(exe).args(args).spawn()
+    }
+}
+
 /// Atomically verifies and swaps `current_exe` with `new_bytes`.
+/// On Windows, returns `Some(backup_path)` pointing to the moved-aside previous binary so the caller
+/// can roll back accurately even if a unique fallback `.old` filename was used.
 pub fn apply_verified_binary_swap(
     current_exe: &Path,
     new_bytes: &[u8],
     expected_sha256: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<PathBuf>> {
     if new_bytes.len() < 1024 {
         anyhow::bail!("downloaded binary too small ({} bytes)", new_bytes.len());
     }
@@ -272,18 +377,19 @@ pub fn apply_verified_binary_swap(
         f.sync_all()?;
     }
 
-    // On Apple Silicon macOS, clear any quarantine attribute and ensure a valid ad-hoc signature
-    // on the brand-new vnode before atomic rename so AMFI never kills the relaunched binary.
+    // On Apple Silicon macOS, clear any quarantine attribute and sign the brand-new vnode with our
+    // persistent local signing identity (or ad-hoc fallback) BEFORE atomic rename so AMFI never
+    // kills the relaunched binary and macOS TCC permissions survive updates.
     #[cfg(target_os = "macos")]
     {
         let _ = std::process::Command::new("xattr")
             .args(["-d", "com.apple.quarantine"])
             .arg(&staging)
             .status();
-        let _ = std::process::Command::new("codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&staging)
-            .status();
+        if let Err(e) = codesign_macos_target(&staging, false) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(e);
+        }
     }
 
     #[cfg(unix)]
@@ -294,7 +400,7 @@ pub fn apply_verified_binary_swap(
             return Err(anyhow::anyhow!("failed atomic binary rename: {}", e));
         }
         // If running inside `Kestrel Host Agent.app/Contents/MacOS/kestrel-agent`, re-sign the
-        // enclosing bundle so macOS TCC keeps recognizing the bundle identity cleanly.
+        // enclosing bundle with our persistent certificate so macOS TCC keeps the exact identity.
         #[cfg(target_os = "macos")]
         if let Some(app_bundle) = current_exe
             .parent()
@@ -302,11 +408,9 @@ pub fn apply_verified_binary_swap(
             .and_then(Path::parent)
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
         {
-            let _ = std::process::Command::new("codesign")
-                .args(["--force", "--deep", "--sign", "-"])
-                .arg(app_bundle)
-                .status();
+            let _ = codesign_macos_target(app_bundle, true);
         }
+        Ok(None)
     }
 
     #[cfg(windows)]
@@ -332,9 +436,8 @@ pub fn apply_verified_binary_swap(
             let _ = std::fs::remove_file(&staging);
             return Err(anyhow::anyhow!("failed moving staged binary into place: {}", e));
         }
+        Ok(Some(backup))
     }
-
-    Ok(())
 }
 
 pub async fn check_and_apply_update(
@@ -501,27 +604,32 @@ pub async fn check_and_apply_update(
         }
     }
 
-    if let Err(e) = apply_verified_binary_swap(&current_exe, &new_bytes, remote_sha) {
-        warn!(error = %e, "self-update swap aborted cleanly");
-        return UpdateOutcome::Failed {
-            sha256: remote_sha.to_string(),
-            reason: e.to_string(),
-        };
-    }
+    let backup_path = match apply_verified_binary_swap(&current_exe, &new_bytes, remote_sha) {
+        Ok(bp) => bp,
+        Err(e) => {
+            warn!(error = %e, "self-update swap aborted cleanly");
+            return UpdateOutcome::Failed {
+                sha256: remote_sha.to_string(),
+                reason: e.to_string(),
+            };
+        }
+    };
 
     info!("Verified Kestrel Host Agent update applied; restarting into updated binary...");
     if is_supervised_by_service_manager() {
-        info!("Running under launchd/systemd supervisor; exiting cleanly so supervisor launches updated binary");
+        info!("Running under SCM/launchd/systemd supervisor; exiting cleanly so supervisor launches updated binary");
     } else {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
-        if let Err(e) = std::process::Command::new(&current_exe).args(&args).spawn() {
+        if let Err(e) = spawn_relaunched_agent(&current_exe, &args) {
             warn!(error = %e, "failed to spawn updated agent; rolling back");
             #[cfg(windows)]
             {
-                let backup = old_backup_path(&current_exe);
+                let backup = backup_path.unwrap_or_else(|| old_backup_path(&current_exe));
                 let _ = std::fs::remove_file(&current_exe);
                 let _ = std::fs::rename(&backup, &current_exe);
             }
+            #[cfg(not(windows))]
+            let _ = backup_path;
             return UpdateOutcome::Skipped(format!("relaunch failed: {}", e));
         }
     }
@@ -775,5 +883,44 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn friendly_update_reason_distinguishes_relaunch_from_readonly_dir() {
+        let relaunch = friendly_update_reason("relaunch failed: Access is denied. (os error 5)");
+        assert!(
+            !relaunch.to_ascii_lowercase().contains("read-only")
+                && !relaunch.to_ascii_lowercase().contains("program files"),
+            "relaunch error must not falsely blame read-only Program Files: {}",
+            relaunch
+        );
+        assert!(relaunch.contains("Access is denied"));
+
+        let readonly = friendly_update_reason("failed moving staged binary into place: Access is denied. (os error 5)");
+        assert!(readonly.contains("Program Files"));
+    }
+
+    #[test]
+    fn spawn_relaunched_agent_works_with_detached_stdio() {
+        #[cfg(windows)]
+        {
+            let mut child = spawn_relaunched_agent(
+                Path::new("cmd.exe"),
+                &[
+                    std::ffi::OsString::from("/C"),
+                    std::ffi::OsString::from("exit 0"),
+                ],
+            )
+            .expect("spawn_relaunched_agent must succeed cleanly with null stdio");
+            let st = child.wait().unwrap();
+            assert!(st.success());
+        }
+        #[cfg(not(windows))]
+        {
+            let mut child = spawn_relaunched_agent(Path::new("/bin/true"), &[])
+                .expect("spawn_relaunched_agent must succeed cleanly");
+            let st = child.wait().unwrap();
+            assert!(st.success());
+        }
     }
 }

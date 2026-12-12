@@ -50,6 +50,14 @@ struct Cli {
     #[arg(long)]
     request_permissions: bool,
 
+    /// Check OS permissions silently without prompting (exits 0 if granted, 2 if missing)
+    #[arg(long)]
+    check_permissions: bool,
+
+    /// Optional file path where `--check-permissions` writes its status summary (used with macOS `open -W`)
+    #[arg(long, hide = true)]
+    status_file: Option<PathBuf>,
+
     /// Run as the Windows LocalSystem boot service (invoked by Windows Service Control Manager)
     #[arg(long)]
     service: bool,
@@ -139,6 +147,25 @@ fn main() -> anyhow::Result<()> {
 
     if cli.service {
         return win_service::run_windows_service();
+    }
+
+    if cli.check_permissions {
+        let perms = macos_permissions::check_permissions();
+        let report = format!(
+            "STATUS={}\nKestrel Host Agent — Permission Status:\n  Screen Recording : {}\n  Accessibility    : {}\n  Full Disk Access : {}\n",
+            if perms.screen_recording && perms.accessibility { "GRANTED" } else { "MISSING" },
+            if perms.screen_recording { "GRANTED" } else { "MISSING" },
+            if perms.accessibility { "GRANTED" } else { "MISSING" },
+            if perms.full_disk_access { "GRANTED" } else { "OPTIONAL" }
+        );
+        if let Some(ref sf) = cli.status_file {
+            let _ = std::fs::write(sf, &report);
+        }
+        print!("{}", report);
+        if perms.screen_recording && perms.accessibility {
+            return Ok(());
+        }
+        std::process::exit(2);
     }
 
     if cli.request_permissions {
