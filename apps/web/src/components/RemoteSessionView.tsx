@@ -45,8 +45,12 @@ import {
   SlidersHorizontal,
   AlertTriangle,
   X,
+  MousePointer2,
+  Hand,
+  Laptop,
 } from 'lucide-react';
 import { E2eeRemoteSession } from '../lib/session';
+import { MobileFoldDeck, StickyModifiers } from './MobileFoldDeck';
 import { blake3Hex, fromBase64, toBase64 } from '../lib/crypto';
 import {
   isWebCodecsH264Supported,
@@ -220,9 +224,133 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [diagReport, setDiagReport] = useState<FullDiagnosticsReport | null>(null);
   const [diagLoading, setDiagLoading] = useState<boolean>(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
-  const [mobilePadOpen, setMobilePadOpen] = useState<boolean>(
-    typeof window !== 'undefined' && window.innerWidth < 768
-  );
+  const isTouchDevice =
+    typeof window !== 'undefined' &&
+    (window.matchMedia?.('(pointer: coarse)').matches || (navigator.maxTouchPoints ?? 0) > 0);
+  const [touchInputMode, setTouchInputMode] = useState<'mouse' | 'touch'>(() => {
+    try {
+      const saved = localStorage.getItem('kestrel_touch_mode');
+      if (saved === 'mouse' || saved === 'touch') return saved;
+    } catch {
+      // ignore
+    }
+    return 'mouse';
+  });
+  const [pointerSpeed, setPointerSpeed] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('kestrel_pointer_speed'));
+      if (Number.isFinite(n) && n >= 0.5 && n <= 3.0) return n;
+    } catch {
+      // ignore
+    }
+    return 1.25;
+  });
+  const [foldMode, setFoldMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return Boolean(window.matchMedia?.('(vertical-viewport-segments: 2)').matches);
+  });
+  const [mobilePadOpen, setMobilePadOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const isHalfFolded = Boolean(window.matchMedia?.('(vertical-viewport-segments: 2)').matches);
+    return isHalfFolded || (window.innerWidth < 768 && isTouchDevice);
+  });
+  const [showSoftwareCursor, setShowSoftwareCursor] = useState<boolean>(isTouchDevice);
+  const [virtualCursor, setVirtualCursor] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  const [cursorRipple, setCursorRipple] = useState<{
+    x: number;
+    y: number;
+    kind: 'left' | 'right' | 'drag';
+    seq: number;
+  } | null>(null);
+  const [touchZoom, setTouchZoom] = useState<number>(1);
+  const [dragLocked, setDragLocked] = useState<boolean>(false);
+  const [keyboardOpen, setKeyboardOpen] = useState<boolean>(false);
+  const [stickyMods, setStickyMods] = useState<StickyModifiers>({
+    ctrl: false,
+    alt: false,
+    shift: false,
+    meta: false,
+  });
+  const mobileKbInputRef = useRef<HTMLInputElement | null>(null);
+  const lastTouchTimeRef = useRef<number>(0);
+  const rippleSeqRef = useRef<number>(0);
+  const canvasTouchRef = useRef<{
+    count: number;
+    startTime: number;
+    lastX: number;
+    lastY: number;
+    moved: number;
+    lastTapTime: number;
+    isDoubleTapDrag: boolean;
+    directDragging: boolean;
+    longPressTimer: number | null;
+    longPressFired: boolean;
+    pinchStartDist: number;
+    pinchStartZoom: number;
+  }>({
+    count: 0,
+    startTime: 0,
+    lastX: 0,
+    lastY: 0,
+    moved: 0,
+    lastTapTime: 0,
+    isDoubleTapDrag: false,
+    directDragging: false,
+    longPressTimer: null,
+    longPressFired: false,
+    pinchStartDist: 0,
+    pinchStartZoom: 1,
+  });
+
+  // Auto-engage Fold / Laptop Split Mode when a foldable phone bends into Flex / Tabletop posture
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(vertical-viewport-segments: 2)');
+    const onChange = (e: MediaQueryListEvent) => {
+      if (e.matches) {
+        setFoldMode(true);
+        setMobilePadOpen(true);
+        setShowSoftwareCursor(true);
+      }
+    };
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+
+  const updateTouchInputMode = (mode: 'mouse' | 'touch') => {
+    setTouchInputMode(mode);
+    try {
+      localStorage.setItem('kestrel_touch_mode', mode);
+    } catch {
+      // ignore
+    }
+    if (mode === 'mouse') setShowSoftwareCursor(true);
+    flashFeedback(mode === 'mouse' ? 'Mouse Mode (Trackpad Pointer)' : 'Touch Mode (Direct Tap)');
+  };
+
+  const updatePointerSpeed = (speed: number) => {
+    const clamped = Math.round(Math.min(2.5, Math.max(0.6, speed)) * 20) / 20;
+    setPointerSpeed(clamped);
+    try {
+      localStorage.setItem('kestrel_pointer_speed', String(clamped));
+    } catch {
+      // ignore
+    }
+  };
+
+  const toggleFoldMode = () => {
+    setFoldMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setMobilePadOpen(true);
+        setShowSoftwareCursor(true);
+        flashFeedback('Fold / Laptop Mode ON — top screen, bottom trackpad');
+      } else {
+        flashFeedback('Fold / Laptop Mode OFF');
+      }
+      return next;
+    });
+  };
 
   // Refs for bi-directional clipboard & speech-to-text dictation
   const clipboardSyncRef = useRef<boolean>(true);
@@ -254,7 +382,6 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   // Mobile trackpad cursor & zero-jank frame/input coalescing refs
   const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
-  const lastTouchRef = useRef<{ x: number; y: number } | null>(null);
   const frameCounterRef = useRef<number>(0);
   const bytesCounterRef = useRef<number>(0);
   const frameSizeRef = useRef<{ w: number; h: number }>({ w: 1920, h: 1080 });
@@ -331,32 +458,37 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [backgroundOnly, drawerOpen]);
+  }, [backgroundOnly, drawerOpen, mobilePadOpen, foldMode]);
 
-  // Compute exact display CSS dimensions for edge-to-edge Fit, zero-bar Fill, or 1:1 native pixels
+  // Compute exact display CSS dimensions for edge-to-edge Fit, zero-bar Fill, 1:1 native pixels, and pinch-zoom
   const displayDims = (() => {
     const fw = Math.max(16, frameSize.w);
     const fh = Math.max(16, frameSize.h);
     const vw = Math.max(240, viewportSize.w);
-    const vh = Math.max(180, viewportSize.h);
+    const vh = Math.max(140, viewportSize.h);
+    const zoom = Math.min(4, Math.max(1, touchZoom));
     if (pixelMode === 'fill') {
+      const w = Math.floor(vw * zoom);
+      const h = Math.floor(vh * zoom);
       return {
-        w: Math.floor(vw),
-        h: Math.floor(vh),
-        overflows: false,
+        w,
+        h,
+        overflows: zoom > 1.01,
       };
     }
     if (pixelMode === 'fit') {
-      const s = Math.min(vw / fw, vh / fh);
+      const s = Math.min(vw / fw, vh / fh) * zoom;
+      const w = Math.max(16, Math.floor(fw * s));
+      const h = Math.max(16, Math.floor(fh * s));
       return {
-        w: Math.max(16, Math.floor(fw * s)),
-        h: Math.max(16, Math.floor(fh * s)),
-        overflows: false,
+        w,
+        h,
+        overflows: w > vw + 2 || h > vh + 2,
       };
     }
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const nw = Math.max(16, Math.round(fw / dpr));
-    const nh = Math.max(16, Math.round(fh / dpr));
+    const nw = Math.max(16, Math.round((fw / dpr) * zoom));
+    const nh = Math.max(16, Math.round((fh / dpr) * zoom));
     return {
       w: nw,
       h: nh,
@@ -1067,6 +1199,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (performance.now() - lastTouchTimeRef.current < 500) return;
+    if (showSoftwareCursor) setShowSoftwareCursor(false);
     const { x, y } = normCoords(e);
     if (laserMode) {
       if (e.buttons === 1) {
@@ -1110,6 +1244,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (performance.now() - lastTouchTimeRef.current < 500) return;
     const { x, y } = normCoords(e);
     if (laserMode) {
       setLaserDot({ x, y });
@@ -1156,6 +1291,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const handleCanvasMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (performance.now() - lastTouchTimeRef.current < 500) return;
     if (viewOnly || !grantedCaps.input_control) return;
     clearPendingMouseMove();
     const { x, y } = normCoords(e);
@@ -1544,28 +1680,415 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     setChatInput('');
   };
 
+  const triggerCursorRipple = (x: number, y: number, kind: 'left' | 'right' | 'drag') => {
+    const seq = ++rippleSeqRef.current;
+    setCursorRipple({ x, y, kind, seq });
+    window.setTimeout(() => {
+      setCursorRipple((cur) => (cur && cur.seq === seq ? null : cur));
+    }, 360);
+  };
+
+  const keepZoomedCursorInView = (nx: number, ny: number) => {
+    if (touchZoom <= 1.05) return;
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const px = nx * displayDims.w;
+    const py = ny * displayDims.h;
+    const padX = vp.clientWidth * 0.16;
+    const padY = vp.clientHeight * 0.16;
+    if (px < vp.scrollLeft + padX) {
+      vp.scrollLeft = Math.max(0, px - padX);
+    } else if (px > vp.scrollLeft + vp.clientWidth - padX) {
+      vp.scrollLeft = Math.max(0, px - vp.clientWidth + padX);
+    }
+    if (py < vp.scrollTop + padY) {
+      vp.scrollTop = Math.max(0, py - padY);
+    } else if (py > vp.scrollTop + vp.clientHeight - padY) {
+      vp.scrollTop = Math.max(0, py - vp.clientHeight + padY);
+    }
+  };
+
+  const moveVirtualPointerTo = (nx: number, ny: number) => {
+    const x = Math.min(1, Math.max(0, nx));
+    const y = Math.min(1, Math.max(0, ny));
+    cursorPosRef.current = { x, y };
+    setVirtualCursor({ x, y });
+    setShowSoftwareCursor(true);
+    keepZoomedCursorInView(x, y);
+    if (viewOnly || !grantedCaps.input_control) return;
+    const now = performance.now();
+    const sess = sessionRef.current;
+    if (sess && now - lastMouseSendRef.current >= 12 && sess.bufferedAmount < 64_000) {
+      lastMouseSendRef.current = now;
+      sess.sendPayload(ChannelId.Input, { kind: 'mouse_move', x, y });
+    }
+  };
+
+  const moveVirtualPointerBy = (dxNorm: number, dyNorm: number) => {
+    moveVirtualPointerTo(cursorPosRef.current.x + dxNorm, cursorPosRef.current.y + dyNorm);
+  };
+
+  const sendVirtualClick = (button: 'left' | 'right' | 'middle', at?: { x: number; y: number }) => {
+    if (viewOnly || !grantedCaps.input_control) return;
+    const pos = at ?? cursorPosRef.current;
+    cursorPosRef.current = pos;
+    setVirtualCursor(pos);
+    setShowSoftwareCursor(true);
+    triggerCursorRipple(pos.x, pos.y, button === 'right' ? 'right' : 'left');
+    sessionRef.current?.sendPayload(ChannelId.Input, {
+      kind: 'mouse_button',
+      button,
+      pressed: true,
+      x: pos.x,
+      y: pos.y,
+    });
+    sessionRef.current?.sendPayload(ChannelId.Input, {
+      kind: 'mouse_button',
+      button,
+      pressed: false,
+      x: pos.x,
+      y: pos.y,
+    });
+  };
+
+  const sendVirtualDragState = (pressed: boolean, at?: { x: number; y: number }) => {
+    if (viewOnly || !grantedCaps.input_control) return;
+    const pos = at ?? cursorPosRef.current;
+    cursorPosRef.current = pos;
+    setVirtualCursor(pos);
+    setShowSoftwareCursor(true);
+    if (pressed) triggerCursorRipple(pos.x, pos.y, 'drag');
+    sessionRef.current?.sendPayload(ChannelId.Input, {
+      kind: 'mouse_button',
+      button: 'left',
+      pressed,
+      x: pos.x,
+      y: pos.y,
+    });
+  };
+
+  const sendVirtualScroll = (dx: number, dy: number) => {
+    if (viewOnly || !grantedCaps.input_control) return;
+    if (dx === 0 && dy === 0) return;
+    sessionRef.current?.sendPayload(ChannelId.Input, {
+      kind: 'mouse_wheel',
+      dx,
+      dy,
+    });
+  };
+
+  const clearCanvasLongPress = () => {
+    if (canvasTouchRef.current.longPressTimer !== null) {
+      window.clearTimeout(canvasTouchRef.current.longPressTimer);
+      canvasTouchRef.current.longPressTimer = null;
+    }
+  };
+
+  const touchToCanvasNorm = (touch: React.Touch, canvas: HTMLCanvasElement) => {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: Math.min(1, Math.max(0, (touch.clientX - rect.left) / Math.max(1, rect.width))),
+      y: Math.min(1, Math.max(0, (touch.clientY - rect.top) / Math.max(1, rect.height))),
+    };
+  };
+
+  const handleCanvasTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    lastTouchTimeRef.current = performance.now();
+    if (hudMenu !== 'none') setHudMenu('none');
+    e.preventDefault();
+    clearCanvasLongPress();
+    setShowSoftwareCursor(true);
+
+    const g = canvasTouchRef.current;
+    const now = performance.now();
+    g.count = e.touches.length;
+    g.startTime = now;
+    g.moved = 0;
+    g.longPressFired = false;
+
+    if (e.touches.length === 1) {
+      const t = e.touches[0];
+      g.lastX = t.clientX;
+      g.lastY = t.clientY;
+      const directPos = touchToCanvasNorm(t, e.currentTarget);
+
+      if (laserMode) {
+        setLaserDot(directPos);
+        sessionRef.current?.sendPayload(ChannelId.Annotation, {
+          kind: 'annotation_point',
+          x: directPos.x,
+          y: directPos.y,
+          color: '#ef4444',
+          clear: false,
+        });
+        return;
+      }
+
+      if (touchInputMode === 'mouse') {
+        if (now - g.lastTapTime < 310) {
+          g.isDoubleTapDrag = true;
+          sendVirtualDragState(true);
+        } else {
+          g.isDoubleTapDrag = false;
+          g.longPressTimer = window.setTimeout(() => {
+            if (canvasTouchRef.current.moved < 10 && canvasTouchRef.current.count === 1) {
+              canvasTouchRef.current.longPressFired = true;
+              sendVirtualClick('right');
+            }
+          }, 460);
+        }
+      } else {
+        // Direct Touch Mode
+        g.isDoubleTapDrag = false;
+        g.directDragging = false;
+        cursorPosRef.current = directPos;
+        setVirtualCursor(directPos);
+        g.longPressTimer = window.setTimeout(() => {
+          if (canvasTouchRef.current.moved < 10 && canvasTouchRef.current.count === 1) {
+            canvasTouchRef.current.longPressFired = true;
+            sendVirtualClick('right', directPos);
+          }
+        }, 460);
+      }
+    } else if (e.touches.length >= 2) {
+      g.isDoubleTapDrag = false;
+      if (g.directDragging) {
+        g.directDragging = false;
+        sendVirtualDragState(false);
+      }
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      g.lastX = (t0.clientX + t1.clientX) / 2;
+      g.lastY = (t0.clientY + t1.clientY) / 2;
+      g.pinchStartDist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+      g.pinchStartZoom = touchZoom;
+    }
+  };
+
+  const handleCanvasTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    lastTouchTimeRef.current = performance.now();
+    e.preventDefault();
+    const g = canvasTouchRef.current;
+
+    if (e.touches.length === 1 && g.count === 1) {
+      const t = e.touches[0];
+      const rawDx = t.clientX - g.lastX;
+      const rawDy = t.clientY - g.lastY;
+      g.lastX = t.clientX;
+      g.lastY = t.clientY;
+      const stepDist = Math.hypot(rawDx, rawDy);
+      g.moved += stepDist;
+      if (g.moved > 9) clearCanvasLongPress();
+
+      if (laserMode) {
+        const pt = touchToCanvasNorm(t, e.currentTarget);
+        setLaserDot(pt);
+        sessionRef.current?.sendPayload(ChannelId.Annotation, {
+          kind: 'annotation_point',
+          x: pt.x,
+          y: pt.y,
+          color: '#ef4444',
+          clear: false,
+        });
+        return;
+      }
+
+      if (touchInputMode === 'mouse') {
+        // Full-screen RustDesk-style Trackpad Mode: finger never blocks pointer
+        const baseW = Math.max(240, viewportSize.w);
+        const baseH = Math.max(160, viewportSize.h);
+        const accel = stepDist > 12 ? 1.55 : stepDist > 5 ? 1.2 : 0.9;
+        const gain = pointerSpeed * accel;
+        moveVirtualPointerBy((rawDx * gain) / baseW, (rawDy * gain) / baseH);
+      } else {
+        // Direct Touch Mode: pan viewport when zoomed, or drag directly at 1x
+        if (touchZoom > 1.05 && viewportRef.current) {
+          viewportRef.current.scrollLeft -= rawDx;
+          viewportRef.current.scrollTop -= rawDy;
+        } else if (g.moved > 9 && !g.longPressFired) {
+          const pt = touchToCanvasNorm(t, e.currentTarget);
+          if (!g.directDragging) {
+            g.directDragging = true;
+            sendVirtualDragState(true, pt);
+          } else {
+            moveVirtualPointerTo(pt.x, pt.y);
+          }
+        }
+      }
+    } else if (e.touches.length >= 2) {
+      clearCanvasLongPress();
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const mx = (t0.clientX + t1.clientX) / 2;
+      const my = (t0.clientY + t1.clientY) / 2;
+      const dx = mx - g.lastX;
+      const dy = my - g.lastY;
+      g.lastX = mx;
+      g.lastY = my;
+      g.moved += Math.hypot(dx, dy);
+
+      const curDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const scaleRatio = curDist / Math.max(1, g.pinchStartDist);
+      if (Math.abs(scaleRatio - 1) > 0.08) {
+        const nextZoom = Math.min(4, Math.max(1, Math.round(g.pinchStartZoom * scaleRatio * 20) / 20));
+        setTouchZoom(nextZoom);
+      } else if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+        sendVirtualScroll(Math.round(-dx / 8), Math.round(-dy / 6));
+      }
+    }
+  };
+
+  const handleCanvasTouchEnd = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    lastTouchTimeRef.current = performance.now();
+    e.preventDefault();
+    clearCanvasLongPress();
+    const g = canvasTouchRef.current;
+    const now = performance.now();
+    const elapsed = now - g.startTime;
+
+    if (laserMode) {
+      window.setTimeout(() => setLaserDot(null), 1200);
+      g.count = e.touches.length;
+      return;
+    }
+
+    if (g.isDoubleTapDrag) {
+      g.isDoubleTapDrag = false;
+      sendVirtualDragState(false);
+      g.lastTapTime = 0;
+      g.count = e.touches.length;
+      return;
+    }
+
+    if (g.directDragging) {
+      g.directDragging = false;
+      sendVirtualDragState(false);
+      g.count = e.touches.length;
+      return;
+    }
+
+    if (e.touches.length === 0 && !g.longPressFired) {
+      if (g.count === 1 && elapsed < 260 && g.moved < 12) {
+        if (touchInputMode === 'touch' && e.changedTouches[0]) {
+          const pt = touchToCanvasNorm(e.changedTouches[0], e.currentTarget);
+          sendVirtualClick('left', pt);
+        } else {
+          sendVirtualClick('left');
+        }
+        g.lastTapTime = now;
+      } else if (g.count >= 2 && elapsed < 280 && g.moved < 18) {
+        sendVirtualClick('right');
+        g.lastTapTime = 0;
+      }
+    }
+    g.count = e.touches.length;
+  };
+
+  const toggleStickyMod = (mod: keyof StickyModifiers) => {
+    setStickyMods((prev) => ({ ...prev, [mod]: !prev[mod] }));
+  };
+
+  const toggleDragLock = () => {
+    setDragLocked((prev) => {
+      const next = !prev;
+      sendVirtualDragState(next);
+      return next;
+    });
+  };
+
+  const toggleMobileKeyboard = () => {
+    const el = mobileKbInputRef.current;
+    if (!el) return;
+    if (keyboardOpen && document.activeElement === el) {
+      el.blur();
+      setKeyboardOpen(false);
+    } else {
+      el.value = ' ';
+      el.focus();
+      setKeyboardOpen(true);
+    }
+  };
+
   const sendMobileQuickKey = (code: string, key: string) => {
     if (viewOnly || !grantedCaps.input_control) return;
+    const mods = stickyMods;
     sessionRef.current?.sendPayload(ChannelId.Input, {
       kind: 'key_event',
       code,
       key,
       pressed: true,
-      ctrl: false,
-      alt: false,
-      shift: false,
-      meta: false,
+      ctrl: mods.ctrl,
+      alt: mods.alt,
+      shift: mods.shift,
+      meta: mods.meta,
     });
     sessionRef.current?.sendPayload(ChannelId.Input, {
       kind: 'key_event',
       code,
       key,
       pressed: false,
-      ctrl: false,
-      alt: false,
-      shift: false,
-      meta: false,
+      ctrl: mods.ctrl,
+      alt: mods.alt,
+      shift: mods.shift,
+      meta: mods.meta,
     });
+    if (mods.ctrl || mods.alt || mods.shift || mods.meta) {
+      setStickyMods({ ctrl: false, alt: false, shift: false, meta: false });
+    }
+  };
+
+  const handleMobileKbInput = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const val = e.target.value;
+    if (val === '') {
+      sendMobileQuickKey('Backspace', 'Backspace');
+    } else {
+      const typed = val.startsWith(' ') ? val.slice(1) : val;
+      for (const ch of typed) {
+        const upper = ch >= 'A' && ch <= 'Z';
+        const code =
+          ch === ' '
+            ? 'Space'
+            : /^[a-zA-Z]$/.test(ch)
+              ? `Key${ch.toUpperCase()}`
+              : /^[0-9]$/.test(ch)
+                ? `Digit${ch}`
+                : '';
+        if (!viewOnly && grantedCaps.input_control) {
+          const mods = stickyMods;
+          sessionRef.current?.sendPayload(ChannelId.Input, {
+            kind: 'key_event',
+            code,
+            key: ch,
+            pressed: true,
+            ctrl: mods.ctrl,
+            alt: mods.alt,
+            shift: mods.shift || upper,
+            meta: mods.meta,
+          });
+          sessionRef.current?.sendPayload(ChannelId.Input, {
+            kind: 'key_event',
+            code,
+            key: ch,
+            pressed: false,
+            ctrl: mods.ctrl,
+            alt: mods.alt,
+            shift: mods.shift || upper,
+            meta: mods.meta,
+          });
+          if (mods.ctrl || mods.alt || mods.shift || mods.meta) {
+            setStickyMods({ ctrl: false, alt: false, shift: false, meta: false });
+          }
+        }
+      }
+    }
+    e.target.value = ' ';
+  };
+
+  const handleMobileKbKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' || e.key === 'Backspace' || e.key === 'Tab' || e.key === 'Escape') {
+      e.preventDefault();
+      sendMobileQuickKey(e.code || e.key, e.key);
+    }
   };
 
   return (
@@ -1623,12 +2146,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </button>
         </div>
       ) : (
-      <div className="absolute top-1.5 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center">
-        <div className="flex items-center gap-1.5 px-2 py-1 rounded-2xl bg-[#131822]/90 backdrop-blur-md border border-[#1F2937] shadow-2xl">
+      <div className="absolute top-1.5 left-1/2 -translate-x-1/2 z-40 w-full max-w-[calc(100vw-12px)] flex flex-col items-center pointer-events-none">
+        <div className="pointer-events-auto max-w-full overflow-x-auto flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2 py-1 rounded-2xl bg-[#131822]/90 backdrop-blur-md border border-[#1F2937] shadow-2xl">
           {/* Device Pill -> Opens Display, Quality & Live Stats Popover */}
           <button
             onClick={() => setHudMenu((m) => (m === 'display' ? 'none' : 'display'))}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold shrink-0 whitespace-nowrap transition ${
+            className={`flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg border text-xs font-semibold shrink-0 whitespace-nowrap transition ${
               hudMenu === 'display'
                 ? 'bg-emerald-500/25 border-emerald-500/50 text-emerald-200'
                 : 'bg-emerald-500/15 hover:bg-emerald-500/20 border-emerald-500/30 text-emerald-300'
@@ -1636,8 +2159,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             title="Display, Quality & Connection Stats"
           >
             <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-            <span>{device.name}</span>
-            <ChevronDown className={`w-3.5 h-3.5 transition-transform ${hudMenu === 'display' ? 'rotate-180' : ''}`} />
+            <span className="max-w-[78px] sm:max-w-none truncate">{device.name}</span>
+            <ChevronDown className={`w-3.5 h-3.5 shrink-0 transition-transform ${hudMenu === 'display' ? 'rotate-180' : ''}`} />
           </button>
 
           {/* Show quick monitor cycle ONLY when remote PC actually has 2+ displays */}
@@ -1699,12 +2222,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             </button>
           )}
 
-          <div className="h-4 w-px bg-[#1F2937] shrink-0" />
+          <div className="h-4 w-px bg-[#1F2937] shrink-0 hidden sm:block" />
 
           {/* Core Controls */}
           <button
             onClick={toggleFullscreen}
-            className={`p-1.5 rounded-lg border shrink-0 transition ${
+            className={`hidden sm:inline-flex p-1.5 rounded-lg border shrink-0 transition ${
               isFullscreen
                 ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
                 : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
@@ -1730,7 +2253,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
           <button
             onClick={toggleVoiceDictation}
-            className={`p-1.5 rounded-lg border shrink-0 transition ${
+            className={`hidden sm:inline-flex p-1.5 rounded-lg border shrink-0 transition ${
               dictating
                 ? 'bg-red-500/20 border-red-500/50 text-red-400 animate-pulse'
                 : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
@@ -1755,17 +2278,88 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <SlidersHorizontal className="w-3.5 h-3.5" />
           </button>
 
+          {touchZoom > 1.05 && (
+            <button
+              onClick={() => setTouchZoom(1)}
+              className="px-2 py-1 rounded-lg border border-amber-500/40 bg-amber-500/15 text-amber-300 text-[11px] font-mono shrink-0 inline-flex items-center gap-1 transition"
+              title="Reset Pinch Zoom to 1x"
+            >
+              <RotateCcw className="w-3 h-3" />
+              {touchZoom.toFixed(1)}×
+            </button>
+          )}
+
+          {/* Pointer Mode & Keyboard Quick Buttons (shown in top HUD when dock is hidden) */}
+          {isTouchDevice && !mobilePadOpen && !foldMode && (
+            <>
+              <button
+                onClick={() => updateTouchInputMode(touchInputMode === 'mouse' ? 'touch' : 'mouse')}
+                className="px-2 py-1.5 rounded-lg border border-[#1F2937] bg-[#0B0E14] text-cyan-300 hover:text-white text-[11px] font-medium shrink-0 inline-flex items-center gap-1 transition"
+                title={
+                  touchInputMode === 'mouse'
+                    ? 'Mouse Mode (Trackpad Pointer) — tap to switch to Direct Touch'
+                    : 'Touch Mode (Direct Tap) — tap to switch to Mouse Pointer'
+                }
+                aria-label="Toggle mouse or touch pointer mode"
+              >
+                {touchInputMode === 'mouse' ? (
+                  <MousePointer2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Hand className="w-3.5 h-3.5" />
+                )}
+                <span className="hidden sm:inline">
+                  {touchInputMode === 'mouse' ? 'Mouse' : 'Touch'}
+                </span>
+              </button>
+
+              <button
+                onClick={toggleMobileKeyboard}
+                className={`p-1.5 rounded-lg border shrink-0 transition ${
+                  keyboardOpen
+                    ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                    : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+                }`}
+                title="On-Screen Keyboard"
+                aria-label="Toggle on-screen keyboard"
+              >
+                <Keyboard className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
+
+          {/* Touch Trackpad / Fold Phone Laptop Mode Button (always visible on ALL screen widths, including unfolded foldables!) */}
           <button
-            onClick={() => setMobilePadOpen((v) => !v)}
-            className={`p-1.5 rounded-lg border shrink-0 transition md:hidden ${
-              mobilePadOpen
-                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+            onClick={() => {
+              if (mobilePadOpen && !foldMode) {
+                setFoldMode(true);
+                setShowSoftwareCursor(true);
+                flashFeedback('Fold / Laptop Mode ON — top screen, bottom trackpad');
+              } else if (foldMode) {
+                setFoldMode(false);
+                setMobilePadOpen(false);
+                flashFeedback('Trackpad Dock hidden');
+              } else {
+                setMobilePadOpen(true);
+                setShowSoftwareCursor(true);
+              }
+            }}
+            className={`p-1.5 rounded-lg border shrink-0 transition ${
+              foldMode
+                ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                : mobilePadOpen
+                  ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                  : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
             }`}
-            title="Touch Trackpad"
-            aria-label="Toggle touch trackpad"
+            title={
+              foldMode
+                ? 'Fold / Laptop Mode Active — tap to hide dock'
+                : mobilePadOpen
+                  ? 'Trackpad Open — tap for Fold / Laptop Split Mode'
+                  : 'Touch Trackpad & Fold Phone Mode'
+            }
+            aria-label="Toggle touch trackpad or foldable phone mode"
           >
-            <Smartphone className="w-3.5 h-3.5" />
+            {foldMode ? <Laptop className="w-3.5 h-3.5" /> : <Smartphone className="w-3.5 h-3.5" />}
           </button>
 
           <button
@@ -1809,7 +2403,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
         {/* Popover 1: Display, Quality & Connection Stats */}
         {hudMenu === 'display' && (
-          <div className="mt-2 w-72 p-3.5 rounded-2xl bg-[#131822]/98 backdrop-blur-md border border-[#1F2937] shadow-2xl space-y-3 text-xs">
+          <div className="pointer-events-auto mt-2 w-72 max-w-[calc(100vw-16px)] max-h-[calc(100dvh-64px)] overflow-y-auto p-3.5 rounded-2xl bg-[#131822]/98 backdrop-blur-md border border-[#1F2937] shadow-2xl space-y-3 text-xs">
             {/* Live Stats Grid */}
             <div className="grid grid-cols-4 gap-1.5 p-2 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-center font-mono tabular-nums">
               <div>
@@ -1984,12 +2578,70 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 </button>
               )}
             </div>
+
+            {/* Mobile Pointer Mode, Speed & Foldable Laptop Split */}
+            <div className="space-y-1.5 pt-2 border-t border-[#1F2937]">
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <span>Pointer &amp; Foldable Mode</span>
+                <span className="font-mono text-[10px] text-slate-500">{pointerSpeed.toFixed(2)}×</span>
+              </div>
+              <div className="grid grid-cols-2 p-0.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => updateTouchInputMode('mouse')}
+                  className={`py-1 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
+                    touchInputMode === 'mouse'
+                      ? 'bg-cyan-500/20 text-cyan-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <MousePointer2 className="w-3 h-3" />
+                  Mouse Mode
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateTouchInputMode('touch')}
+                  className={`py-1 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
+                    touchInputMode === 'touch'
+                      ? 'bg-cyan-500/20 text-cyan-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Hand className="w-3 h-3" />
+                  Touch Mode
+                </button>
+              </div>
+              <input
+                type="range"
+                min={0.6}
+                max={2.5}
+                step={0.05}
+                value={pointerSpeed}
+                onChange={(e) => updatePointerSpeed(Number(e.target.value))}
+                aria-label="Touch pointer speed"
+                className="w-full accent-cyan-400 h-1.5"
+              />
+              <button
+                type="button"
+                onClick={toggleFoldMode}
+                className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-200 transition"
+                title="Splits top half for remote screen and bottom half for a full laptop trackpad (ideal for Galaxy Z Fold / Pixel Fold)"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Laptop className={`w-3.5 h-3.5 ${foldMode ? 'text-emerald-400' : 'text-slate-400'}`} />
+                  Fold / Laptop Split Mode
+                </span>
+                <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${foldMode ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-500'}`}>
+                  {foldMode ? 'ON' : 'OFF'}
+                </span>
+              </button>
+            </div>
           </div>
         )}
 
         {/* Popover 2: Privacy, Capture & Session Controls */}
         {hudMenu === 'more' && (
-          <div className="mt-2 w-64 p-2 rounded-2xl bg-[#131822]/98 backdrop-blur-md border border-[#1F2937] shadow-2xl space-y-1 text-xs">
+          <div className="pointer-events-auto mt-2 w-64 max-w-[calc(100vw-16px)] max-h-[calc(100dvh-64px)] overflow-y-auto p-2 rounded-2xl bg-[#131822]/98 backdrop-blur-md border border-[#1F2937] shadow-2xl space-y-1 text-xs">
             {grantedCaps.privacy_curtain && (
               <>
                 <button
@@ -2237,10 +2889,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               }}
               onMouseUp={handleCanvasMouseUp}
               onWheel={handleCanvasWheel}
+              onTouchStart={handleCanvasTouchStart}
+              onTouchMove={handleCanvasTouchMove}
+              onTouchEnd={handleCanvasTouchEnd}
+              onTouchCancel={handleCanvasTouchEnd}
               onKeyDown={(e) => handleCanvasKey(e, true)}
               onKeyUp={(e) => handleCanvasKey(e, false)}
               style={{ width: `${displayDims.w}px`, height: `${displayDims.h}px` }}
-              className={`block border-0 rounded-none focus:outline-none ${
+              className={`block border-0 rounded-none focus:outline-none touch-none ${
                 laserMode ? 'cursor-crosshair' : ''
               } ${
                 status === 'connected' || (hasConnectedOnceRef.current && status !== 'error')
@@ -2248,6 +2904,47 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   : 'hidden'
               }`}
             />
+            {/* High-Contrast Software Pointer Overlay for Mobile / Tablet / Foldable Touch Control */}
+            {showSoftwareCursor && !laserMode && status === 'connected' && (
+              <div
+                className="pointer-events-none absolute z-20 transition-none"
+                style={{
+                  left: `${virtualCursor.x * 100}%`,
+                  top: `${virtualCursor.y * 100}%`,
+                }}
+              >
+                {cursorRipple && (
+                  <span
+                    key={cursorRipple.seq}
+                    className={`absolute -left-3.5 -top-3.5 w-7 h-7 rounded-full border-2 animate-ping ${
+                      cursorRipple.kind === 'right'
+                        ? 'border-amber-400 bg-amber-400/25'
+                        : cursorRipple.kind === 'drag'
+                          ? 'border-emerald-400 bg-emerald-400/25'
+                          : 'border-cyan-400 bg-cyan-400/25'
+                    }`}
+                  />
+                )}
+                {dragLocked && (
+                  <span className="absolute -left-2.5 -top-2.5 w-5 h-5 rounded-full border-2 border-emerald-400 bg-emerald-400/20" />
+                )}
+                <svg
+                  width="24"
+                  height="24"
+                  viewBox="0 0 24 24"
+                  className="-ml-[2px] -mt-[2px] drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M3 2L3 19L8.2 14.3L11.6 21L14.2 19.7L10.8 13L17.5 13L3 2Z"
+                    fill="#FFFFFF"
+                    stroke="#09090B"
+                    strokeWidth="1.75"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </div>
+            )}
             {laserDot && (
               <div
                 className="pointer-events-none absolute w-7 h-7 -ml-3.5 -mt-3.5 rounded-full border-2 border-red-500 bg-red-500/30 animate-ping"
@@ -2830,125 +3527,59 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         </div>
       )}
 
-      {/* Responsive Android / Mobile Virtual Trackpad + Quick-Key Bar */}
-      {mobilePadOpen && (
-        <div className="bg-[#131822]/95 border-t border-[#1F2937] p-3 space-y-2.5 z-30">
-          <div className="grid grid-cols-5 sm:grid-cols-8 gap-1.5 text-[11px]">
-            {[
-              { label: 'Esc', code: 'Escape', key: 'Escape' },
-              { label: 'Ctrl', code: 'ControlLeft', key: 'Control' },
-              { label: 'Alt', code: 'AltLeft', key: 'Alt' },
-              { label: 'Win', code: 'MetaLeft', key: 'Meta' },
-              { label: 'Tab', code: 'Tab', key: 'Tab' },
-            ].map((k) => (
-              <button
-                key={k.label}
-                onClick={() => sendMobileQuickKey(k.code, k.key)}
-                className="py-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-slate-200 font-medium active:bg-cyan-500/20"
-              >
-                {k.label}
-              </button>
-            ))}
-            <button
-              onClick={handlePushClipboard}
-              className="py-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-cyan-300 font-medium"
-            >
-              Paste
-            </button>
-            <button
-              onClick={() => sessionRef.current?.requestKeyframe()}
-              className="py-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-slate-200 font-medium"
-            >
-              Sync
-            </button>
-            <button
-              onClick={() => setMobilePadOpen(false)}
-              className="py-1.5 rounded-lg bg-slate-800 text-slate-300 font-medium"
-            >
-              Hide
-            </button>
-          </div>
+      {/* Off-screen Mobile Soft Keyboard Bridge (works reliably with Gboard / Samsung Keyboard / iOS) */}
+      <input
+        ref={mobileKbInputRef}
+        type="text"
+        inputMode="text"
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="none"
+        spellCheck={false}
+        onChange={handleMobileKbInput}
+        onKeyDown={handleMobileKbKeyDown}
+        onBlur={() => setKeyboardOpen(false)}
+        aria-label="Remote desktop mobile keyboard input"
+        className="fixed -left-[9999px] top-0 w-1 h-1 opacity-0 pointer-events-none"
+      />
 
-          <div
-            onTouchStart={(e) => {
-              const t = e.touches[0];
-              lastTouchRef.current = { x: t.clientX, y: t.clientY };
-            }}
-            onTouchMove={(e) => {
-              if (viewOnly || !grantedCaps.input_control) return;
-              const t = e.touches[0];
-              if (!lastTouchRef.current) return;
-              const dx = (t.clientX - lastTouchRef.current.x) / 360;
-              const dy = (t.clientY - lastTouchRef.current.y) / 240;
-              lastTouchRef.current = { x: t.clientX, y: t.clientY };
-              const nx = Math.min(1, Math.max(0, cursorPosRef.current.x + dx));
-              const ny = Math.min(1, Math.max(0, cursorPosRef.current.y + dy));
-              cursorPosRef.current = { x: nx, y: ny };
-              const now = performance.now();
-              const sess = sessionRef.current;
-              if (sess && now - lastMouseSendRef.current >= 16 && sess.bufferedAmount < 64_000) {
-                lastMouseSendRef.current = now;
-                sess.sendPayload(ChannelId.Input, { kind: 'mouse_move', x: nx, y: ny });
-              }
-            }}
-            onTouchEnd={() => {
-              lastTouchRef.current = null;
-            }}
-            className="h-28 rounded-xl bg-[#0B0E14] border border-[#1F2937] flex flex-col justify-between overflow-hidden touch-none"
-          >
-            <div className="flex-1 flex items-center justify-center text-[11px] text-slate-500">
-              Precision Virtual Trackpad — Slide to move cursor
-            </div>
-            <div className="grid grid-cols-2 border-t border-[#1F2937] h-9">
-              <button
-                onClick={() => {
-                  if (viewOnly || !grantedCaps.input_control) return;
-                  const { x, y } = cursorPosRef.current;
-                  sessionRef.current?.sendPayload(ChannelId.Input, {
-                    kind: 'mouse_button',
-                    button: 'left',
-                    pressed: true,
-                    x,
-                    y,
-                  });
-                  sessionRef.current?.sendPayload(ChannelId.Input, {
-                    kind: 'mouse_button',
-                    button: 'left',
-                    pressed: false,
-                    x,
-                    y,
-                  });
-                }}
-                className="border-r border-[#1F2937] text-xs text-slate-300 active:bg-cyan-500/20"
-              >
-                Left Click
-              </button>
-              <button
-                onClick={() => {
-                  if (viewOnly || !grantedCaps.input_control) return;
-                  const { x, y } = cursorPosRef.current;
-                  sessionRef.current?.sendPayload(ChannelId.Input, {
-                    kind: 'mouse_button',
-                    button: 'right',
-                    pressed: true,
-                    x,
-                    y,
-                  });
-                  sessionRef.current?.sendPayload(ChannelId.Input, {
-                    kind: 'mouse_button',
-                    button: 'right',
-                    pressed: false,
-                    x,
-                    y,
-                  });
-                }}
-                className="text-xs text-slate-300 active:bg-cyan-500/20"
-              >
-                Right Click
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* Responsive Android / Foldable Laptop Split Deck + Precision Trackpad + Sticky Modifiers */}
+      {(mobilePadOpen || foldMode) && !backgroundOnly && (
+        <MobileFoldDeck
+          foldMode={foldMode}
+          touchInputMode={touchInputMode}
+          pointerSpeed={pointerSpeed}
+          touchZoom={touchZoom}
+          keyboardOpen={keyboardOpen}
+          stickyMods={stickyMods}
+          dragLocked={dragLocked}
+          onToggleFoldMode={toggleFoldMode}
+          onChangeInputMode={updateTouchInputMode}
+          onToggleKeyboard={toggleMobileKeyboard}
+          onToggleStickyMod={toggleStickyMod}
+          onToggleDragLock={toggleDragLock}
+          onSendQuickKey={sendMobileQuickKey}
+          onSendCtrlAltDel={() =>
+            sessionRef.current?.sendPayload(ChannelId.Control, {
+              kind: 'special_action',
+              action: 'ctrl_alt_del',
+            })
+          }
+          onPushClipboard={handlePushClipboard}
+          onResetZoom={() => setTouchZoom(1)}
+          onClose={() => {
+            setFoldMode(false);
+            setMobilePadOpen(false);
+            if (dragLocked) {
+              setDragLocked(false);
+              sendVirtualDragState(false);
+            }
+          }}
+          onTrackpadDelta={moveVirtualPointerBy}
+          onTrackpadClick={(btn) => sendVirtualClick(btn)}
+          onTrackpadScroll={sendVirtualScroll}
+          onTrackpadDragState={(pressed) => sendVirtualDragState(pressed)}
+        />
       )}
     </div>
   );

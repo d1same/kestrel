@@ -122,6 +122,9 @@ class MainActivity : AppCompatActivity() {
             settings.allowContentAccess = false
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
+            settings.setSupportZoom(false)
+            settings.builtInZoomControls = false
+            settings.displayZoomControls = false
 
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
