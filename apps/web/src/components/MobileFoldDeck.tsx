@@ -27,6 +27,7 @@ interface MobileFoldDeckProps {
   dragLocked: boolean;
   onToggleFoldMode: () => void;
   onChangeInputMode: (mode: 'mouse' | 'touch') => void;
+  onChangePointerSpeed: (speed: number) => void;
   onToggleKeyboard: () => void;
   onToggleStickyMod: (mod: keyof StickyModifiers) => void;
   onToggleDragLock: () => void;
@@ -35,7 +36,7 @@ interface MobileFoldDeckProps {
   onPushClipboard: () => void;
   onResetZoom: () => void;
   onClose: () => void;
-  onTrackpadDelta: (dxNorm: number, dyNorm: number) => void;
+  onTrackpadMovePx: (rawDx: number, rawDy: number, refWidthPx: number) => void;
   onTrackpadClick: (button: 'left' | 'right' | 'middle') => void;
   onTrackpadScroll: (dx: number, dy: number) => void;
   onTrackpadDragState: (pressed: boolean) => void;
@@ -51,6 +52,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
   dragLocked,
   onToggleFoldMode,
   onChangeInputMode,
+  onChangePointerSpeed,
   onToggleKeyboard,
   onToggleStickyMod,
   onToggleDragLock,
@@ -59,7 +61,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
   onPushClipboard,
   onResetZoom,
   onClose,
-  onTrackpadDelta,
+  onTrackpadMovePx,
   onTrackpadClick,
   onTrackpadScroll,
   onTrackpadDragState,
@@ -145,8 +147,6 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
     e.preventDefault();
     const g = gestureRef.current;
     const rect = e.currentTarget.getBoundingClientRect();
-    const baseW = Math.max(220, rect.width);
-    const baseH = Math.max(140, rect.height);
 
     if (e.touches.length === 1 && g.count === 1) {
       const t = e.touches[0];
@@ -157,10 +157,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
       const dist = Math.hypot(rawDx, rawDy);
       g.moved += dist;
       if (g.moved > 8) clearLongPress();
-      // Gentle pointer acceleration: pixel-precise on slow moves, crosses 4K easily on fast swipes
-      const accel = dist > 12 ? 1.55 : dist > 5 ? 1.2 : 0.9;
-      const gain = pointerSpeed * accel;
-      onTrackpadDelta((rawDx * gain) / baseW, (rawDy * gain) / baseH);
+      onTrackpadMovePx(rawDx, rawDy, Math.max(300, rect.width));
     } else if (e.touches.length >= 2) {
       clearLongPress();
       const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
@@ -281,6 +278,29 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
         </div>
 
         <div className="flex items-center gap-1">
+          {/* Quick Inline Mouse Speed Stepper */}
+          <div
+            className="inline-flex items-center rounded-lg bg-[#090D14] border border-[#1F2937] text-[10px] font-mono text-slate-300"
+            title="Adjust Mouse Pointer Speed"
+          >
+            <button
+              type="button"
+              onClick={() => onChangePointerSpeed(pointerSpeed - 0.15)}
+              className="px-1.5 py-1 hover:text-white active:bg-cyan-500/20 rounded-l-lg"
+              aria-label="Decrease pointer speed"
+            >
+              −
+            </button>
+            <span className="px-1 text-slate-400 tabular-nums">{pointerSpeed.toFixed(1)}×</span>
+            <button
+              type="button"
+              onClick={() => onChangePointerSpeed(pointerSpeed + 0.15)}
+              className="px-1.5 py-1 hover:text-white active:bg-cyan-500/20 rounded-r-lg"
+              aria-label="Increase pointer speed"
+            >
+              +
+            </button>
+          </div>
           {touchZoom > 1.05 && (
             <button
               type="button"

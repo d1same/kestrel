@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import {
@@ -48,9 +48,15 @@ import {
   MousePointer2,
   Hand,
   Laptop,
+  ScrollText,
 } from 'lucide-react';
 import { E2eeRemoteSession } from '../lib/session';
 import { MobileFoldDeck, StickyModifiers } from './MobileFoldDeck';
+import {
+  MobileKeyboardBar,
+  MobileLowerBar,
+  RightEdgeScrollWheel,
+} from './MobileOverlayControls';
 import { blake3Hex, fromBase64, toBase64 } from '../lib/crypto';
 import {
   isWebCodecsH264Supported,
@@ -239,11 +245,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [pointerSpeed, setPointerSpeed] = useState<number>(() => {
     try {
       const n = Number(localStorage.getItem('kestrel_pointer_speed'));
-      if (Number.isFinite(n) && n >= 0.5 && n <= 3.0) return n;
+      if (Number.isFinite(n) && n >= 0.3 && n <= 2.2) return n;
     } catch {
       // ignore
     }
-    return 1.25;
+    return 0.85;
   });
   const [foldMode, setFoldMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -254,6 +260,20 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     const isHalfFolded = Boolean(window.matchMedia?.('(vertical-viewport-segments: 2)').matches);
     return isHalfFolded || (window.innerWidth < 768 && isTouchDevice);
   });
+  const [lowerBarCollapsed, setLowerBarCollapsed] = useState<boolean>(false);
+  const [showScrollWheel, setShowScrollWheel] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('kestrel_scroll_wheel');
+      if (saved === '1') return true;
+      if (saved === '0') return false;
+    } catch {
+      // ignore
+    }
+    return isTouchDevice || (typeof window !== 'undefined' && window.innerWidth < 900);
+  });
+  const [kbViewportStyle, setKbViewportStyle] = useState<{ height: number; top: number } | null>(
+    null
+  );
   const [showSoftwareCursor, setShowSoftwareCursor] = useState<boolean>(isTouchDevice);
   const [virtualCursor, setVirtualCursor] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const [cursorRipple, setCursorRipple] = useState<{
@@ -274,6 +294,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const mobileKbInputRef = useRef<HTMLInputElement | null>(null);
   const lastTouchTimeRef = useRef<number>(0);
   const rippleSeqRef = useRef<number>(0);
+  const pinchAnchorRef = useRef<{
+    anchorX: number;
+    anchorY: number;
+    relX: number;
+    relY: number;
+  } | null>(null);
   const canvasTouchRef = useRef<{
     count: number;
     startTime: number;
@@ -286,7 +312,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     longPressTimer: number | null;
     longPressFired: boolean;
     pinchStartDist: number;
+    pinchEngagedDist: number;
     pinchStartZoom: number;
+    twoFingerMode: 'none' | 'pinch' | 'scroll';
   }>({
     count: 0,
     startTime: 0,
@@ -299,7 +327,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     longPressTimer: null,
     longPressFired: false,
     pinchStartDist: 0,
+    pinchEngagedDist: 0,
     pinchStartZoom: 1,
+    twoFingerMode: 'none',
   });
 
   // Auto-engage Fold / Laptop Split Mode when a foldable phone bends into Flex / Tabletop posture
@@ -317,6 +347,54 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     return () => mq.removeEventListener?.('change', onChange);
   }, []);
 
+  // Track Android / iOS soft keyboard via visualViewport so the typing bar & remote screen
+  // always lift cleanly ABOVE the on-screen keyboard with zero overlap.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    const syncViewport = () => {
+      const shrink = window.innerHeight - vv.height;
+      if (shrink > 90 || keyboardOpen) {
+        setKbViewportStyle({
+          height: Math.max(220, Math.round(vv.height)),
+          top: Math.max(0, Math.round(vv.offsetTop)),
+        });
+      } else {
+        setKbViewportStyle(null);
+      }
+    };
+    syncViewport();
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+    return () => {
+      vv.removeEventListener('resize', syncViewport);
+      vv.removeEventListener('scroll', syncViewport);
+    };
+  }, [keyboardOpen]);
+
+  // Auto-focus mobile keyboard text field when opened and keep zoomed remote cursor visible above keyboard
+  useEffect(() => {
+    if (!keyboardOpen) return;
+    const raf = window.requestAnimationFrame(() => {
+      mobileKbInputRef.current?.focus();
+      keepZoomedCursorInView(cursorPosRef.current.x, cursorPosRef.current.y);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [keyboardOpen]);
+
+  const toggleScrollWheel = () => {
+    setShowScrollWheel((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('kestrel_scroll_wheel', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      flashFeedback(next ? 'Right-edge scroll wheel shown' : 'Right-edge scroll wheel hidden');
+      return next;
+    });
+  };
+
   const updateTouchInputMode = (mode: 'mouse' | 'touch') => {
     setTouchInputMode(mode);
     try {
@@ -329,7 +407,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const updatePointerSpeed = (speed: number) => {
-    const clamped = Math.round(Math.min(2.5, Math.max(0.6, speed)) * 20) / 20;
+    const clamped = Math.round(Math.min(2.0, Math.max(0.3, speed)) * 20) / 20;
     setPointerSpeed(clamped);
     try {
       localStorage.setItem('kestrel_pointer_speed', String(clamped));
@@ -458,7 +536,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [backgroundOnly, drawerOpen, mobilePadOpen, foldMode]);
+  }, [backgroundOnly, drawerOpen, mobilePadOpen, foldMode, keyboardOpen, lowerBarCollapsed]);
 
   // Compute exact display CSS dimensions for edge-to-edge Fit, zero-bar Fill, 1:1 native pixels, and pinch-zoom
   const displayDims = (() => {
@@ -495,6 +573,17 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       overflows: nw > vw + 2 || nh > vh + 2,
     };
   })();
+
+  // Keep exact focal point under the user's two fingers pinned in place during pinch-zoom (zero jump!)
+  useLayoutEffect(() => {
+    const anchor = pinchAnchorRef.current;
+    const vp = viewportRef.current;
+    if (!anchor || !vp) return;
+    const maxX = Math.max(0, displayDims.w - vp.clientWidth);
+    const maxY = Math.max(0, displayDims.h - vp.clientHeight);
+    vp.scrollLeft = Math.min(maxX, Math.max(0, Math.round(anchor.anchorX * displayDims.w - anchor.relX)));
+    vp.scrollTop = Math.min(maxY, Math.max(0, Math.round(anchor.anchorY * displayDims.h - anchor.relY)));
+  }, [displayDims.w, displayDims.h]);
 
   // FPS & live bitrate counter tick
   useEffect(() => {
@@ -1724,7 +1813,16 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
   };
 
-  const moveVirtualPointerBy = (dxNorm: number, dyNorm: number) => {
+  // Isotropic, aspect-ratio-matched pointer movement (identical physical angle in X & Y,
+  // ultra-precise on slow nudges for small buttons, smooth glide on fast swipes across 4K).
+  const moveVirtualPointerPx = (rawDx: number, rawDy: number, refWidthPx: number) => {
+    const stepDist = Math.hypot(rawDx, rawDy);
+    const accel = stepDist < 3.5 ? 0.55 : stepDist < 10 ? 0.95 : 1.35;
+    const gain = pointerSpeed * accel;
+    const baseSpan = Math.max(320, Math.min(540, refWidthPx));
+    const aspect = frameSizeRef.current.w / Math.max(1, frameSizeRef.current.h);
+    const dxNorm = (rawDx * gain) / baseSpan;
+    const dyNorm = ((rawDy * gain) / baseSpan) * aspect;
     moveVirtualPointerTo(cursorPosRef.current.x + dxNorm, cursorPosRef.current.y + dyNorm);
   };
 
@@ -1858,10 +1956,25 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       }
       const t0 = e.touches[0];
       const t1 = e.touches[1];
-      g.lastX = (t0.clientX + t1.clientX) / 2;
-      g.lastY = (t0.clientY + t1.clientY) / 2;
-      g.pinchStartDist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+      const mx = (t0.clientX + t1.clientX) / 2;
+      const my = (t0.clientY + t1.clientY) / 2;
+      g.lastX = mx;
+      g.lastY = my;
+      const dist = Math.max(24, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+      g.pinchStartDist = dist;
+      g.pinchEngagedDist = dist;
       g.pinchStartZoom = touchZoom;
+      g.twoFingerMode = 'none';
+      const canvasRect = e.currentTarget.getBoundingClientRect();
+      const vpRect = viewportRef.current?.getBoundingClientRect();
+      if (vpRect && canvasRect.width > 0 && canvasRect.height > 0) {
+        pinchAnchorRef.current = {
+          anchorX: Math.min(1, Math.max(0, (mx - canvasRect.left) / canvasRect.width)),
+          anchorY: Math.min(1, Math.max(0, (my - canvasRect.top) / canvasRect.height)),
+          relX: mx - vpRect.left,
+          relY: my - vpRect.top,
+        };
+      }
     }
   };
 
@@ -1894,12 +2007,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       }
 
       if (touchInputMode === 'mouse') {
-        // Full-screen RustDesk-style Trackpad Mode: finger never blocks pointer
-        const baseW = Math.max(240, viewportSize.w);
-        const baseH = Math.max(160, viewportSize.h);
-        const accel = stepDist > 12 ? 1.55 : stepDist > 5 ? 1.2 : 0.9;
-        const gain = pointerSpeed * accel;
-        moveVirtualPointerBy((rawDx * gain) / baseW, (rawDy * gain) / baseH);
+        // Full-screen RustDesk-style Trackpad Mode: isotropic 1:1 angle, finger never blocks pointer
+        moveVirtualPointerPx(rawDx, rawDy, Math.max(320, viewportSize.w));
       } else {
         // Direct Touch Mode: pan viewport when zoomed, or drag directly at 1x
         if (touchZoom > 1.05 && viewportRef.current) {
@@ -1927,12 +2036,31 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       g.lastY = my;
       g.moved += Math.hypot(dx, dy);
 
-      const curDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-      const scaleRatio = curDist / Math.max(1, g.pinchStartDist);
-      if (Math.abs(scaleRatio - 1) > 0.08) {
-        const nextZoom = Math.min(4, Math.max(1, Math.round(g.pinchStartZoom * scaleRatio * 20) / 20));
+      const curDist = Math.max(24, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+      const distDelta = Math.abs(curDist - g.pinchStartDist);
+      if (g.twoFingerMode === 'none') {
+        if (distDelta > 14) {
+          g.twoFingerMode = 'pinch';
+          // Anchor engaged distance at exact moment pinch locks in -> zero deadzone snap!
+          g.pinchEngagedDist = curDist;
+          g.pinchStartZoom = touchZoom;
+        } else if (g.moved > 18) {
+          g.twoFingerMode = 'scroll';
+        }
+      }
+
+      if (g.twoFingerMode === 'pinch') {
+        // Logarithmic damping (0.68 exponent): smooth, controllable zoom in AND out without sudden leaps
+        const rawRatio = curDist / Math.max(24, g.pinchEngagedDist);
+        const dampedRatio = Math.pow(rawRatio, 0.68);
+        const nextZoom = Math.min(3.5, Math.max(1, g.pinchStartZoom * dampedRatio));
+        const vpRect = viewportRef.current?.getBoundingClientRect();
+        if (vpRect && pinchAnchorRef.current) {
+          pinchAnchorRef.current.relX = mx - vpRect.left;
+          pinchAnchorRef.current.relY = my - vpRect.top;
+        }
         setTouchZoom(nextZoom);
-      } else if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+      } else if (g.twoFingerMode === 'scroll' && (Math.abs(dx) > 2 || Math.abs(dy) > 2)) {
         sendVirtualScroll(Math.round(-dx / 8), Math.round(-dy / 6));
       }
     }
@@ -1981,6 +2109,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         g.lastTapTime = 0;
       }
     }
+    if (e.touches.length < 2) {
+      g.twoFingerMode = 'none';
+      pinchAnchorRef.current = null;
+    }
     g.count = e.touches.length;
   };
 
@@ -1997,15 +2129,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const toggleMobileKeyboard = () => {
-    const el = mobileKbInputRef.current;
-    if (!el) return;
-    if (keyboardOpen && document.activeElement === el) {
-      el.blur();
+    if (keyboardOpen) {
+      mobileKbInputRef.current?.blur();
       setKeyboardOpen(false);
     } else {
-      el.value = ' ';
-      el.focus();
       setKeyboardOpen(true);
+      window.requestAnimationFrame(() => {
+        mobileKbInputRef.current?.focus();
+      });
     }
   };
 
@@ -2037,62 +2168,73 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
   };
 
-  const handleMobileKbInput = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = e.target.value;
-    if (val === '') {
-      sendMobileQuickKey('Backspace', 'Backspace');
-    } else {
-      const typed = val.startsWith(' ') ? val.slice(1) : val;
-      for (const ch of typed) {
-        const upper = ch >= 'A' && ch <= 'Z';
-        const code =
-          ch === ' '
-            ? 'Space'
-            : /^[a-zA-Z]$/.test(ch)
-              ? `Key${ch.toUpperCase()}`
-              : /^[0-9]$/.test(ch)
-                ? `Digit${ch}`
-                : '';
-        if (!viewOnly && grantedCaps.input_control) {
-          const mods = stickyMods;
-          sessionRef.current?.sendPayload(ChannelId.Input, {
-            kind: 'key_event',
-            code,
-            key: ch,
-            pressed: true,
-            ctrl: mods.ctrl,
-            alt: mods.alt,
-            shift: mods.shift || upper,
-            meta: mods.meta,
-          });
-          sessionRef.current?.sendPayload(ChannelId.Input, {
-            kind: 'key_event',
-            code,
-            key: ch,
-            pressed: false,
-            ctrl: mods.ctrl,
-            alt: mods.alt,
-            shift: mods.shift || upper,
-            meta: mods.meta,
-          });
-          if (mods.ctrl || mods.alt || mods.shift || mods.meta) {
-            setStickyMods({ ctrl: false, alt: false, shift: false, meta: false });
-          }
-        }
+  const sendMobileText = (text: string, pressEnter = false) => {
+    if (viewOnly || !grantedCaps.input_control) return;
+    let mods = stickyMods;
+    let consumedMods = false;
+    for (const ch of text) {
+      const upper = ch >= 'A' && ch <= 'Z';
+      const code =
+        ch === ' '
+          ? 'Space'
+          : /^[a-zA-Z]$/.test(ch)
+            ? `Key${ch.toUpperCase()}`
+            : /^[0-9]$/.test(ch)
+              ? `Digit${ch}`
+              : '';
+      sessionRef.current?.sendPayload(ChannelId.Input, {
+        kind: 'key_event',
+        code,
+        key: ch,
+        pressed: true,
+        ctrl: mods.ctrl,
+        alt: mods.alt,
+        shift: mods.shift || upper,
+        meta: mods.meta,
+      });
+      sessionRef.current?.sendPayload(ChannelId.Input, {
+        kind: 'key_event',
+        code,
+        key: ch,
+        pressed: false,
+        ctrl: mods.ctrl,
+        alt: mods.alt,
+        shift: mods.shift || upper,
+        meta: mods.meta,
+      });
+      if (mods.ctrl || mods.alt || mods.shift || mods.meta) {
+        mods = { ctrl: false, alt: false, shift: false, meta: false };
+        consumedMods = true;
       }
     }
-    e.target.value = ' ';
-  };
-
-  const handleMobileKbKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' || e.key === 'Backspace' || e.key === 'Tab' || e.key === 'Escape') {
-      e.preventDefault();
-      sendMobileQuickKey(e.code || e.key, e.key);
+    if (consumedMods) {
+      setStickyMods({ ctrl: false, alt: false, shift: false, meta: false });
+    }
+    if (pressEnter) {
+      sendMobileQuickKey('Enter', 'Enter');
     }
   };
 
+  const showMobileLowerBar =
+    !backgroundOnly &&
+    !keyboardOpen &&
+    !mobilePadOpen &&
+    !foldMode &&
+    (isTouchDevice || viewportSize.w < 900);
+
   return (
-    <div className="fixed inset-0 z-40 bg-[#080B10] flex flex-col overflow-hidden select-none">
+    <div
+      className="fixed inset-0 z-40 bg-[#080B10] flex flex-col overflow-hidden select-none"
+      style={
+        kbViewportStyle
+          ? {
+              height: `${kbViewportStyle.height}px`,
+              top: `${kbViewportStyle.top}px`,
+              bottom: 'auto',
+            }
+          : undefined
+      }
+    >
       {/* Top Bar: Background Backstage Header OR Floating Remote Desktop Pill */}
       {backgroundOnly ? (
         <header className="h-14 px-4 bg-[#11151E] border-b border-[#1F2937] flex items-center justify-between gap-3 shrink-0 z-30">
@@ -2613,8 +2755,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               </div>
               <input
                 type="range"
-                min={0.6}
-                max={2.5}
+                min={0.3}
+                max={2.0}
                 step={0.05}
                 value={pointerSpeed}
                 onChange={(e) => updatePointerSpeed(Number(e.target.value))}
@@ -2633,6 +2775,20 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 </span>
                 <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${foldMode ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-500'}`}>
                   {foldMode ? 'ON' : 'OFF'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={toggleScrollWheel}
+                className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-200 transition"
+                title="Translucent right-edge mouse scroll wheel with up/down arrows"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <ScrollText className={`w-3.5 h-3.5 ${showScrollWheel ? 'text-cyan-400' : 'text-slate-400'}`} />
+                  Right-Edge Scroll Wheel
+                </span>
+                <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${showScrollWheel ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-500'}`}>
+                  {showScrollWheel ? 'ON' : 'OFF'}
                 </span>
               </button>
             </div>
@@ -2953,6 +3109,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             )}
           </div>
         </div>
+        )}
+
+        {/* Unobtrusive Translucent Right-Edge Mouse Scroll Wheel (auto-hides when drawer is open) */}
+        {!backgroundOnly && !drawerOpen && status === 'connected' && showScrollWheel && (
+          <RightEdgeScrollWheel onScroll={sendVirtualScroll} />
         )}
 
         {/* Right-Edge Collapsible Glass Drawer OR Full-Width Background Backstage Workspace */}
@@ -3527,24 +3688,44 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         </div>
       )}
 
-      {/* Off-screen Mobile Soft Keyboard Bridge (works reliably with Gboard / Samsung Keyboard / iOS) */}
-      <input
-        ref={mobileKbInputRef}
-        type="text"
-        inputMode="text"
-        autoComplete="off"
-        autoCorrect="off"
-        autoCapitalize="none"
-        spellCheck={false}
-        onChange={handleMobileKbInput}
-        onKeyDown={handleMobileKbKeyDown}
-        onBlur={() => setKeyboardOpen(false)}
-        aria-label="Remote desktop mobile keyboard input"
-        className="fixed -left-[9999px] top-0 w-1 h-1 opacity-0 pointer-events-none"
-      />
+      {/* Mobile Keyboard Bar: Visible live text field + sticky modifiers + arrows docked flush ABOVE soft keyboard */}
+      {keyboardOpen && !backgroundOnly && (
+        <MobileKeyboardBar
+          inputRef={mobileKbInputRef}
+          stickyMods={stickyMods}
+          onToggleStickyMod={toggleStickyMod}
+          onSendQuickKey={sendMobileQuickKey}
+          onSendText={sendMobileText}
+          onPushClipboard={handlePushClipboard}
+          onClose={() => {
+            mobileKbInputRef.current?.blur();
+            setKeyboardOpen(false);
+          }}
+        />
+      )}
+
+      {/* Ergonomic Lower Phone Bar (thumb-zone Keys, Mouse/Touch, R-Click, Fold/Pad, Scroll Wheel) */}
+      {showMobileLowerBar && (
+        <MobileLowerBar
+          collapsed={lowerBarCollapsed}
+          touchInputMode={touchInputMode}
+          touchZoom={touchZoom}
+          showScrollWheel={showScrollWheel}
+          onToggleCollapse={() => setLowerBarCollapsed((v) => !v)}
+          onOpenKeyboard={toggleMobileKeyboard}
+          onToggleInputMode={() => updateTouchInputMode(touchInputMode === 'mouse' ? 'touch' : 'mouse')}
+          onRightClick={() => sendVirtualClick('right')}
+          onOpenFoldDeck={() => {
+            setMobilePadOpen(true);
+            setShowSoftwareCursor(true);
+          }}
+          onToggleScrollWheel={toggleScrollWheel}
+          onResetZoom={() => setTouchZoom(1)}
+        />
+      )}
 
       {/* Responsive Android / Foldable Laptop Split Deck + Precision Trackpad + Sticky Modifiers */}
-      {(mobilePadOpen || foldMode) && !backgroundOnly && (
+      {(mobilePadOpen || foldMode) && !keyboardOpen && !backgroundOnly && (
         <MobileFoldDeck
           foldMode={foldMode}
           touchInputMode={touchInputMode}
@@ -3555,6 +3736,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           dragLocked={dragLocked}
           onToggleFoldMode={toggleFoldMode}
           onChangeInputMode={updateTouchInputMode}
+          onChangePointerSpeed={updatePointerSpeed}
           onToggleKeyboard={toggleMobileKeyboard}
           onToggleStickyMod={toggleStickyMod}
           onToggleDragLock={toggleDragLock}
@@ -3575,7 +3757,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               sendVirtualDragState(false);
             }
           }}
-          onTrackpadDelta={moveVirtualPointerBy}
+          onTrackpadMovePx={moveVirtualPointerPx}
           onTrackpadClick={(btn) => sendVirtualClick(btn)}
           onTrackpadScroll={sendVirtualScroll}
           onTrackpadDragState={(pressed) => sendVirtualDragState(pressed)}
