@@ -55,12 +55,13 @@ mod win32_tray {
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowTextLengthW,
         GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
-        RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
-        TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
-        IDC_ARROW, MB_ICONERROR, MB_OK, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-        SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
-        WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW,
-        WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        RegisterClassW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
+        ShowWindow, TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW,
+        CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MB_ICONERROR, MB_OK, MF_DISABLED, MF_GRAYED,
+        MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+        WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPED,
+        WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -88,6 +89,8 @@ mod win32_tray {
 
     static TRAY_CTX: OnceLock<TrayContext> = OnceLock::new();
     static TRAY_HWND: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+    static mut WM_TASKBAR_CREATED: u32 = 0;
+    static mut TRAY_ICON_ADDED: bool = false;
     static mut SETTINGS_HWND: HWND = null_mut();
     static mut EDIT_SERVER_HWND: HWND = null_mut();
     static mut EDIT_TOKEN_HWND: HWND = null_mut();
@@ -328,6 +331,11 @@ mod win32_tray {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if WM_TASKBAR_CREATED != 0 && msg == WM_TASKBAR_CREATED {
+            // Explorer just started (user signed in after boot) or restarted — re-add tray icon!
+            ensure_tray_icon_added(hwnd);
+            return 0;
+        }
         match msg {
             WM_COMMAND => {
                 let id = (wparam & 0xFFFF) as isize;
@@ -401,7 +409,27 @@ mod win32_tray {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
+    unsafe fn ensure_tray_icon_added(hwnd: HWND) {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY_ICON;
+        nid.hIcon = APP_ICON;
+        if let Some(ctx) = TRAY_CTX.get() {
+            copy_tip(&mut nid.szTip, &build_status_summary(&ctx.control));
+        }
+        TRAY_ICON_ADDED = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+    }
+
     unsafe fn update_tray_tooltip(hwnd: HWND) {
+        if !TRAY_ICON_ADDED {
+            ensure_tray_icon_added(hwnd);
+            if !TRAY_ICON_ADDED {
+                return;
+            }
+        }
         let Some(ctx) = TRAY_CTX.get() else { return };
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -409,7 +437,9 @@ mod win32_tray {
         nid.uID = TRAY_UID;
         nid.uFlags = NIF_TIP;
         copy_tip(&mut nid.szTip, &build_status_summary(&ctx.control));
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+            TRAY_ICON_ADDED = false;
+        }
     }
 
     unsafe fn show_context_menu(hwnd: HWND) {
@@ -473,6 +503,11 @@ mod win32_tray {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if WM_TASKBAR_CREATED != 0 && msg == WM_TASKBAR_CREATED {
+            // Explorer just started (user signed in after boot) or restarted — re-add tray icon!
+            ensure_tray_icon_added(hwnd);
+            return 0;
+        }
         match msg {
             WM_TRAY_ICON => {
                 let ev = (lparam & 0xFFFF) as u32;
@@ -642,18 +677,8 @@ mod win32_tray {
                 return;
             }
             TRAY_HWND.store(hwnd, Ordering::Release);
-
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = TRAY_UID;
-            nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-            nid.uCallbackMessage = WM_TRAY_ICON;
-            nid.hIcon = APP_ICON;
-            if let Some(ctx) = TRAY_CTX.get() {
-                copy_tip(&mut nid.szTip, &build_status_summary(&ctx.control));
-            }
-            Shell_NotifyIconW(NIM_ADD, &nid);
+            WM_TASKBAR_CREATED = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+            ensure_tray_icon_added(hwnd);
             SetTimer(hwnd, TIMER_TIP_UPDATE, 600, None);
 
             let mut msg: MSG = std::mem::zeroed();

@@ -134,20 +134,50 @@ pub fn old_backup_path(exe_path: &Path) -> PathBuf {
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let old = old_backup_path(&exe);
+        let mut retry_paths = Vec::new();
         if old.exists() && std::fs::remove_file(&old).is_err() {
+            retry_paths.push(old);
+        }
+        // Also sweep any timestamped fallback backups (e.g. `kestrel-agent.exe.<pid>.<nonce>.old`)
+        // created when a Windows Session-0 SCM supervisor still held an older `.old` image open.
+        if let (Some(parent), Some(fname)) = (exe.parent(), exe.file_name().and_then(|s| s.to_str()))
+        {
+            let prefix = format!("{}.", fname);
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                        if name.starts_with(&prefix)
+                            && name.ends_with(".old")
+                            && p != old_backup_path(&exe)
+                            && std::fs::remove_file(&p).is_err()
+                        {
+                            retry_paths.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if !retry_paths.is_empty() {
             // On Windows the exiting previous process may hold the handle for ~500ms; retry once shortly.
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(1500));
-                let _ = std::fs::remove_file(&old);
+                for p in retry_paths {
+                    let _ = std::fs::remove_file(&p);
+                }
             });
         }
     }
 }
 
-/// Detect whether the host agent is managed by macOS `launchd` (`KeepAlive=true`) or Linux `systemd`
-/// (`Restart=always`) so self-update exits cleanly and lets the supervisor launch the new binary
-/// instead of spawning a duplicate conflicting process.
+/// Detect whether the host agent is managed by Windows SCM (`--service-child`), macOS `launchd`
+/// (`KeepAlive=true`), or Linux `systemd` (`Restart=always`) so self-update exits cleanly and lets
+/// the supervisor launch the new binary instead of spawning a duplicate conflicting process.
 fn is_supervised_by_service_manager() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("KESTREL_SERVICE_CHILD").is_some()
+    }
     #[cfg(target_os = "macos")]
     {
         std::env::var("XPC_SERVICE_NAME")
@@ -158,7 +188,7 @@ fn is_supervised_by_service_manager() -> bool {
     {
         std::env::var_os("INVOCATION_ID").is_some()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         false
     }
@@ -281,8 +311,18 @@ pub fn apply_verified_binary_swap(
 
     #[cfg(windows)]
     {
-        let backup = old_backup_path(current_exe);
-        let _ = std::fs::remove_file(&backup);
+        let mut backup = old_backup_path(current_exe);
+        if backup.exists() && std::fs::remove_file(&backup).is_err() {
+            // When running under the Windows Session-0 SCM supervisor, the previous `.old` file
+            // may still be locked by the supervisor until reboot; pick a unique `.old` name so
+            // consecutive self-updates never collide.
+            let mut unique_name = current_exe
+                .file_name()
+                .map(|s| s.to_os_string())
+                .unwrap_or_default();
+            unique_name.push(format!(".{}.{}.old", std::process::id(), nonce));
+            backup = current_exe.with_file_name(unique_name);
+        }
         if let Err(e) = std::fs::rename(current_exe, &backup) {
             let _ = std::fs::remove_file(&staging);
             return Err(anyhow::anyhow!("failed moving running binary to backup: {}", e));
@@ -716,6 +756,23 @@ mod tests {
         let v2_sha = sha256_bytes(&v2);
         apply_verified_binary_swap(&exe, &v2, &v2_sha).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), v2);
+
+        // Consecutive swap must still succeed even if `.old` is held open (e.g. Windows SCM supervisor)
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked_old = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ only (no delete), mimicking running .exe image lock
+                .open(old_backup_path(&exe))
+                .expect("backup .old should exist after first swap");
+            let v3 = fake_valid_binary(0x33);
+            let v3_sha = sha256_bytes(&v3);
+            apply_verified_binary_swap(&exe, &v3, &v3_sha)
+                .expect("second swap must succeed via unique fallback .old when .old is locked");
+            assert_eq!(std::fs::read(&exe).unwrap(), v3);
+            drop(locked_old);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

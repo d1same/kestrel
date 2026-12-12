@@ -9,6 +9,7 @@ pub mod shell;
 pub mod tray;
 pub mod updater;
 pub mod video_hw;
+pub mod win_service;
 
 use anyhow::Result;
 use chrono::Utc;

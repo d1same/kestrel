@@ -50,8 +50,10 @@ impl InputController {
     pub fn new() -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<InputCommand>();
         std::thread::spawn(move || {
+            crate::win_service::sync_thread_to_input_desktop();
             let mut enigo = try_create_enigo();
             let mut last_init_retry = Instant::now();
+            let mut last_desk_sync = Instant::now();
             let mut deferred: Option<InputCommand> = None;
             loop {
                 let first = match deferred.take() {
@@ -61,6 +63,13 @@ impl InputController {
                         None => break,
                     },
                 };
+                // Keep input thread attached to whichever Windows desktop is active (Login Screen / UAC / Default)
+                if last_desk_sync.elapsed() >= Duration::from_millis(250)
+                    || !matches!(first, InputCommand::MouseMove { .. })
+                {
+                    crate::win_service::sync_thread_to_input_desktop();
+                    last_desk_sync = Instant::now();
+                }
                 if enigo.is_none() && last_init_retry.elapsed() >= Duration::from_secs(5) {
                     last_init_retry = Instant::now();
                     enigo = try_create_enigo();

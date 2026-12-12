@@ -16,7 +16,7 @@ AppSupportURL={#MyAppURL}
 DefaultDirName={autopf}\Kestrel Host Agent
 DefaultGroupName=Kestrel Host Agent
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\..\dist-installers
 OutputBaseFilename=Kestrel-HostAgent-Setup
@@ -35,13 +35,27 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "..\..\target\release\kestrel-agent.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
-Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "KestrelHostAgent"; ValueData: """{app}\kestrel-agent.exe"" --background"; Flags: uninsdeletevalue
+; Per-user non-admin fallback only (Admin installs use the LocalSystem boot service so remote reboots work at the Login Screen!)
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "KestrelHostAgent"; ValueData: """{app}\kestrel-agent.exe"" --background"; Flags: uninsdeletevalue; Check: not IsAdminInstallMode
+; Clean up any legacy per-user Run entry when upgrading to the LocalSystem boot service
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "KestrelHostAgent"; Flags: deletevalue; Check: IsAdminInstallMode
 
 [Run]
-Filename: "{app}\kestrel-agent.exe"; Parameters: "--background"; Description: "Start Kestrel Host Agent in the background"; Flags: nowait postinstall skipifsilent runhidden
+; Admin mode: install & start the LocalSystem Windows Boot Service (auto-starts before login, works on Login Screen & UAC!)
+Filename: "schtasks.exe"; Parameters: "/Delete /TN KestrelHostAgent /F"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
+Filename: "sc.exe"; Parameters: "stop KestrelHostAgent"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
+Filename: "sc.exe"; Parameters: "delete KestrelHostAgent"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
+Filename: "sc.exe"; Parameters: "create KestrelHostAgent binPath= ""\""{app}\kestrel-agent.exe\"" --service"" start= auto DisplayName= ""Kestrel Host Agent"""; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
+Filename: "sc.exe"; Parameters: "description KestrelHostAgent ""Zero-port E2EE Kestrel Remote Host Agent (starts at boot before login)"""; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
+Filename: "sc.exe"; Parameters: "failure KestrelHostAgent reset= 86400 actions= restart/3000/restart/5000/restart/10000"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
+Filename: "sc.exe"; Parameters: "start KestrelHostAgent"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
+; Per-user non-admin fallback
+Filename: "{app}\kestrel-agent.exe"; Parameters: "--background"; Description: "Start Kestrel Host Agent in the background"; Flags: nowait postinstall skipifsilent runhidden; Check: not IsAdminInstallMode
 
 [UninstallRun]
-Filename: "taskkill.exe"; Parameters: "/F /IM kestrel-agent.exe"; Flags: runhidden; RunOnceId: "StopKestrelAgent"
+Filename: "sc.exe"; Parameters: "stop KestrelHostAgent"; Flags: runhidden waituntilterminated; RunOnceId: "StopKestrelService"
+Filename: "sc.exe"; Parameters: "delete KestrelHostAgent"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteKestrelService"
+Filename: "taskkill.exe"; Parameters: "/F /IM kestrel-agent.exe"; Flags: runhidden waituntilterminated; RunOnceId: "StopKestrelAgent"
 
 [Code]
 var
@@ -169,10 +183,21 @@ begin
   end;
 end;
 
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  if IsAdminInstallMode then
+    Exec('sc.exe', 'stop KestrelHostAgent', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM kestrel-agent.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   JsonText: AnsiString;
-  ConfigPath: string;
+  ConfigPath, SvcDir: string;
 begin
   if CurStep = ssPostInstall then
   begin
@@ -184,5 +209,11 @@ begin
       '  "name": "' + EscapeJson(Trim(ServerPage.Values[2])) + '"' + #13#10 +
       '}' + #13#10;
     SaveStringToFile(ConfigPath, JsonText, False);
+    if IsAdminInstallMode then
+    begin
+      SvcDir := ExpandConstant('{commonappdata}\Kestrel');
+      ForceDirectories(SvcDir);
+      SaveStringToFile(SvcDir + '\agent-config.json', JsonText, False);
+    end;
   end;
 end;

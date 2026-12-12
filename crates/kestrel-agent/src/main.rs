@@ -1,7 +1,7 @@
 use clap::Parser;
 use kestrel_agent::{
     create_control, load_or_create_identity, macos_permissions, normalize_ws_url, run_agent, tray,
-    AgentConfig,
+    win_service, AgentConfig,
 };
 use kestrel_proto::{AccessMode, Capabilities};
 use serde::Deserialize;
@@ -49,6 +49,14 @@ struct Cli {
     /// Trigger OS permission prompts (macOS Screen Recording, Accessibility, Full Disk Access) and exit
     #[arg(long)]
     request_permissions: bool,
+
+    /// Run as the Windows LocalSystem boot service (invoked by Windows Service Control Manager)
+    #[arg(long)]
+    service: bool,
+
+    /// Internal flag: active-console child process managed by the Windows boot service
+    #[arg(long, hide = true)]
+    service_child: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -73,14 +81,20 @@ fn is_dir_actually_writable(dir: &std::path::Path) -> bool {
     }
 }
 
-fn resolve_config_paths() -> (PathBuf, Option<PathBuf>) {
-    let user_cfg = directories::ProjectDirs::from("io", "kestrel", "kestrel-agent")
-        .map(|d| d.config_dir().join("agent-config.json"))
-        .unwrap_or_else(|| PathBuf::from("agent-config.json"));
-
+fn resolve_config_paths(service_child: bool) -> (PathBuf, Option<PathBuf>) {
     let exe_cfg = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|d| d.join("agent-config.json")));
+
+    if service_child {
+        let svc_dir = win_service::service_data_dir();
+        let _ = std::fs::create_dir_all(&svc_dir);
+        return (svc_dir.join("agent-config.json"), exe_cfg);
+    }
+
+    let user_cfg = directories::ProjectDirs::from("io", "kestrel", "kestrel-agent")
+        .map(|d| d.config_dir().join("agent-config.json"))
+        .unwrap_or_else(|| PathBuf::from("agent-config.json"));
 
     // If user already saved overrides in per-user config dir, always read & write there.
     if user_cfg.exists() {
@@ -101,7 +115,8 @@ fn resolve_config_paths() -> (PathBuf, Option<PathBuf>) {
 fn load_saved_config(primary: &PathBuf, fallback: Option<&PathBuf>) -> SavedAgentConfig {
     for path in std::iter::once(primary).chain(fallback) {
         if let Ok(raw) = std::fs::read_to_string(path) {
-            if let Ok(cfg) = serde_json::from_str::<SavedAgentConfig>(&raw) {
+            let trimmed = raw.trim_start_matches('\u{FEFF}');
+            if let Ok(cfg) = serde_json::from_str::<SavedAgentConfig>(trimmed) {
                 return cfg;
             }
         }
@@ -119,9 +134,12 @@ fn detach_windows_console() {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    if cli.service {
+        return win_service::run_windows_service();
+    }
 
     if cli.request_permissions {
         let perms = macos_permissions::request_missing_permissions(true);
@@ -141,6 +159,17 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cli.service_child {
+        std::env::set_var("KESTREL_SERVICE_CHILD", "1");
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> anyhow::Result<()> {
     if cli.no_auto_update {
         std::env::set_var("KESTREL_NO_AUTO_UPDATE", "1");
     }
@@ -157,7 +186,16 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let (config_path, fallback_config_path) = resolve_config_paths();
+    let (config_path, fallback_config_path) = resolve_config_paths(cli.service_child);
+    let identity_path = cli.identity.clone().or_else(|| {
+        if cli.service_child {
+            let dir = win_service::service_data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            Some(dir.join("agent-identity.json"))
+        } else {
+            None
+        }
+    });
     let saved = load_saved_config(&config_path, fallback_config_path.as_ref());
     let exe_boot = std::env::current_exe()
         .ok()
@@ -194,7 +232,7 @@ async fn main() -> anyhow::Result<()> {
         Capabilities::full()
     };
 
-    let identity = load_or_create_identity(cli.identity.as_ref(), cli.quick_support)?;
+    let identity = load_or_create_identity(identity_path.as_ref(), cli.quick_support)?;
     let pairing_code = if cli.quick_support {
         Some(kestrel_crypto::generate_pairing_code())
     } else {
@@ -215,7 +253,7 @@ async fn main() -> anyhow::Result<()> {
         access_mode,
         capabilities,
         pairing_code,
-        identity_path: cli.identity,
+        identity_path,
         auto_update: !cli.no_auto_update && !cli.quick_support,
     };
 
@@ -264,5 +302,20 @@ mod tests {
     fn rustls_ring_provider_installs_cleanly_for_wss() {
         init_tls_provider();
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
+
+    #[test]
+    fn load_saved_config_handles_windows_utf8_bom() {
+        let p = std::env::temp_dir().join(format!("kestrel_cfg_bom_{}.json", std::process::id()));
+        std::fs::write(
+            &p,
+            "\u{FEFF}{\"server\":\"https://remote.example.com\",\"token\":\"tok123\",\"name\":\"HomePC\"}",
+        )
+        .unwrap();
+        let loaded = super::load_saved_config(&p, None);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(loaded.server.as_deref(), Some("https://remote.example.com"));
+        assert_eq!(loaded.token.as_deref(), Some("tok123"));
+        assert_eq!(loaded.name.as_deref(), Some("HomePC"));
     }
 }

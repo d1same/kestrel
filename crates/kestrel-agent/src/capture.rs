@@ -67,9 +67,32 @@ pub const ALL_MONITORS_ID: u32 = 999;
 /// Return all physical monitors sorted deterministically left-to-right, then top-to-bottom
 /// by virtual desktop `(x, y)` coordinates so Display 1 / 2 / 3 always match physical desk layout.
 pub fn sorted_monitors() -> Vec<Monitor> {
+    #[cfg(target_os = "linux")]
+    ensure_linux_display_env();
     let mut monitors = Monitor::all().unwrap_or_default();
     monitors.sort_by_key(|m| (m.x().unwrap_or(0), m.y().unwrap_or(0)));
     monitors
+}
+
+/// When a Linux agent starts at boot before desktop login (`systemd --user` with linger or system
+/// service), `DISPLAY`/`WAYLAND_DISPLAY` may not be populated yet. Probe standard X11/Wayland
+/// sockets dynamically so the agent picks up the graphical session the instant a user logs in.
+#[cfg(target_os = "linux")]
+fn ensure_linux_display_env() {
+    if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return;
+    }
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let wayland0 = std::path::Path::new(&runtime_dir).join("wayland-0");
+        if wayland0.exists() {
+            std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+        }
+    }
+    if std::path::Path::new("/tmp/.X11-unix/X0").exists() {
+        std::env::set_var("DISPLAY", ":0");
+    } else if std::path::Path::new("/tmp/.X11-unix/X1").exists() {
+        std::env::set_var("DISPLAY", ":1");
+    }
 }
 
 /// Fast cached `(x, y, w, h)` lookup for mouse input (refreshes at most every 2s instead of
@@ -228,6 +251,10 @@ fn capture_windows_gdi_reuse(
     if w <= 0 || h <= 0 {
         anyhow::bail!("invalid monitor dimensions {}x{}", w, h);
     }
+
+    // Follow the active Windows input desktop (Winlogon login/lock/UAC screen OR Default user desktop)
+    // seamlessly when running inside the LocalSystem boot service console child!
+    crate::win_service::sync_thread_to_input_desktop();
 
     let screen_dc = unsafe { GetDC(std::ptr::null_mut()) };
     if screen_dc.is_null() {

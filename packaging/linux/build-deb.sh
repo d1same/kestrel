@@ -34,8 +34,8 @@ EOF
 
 cat > "$PKG/etc/systemd/system/kestrel-agent.service" <<EOF
 [Unit]
-Description=Kestrel Zero-Port E2EE Remote Host Agent
-After=network-online.target
+Description=Kestrel Zero-Port E2EE Remote Host Agent (Boot Service)
+After=network-online.target display-manager.service
 Wants=network-online.target
 
 [Service]
@@ -48,6 +48,28 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
+
+cat > "$PKG/DEBIAN/postinst" <<'EOF'
+#!/usr/bin/env bash
+set -e
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload || true
+  if [ -f /etc/kestrel/agent.env ]; then
+    systemctl enable kestrel-agent || true
+    systemctl restart kestrel-agent || true
+  fi
+fi
+EOF
+chmod 755 "$PKG/DEBIAN/postinst"
+
+cat > "$PKG/DEBIAN/prerm" <<'EOF'
+#!/usr/bin/env bash
+set -e
+if [ "$1" = "remove" ] && command -v systemctl >/dev/null 2>&1; then
+  systemctl disable --now kestrel-agent || true
+fi
+EOF
+chmod 755 "$PKG/DEBIAN/prerm"
 
 dpkg-deb --build "$PKG" "$OUT_DIR/kestrel-agent_${VERSION}_${ARCH}.deb"
 echo "Created $OUT_DIR/kestrel-agent_${VERSION}_${ARCH}.deb"
