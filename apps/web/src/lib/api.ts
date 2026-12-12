@@ -39,6 +39,26 @@ export function getAuthToken(): string | null {
   }
 }
 
+export function setTrusted2faToken(token: string | null): void {
+  try {
+    if (!token) {
+      localStorage.removeItem('kestrel_2fa_trust');
+    } else {
+      localStorage.setItem('kestrel_2fa_trust', token);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function getTrusted2faToken(): string | null {
+  try {
+    return localStorage.getItem('kestrel_2fa_trust');
+  } catch {
+    return null;
+  }
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -77,26 +97,43 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
 export const api = {
   authStatus: () => req<AuthStatus>('/api/auth/status'),
   setupAdmin: (username: string, password: string, ephemeral: boolean) =>
-    req<{ token: string; username: string; ephemeral: boolean; enroll_token: string; public_url?: string | null }>(
-      '/api/auth/setup',
-      {
-        method: 'POST',
-        body: JSON.stringify({ username, password, ephemeral }),
-      }
-    ),
-  login: (username: string, password: string, ephemeral: boolean, totp_code?: string) =>
-    req<{ token: string; username: string; ephemeral: boolean; enroll_token: string; public_url?: string | null }>(
-      '/api/auth/login',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          username,
-          password,
-          ephemeral,
-          totp_code: totp_code || null,
-        }),
-      }
-    ),
+    req<{
+      token: string;
+      username: string;
+      ephemeral: boolean;
+      device_trust_token?: string | null;
+      enroll_token: string;
+      public_url?: string | null;
+    }>('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, ephemeral }),
+    }),
+  login: (
+    username: string,
+    password: string,
+    ephemeral: boolean,
+    totp_code?: string,
+    trust_2fa = false,
+    device_trust_token?: string | null
+  ) =>
+    req<{
+      token: string;
+      username: string;
+      ephemeral: boolean;
+      device_trust_token?: string | null;
+      enroll_token: string;
+      public_url?: string | null;
+    }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        username,
+        password,
+        ephemeral,
+        totp_code: totp_code || null,
+        trust_2fa,
+        device_trust_token: device_trust_token || null,
+      }),
+    }),
   logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   createWsTicket: () => req<{ ticket: string }>('/api/auth/ws-ticket', { method: 'POST' }),
   changePassword: (current_password: string, new_password: string) =>
@@ -119,7 +156,10 @@ export const api = {
   revokeSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/auth/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
   revokeAllOtherSessions: () =>
-    req<{ ok: boolean; revoked_count: number }>('/api/auth/sessions/revoke-all', { method: 'POST' }),
+    req<{ ok: boolean; revoked_count: number; revoked_trusted_devices?: number }>(
+      '/api/auth/sessions/revoke-all',
+      { method: 'POST' }
+    ),
   rotateEnrollToken: () =>
     req<{ enroll_token: string }>('/api/settings/rotate-enroll-token', { method: 'POST' }),
   getPolicies: () => req<FleetPolicies>('/api/settings/policies'),
@@ -128,20 +168,6 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(policies),
     }),
-  createQrChallenge: () =>
-    req<{ challenge_id: string; poll_secret: string; expires_at: string; qr_payload: string }>(
-      '/api/auth/qr/create',
-      { method: 'POST' }
-    ),
-  approveQrChallenge: (challenge_id: string) =>
-    req<{ ok: boolean }>('/api/auth/qr/approve', {
-      method: 'POST',
-      body: JSON.stringify({ challenge_id }),
-    }),
-  pollQrChallenge: (challenge_id: string, secret: string) =>
-    req<{ status: string; token?: string; username?: string; ephemeral?: boolean }>(
-      `/api/auth/qr/poll/${encodeURIComponent(challenge_id)}?secret=${encodeURIComponent(secret)}`
-    ),
   listDevices: () => req<DeviceSummary[]>('/api/devices'),
   updateDeviceMeta: (deviceId: string, notes: string, tags: string[]) =>
     req<{ notes: string; tags: string[] }>(`/api/devices/${encodeURIComponent(deviceId)}/meta`, {

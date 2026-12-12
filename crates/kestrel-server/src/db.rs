@@ -33,6 +33,17 @@ pub struct SupportLinkRecord {
     pub used_count: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct StoredAuthSession {
+    pub token_hash: String,
+    pub session_id: String,
+    pub username: String,
+    pub ip: String,
+    pub user_agent: String,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -88,6 +99,24 @@ impl Database {
                 device_id TEXT,
                 remote_ip TEXT,
                 details TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                username TEXT NOT NULL,
+                ip TEXT NOT NULL,
+                user_agent TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS trusted_2fa_devices (
+                token_hash TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                label TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
             );
             ",
         )?;
@@ -514,5 +543,145 @@ impl Database {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn save_auth_session(&self, s: &StoredAuthSession) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO auth_sessions
+             (token_hash, session_id, username, ip, user_agent, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                s.token_hash,
+                s.session_id,
+                s.username,
+                s.ip,
+                s.user_agent,
+                s.created_at,
+                s.expires_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_valid_auth_sessions(&self) -> Result<Vec<StoredAuthSession>> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let _ = conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?1", params![now]);
+        let mut stmt = conn.prepare(
+            "SELECT token_hash, session_id, username, ip, user_agent, created_at, expires_at
+             FROM auth_sessions",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(StoredAuthSession {
+                token_hash: r.get(0)?,
+                session_id: r.get(1)?,
+                username: r.get(2)?,
+                ip: r.get(3)?,
+                user_agent: r.get(4)?,
+                created_at: r.get(5)?,
+                expires_at: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_auth_session_by_hash(&self, token_hash: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM auth_sessions WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_auth_session_by_id(&self, username: &str, session_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM auth_sessions WHERE username = ?1 AND session_id = ?2",
+            params![username, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_other_auth_sessions(
+        &self,
+        username: &str,
+        keep_token_hash: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        match keep_token_hash {
+            Some(kh) => {
+                conn.execute(
+                    "DELETE FROM auth_sessions WHERE username = ?1 AND token_hash != ?2",
+                    params![username, kh],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM auth_sessions WHERE username = ?1",
+                    params![username],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save_trusted_2fa(
+        &self,
+        token_hash: &str,
+        username: &str,
+        label: &str,
+        expires_at: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "DELETE FROM trusted_2fa_devices WHERE expires_at <= ?1",
+            params![now],
+        );
+        conn.execute(
+            "INSERT OR REPLACE INTO trusted_2fa_devices
+             (token_hash, username, label, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![token_hash, username, label, now, expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_valid_trusted_2fa(&self, token_hash: &str, username: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT expires_at FROM trusted_2fa_devices WHERE token_hash = ?1 AND username = ?2",
+                params![token_hash, username],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match found {
+            Some(exp) if exp > now => Ok(true),
+            Some(_) => {
+                let _ = conn.execute(
+                    "DELETE FROM trusted_2fa_devices WHERE token_hash = ?1",
+                    params![token_hash],
+                );
+                Ok(false)
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub fn delete_trusted_2fa_for_user(&self, username: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count = conn.execute(
+            "DELETE FROM trusted_2fa_devices WHERE username = ?1",
+            params![username],
+        )?;
+        Ok(count)
     }
 }

@@ -5,7 +5,7 @@ mod state;
 mod totp;
 
 use crate::auth::AuthManager;
-use crate::db::Database;
+use crate::db::{Database, StoredAuthSession};
 use crate::state::{AppState, OutgoingWs, WsTicketEntry};
 use axum::{
     body::Bytes,
@@ -35,6 +35,10 @@ struct AuthCredentials {
     ephemeral: bool,
     #[serde(default)]
     totp_code: Option<String>,
+    #[serde(default)]
+    trust_2fa: bool,
+    #[serde(default)]
+    device_trust_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -79,16 +83,6 @@ struct CreateSupportLinkReq {
 }
 fn default_expiry_mins() -> i64 {
     60
-}
-
-#[derive(Deserialize)]
-struct QrApproveReq {
-    challenge_id: String,
-}
-
-#[derive(Deserialize)]
-struct QrPollQuery {
-    secret: String,
 }
 
 #[derive(Deserialize)]
@@ -167,12 +161,13 @@ struct SyncBinsReq {
 }
 
 const MANAGED_BINS: &[&str] = &[
-    "Kestrel-Console-Setup.exe",
+    "Kestrel-Full-Setup.exe",
     "Kestrel-HostAgent-Setup.exe",
+    "kestrel-quicksupport.exe",
+    "Kestrel-Console-Setup.exe",
     "Kestrel-Console-macOS.dmg",
     "kestrel-agent_0.1.0_amd64.deb",
     "kestrel-android.apk",
-    "kestrel-quicksupport.exe",
     "kestrel-desktop.exe",
     "kestrel-desktop-macos",
     "kestrel-agent.exe",
@@ -483,11 +478,22 @@ async fn api_auth_setup(
         Some(&ip),
         "Initial vault administrator created",
     );
-    let sess = state
+    let (raw_token, sess) = state
         .auth
         .create_session(req.username.trim(), req.ephemeral, ip, ua);
+    if !sess.ephemeral {
+        let _ = state.db.save_auth_session(&StoredAuthSession {
+            token_hash: sess.token_hash.clone(),
+            session_id: sess.session_id.clone(),
+            username: sess.username.clone(),
+            ip: sess.ip.clone(),
+            user_agent: sess.user_agent.clone(),
+            created_at: sess.created_at.to_rfc3339(),
+            expires_at: sess.expires_at.to_rfc3339(),
+        });
+    }
     Json(serde_json::json!({
-        "token": sess.token,
+        "token": raw_token,
         "username": sess.username,
         "ephemeral": sess.ephemeral,
         "enroll_token": state.current_enroll_token(),
@@ -532,66 +538,108 @@ async fn api_auth_login(
             .into_response();
     }
 
-    // Enforce RFC 6238 TOTP 2FA with anti-replay step tracking if enabled for this account.
+    // Enforce RFC 6238 TOTP 2FA with anti-replay step tracking unless this device holds
+    // a valid 90-day trusted-device token (SHA-256 hash stored in SQLite).
+    let mut issued_device_trust: Option<String> = None;
+    let mut used_trusted_2fa = false;
     if let Ok(Some(totp_secret)) = state.db.get_setting(&format!("totp:{}", uname)) {
-        let Some(ref code) = req.totp_code else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({
-                    "error": "2FA code required",
-                    "totp_required": true
-                })),
-            )
-                .into_response();
-        };
-        if !state.auth.check_rate_limit(&format!("totp:{}", uname), 10, 300) {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({
-                    "error": "too many 2FA attempts; wait 5 minutes",
-                    "totp_required": true
-                })),
-            )
-                .into_response();
-        }
-        let now = Utc::now().timestamp().max(0) as u64;
-        let matched = totp::verify_totp_step(&totp_secret, code, now);
-        let step_accepted = match matched {
-            Some(step) => state.db.try_advance_totp_step(uname, step).unwrap_or(false),
-            None => false,
-        };
-        if !step_accepted {
-            let _ = state.db.append_audit(
-                uname,
-                "login_failed",
-                None,
-                Some(&ip),
-                "Invalid or replayed 2FA authenticator code",
-            );
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({
-                    "error": "invalid or already used 2FA code",
-                    "totp_required": true
-                })),
-            )
-                .into_response();
+        let trusted_device_ok = req
+            .device_trust_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| t.len() >= 32)
+            .map(|raw| {
+                let hash = AuthManager::hash_token(raw);
+                state.db.has_valid_trusted_2fa(&hash, uname).unwrap_or(false)
+            })
+            .unwrap_or(false);
+
+        if trusted_device_ok {
+            used_trusted_2fa = true;
+        } else {
+            let Some(ref code) = req.totp_code else {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({
+                        "error": "2FA code required",
+                        "totp_required": true
+                    })),
+                )
+                    .into_response();
+            };
+            if !state.auth.check_rate_limit(&format!("totp:{}", uname), 10, 300) {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": "too many 2FA attempts; wait 5 minutes",
+                        "totp_required": true
+                    })),
+                )
+                    .into_response();
+            }
+            let now = Utc::now().timestamp().max(0) as u64;
+            let matched = totp::verify_totp_step(&totp_secret, code, now);
+            let step_accepted = match matched {
+                Some(step) => state.db.try_advance_totp_step(uname, step).unwrap_or(false),
+                None => false,
+            };
+            if !step_accepted {
+                let _ = state.db.append_audit(
+                    uname,
+                    "login_failed",
+                    None,
+                    Some(&ip),
+                    "Invalid or replayed 2FA authenticator code",
+                );
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({
+                        "error": "invalid or already used 2FA code",
+                        "totp_required": true
+                    })),
+                )
+                    .into_response();
+            }
+            if req.trust_2fa && !req.ephemeral {
+                let raw_trust = AuthManager::random_token(32);
+                let trust_hash = AuthManager::hash_token(&raw_trust);
+                let exp = (Utc::now() + Duration::days(90)).to_rfc3339();
+                if state.db.save_trusted_2fa(&trust_hash, uname, &ua, &exp).is_ok() {
+                    issued_device_trust = Some(raw_trust);
+                }
+            }
         }
     }
 
-    let sess = state.auth.create_session(uname, req.ephemeral, ip.clone(), ua);
+    let (raw_token, sess) = state.auth.create_session(uname, req.ephemeral, ip.clone(), ua);
+    if !sess.ephemeral {
+        let _ = state.db.save_auth_session(&StoredAuthSession {
+            token_hash: sess.token_hash.clone(),
+            session_id: sess.session_id.clone(),
+            username: sess.username.clone(),
+            ip: sess.ip.clone(),
+            user_agent: sess.user_agent.clone(),
+            created_at: sess.created_at.to_rfc3339(),
+            expires_at: sess.expires_at.to_rfc3339(),
+        });
+    }
     let mode_label = if sess.ephemeral {
-        "Public PC (RAM-only ephemeral)"
+        "Temporary session (4h RAM-only)"
+    } else if issued_device_trust.is_some() {
+        "Remembered computer (90d + 2FA trusted)"
+    } else if used_trusted_2fa {
+        "Remembered computer (90d via trusted 2FA device)"
     } else {
-        "Standard trusted browser"
+        "Remembered computer (90d)"
     };
     let _ = state
         .db
         .append_audit(&sess.username, "login_success", None, Some(&ip), mode_label);
     Json(serde_json::json!({
-        "token": sess.token,
+        "token": raw_token,
         "username": sess.username,
         "ephemeral": sess.ephemeral,
+        "device_trust_token": issued_device_trust,
         "enroll_token": state.current_enroll_token(),
         "public_url": state.public_base_url,
     }))
@@ -601,6 +649,9 @@ async fn api_auth_login(
 async fn api_auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     if let Some(tok) = extract_bearer(&headers) {
         state.auth.revoke_token(&tok);
+        let _ = state
+            .db
+            .delete_auth_session_by_hash(&AuthManager::hash_token(&tok));
     }
     Json(serde_json::json!({ "ok": true }))
 }
@@ -647,13 +698,18 @@ async fn api_change_password(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let revoked = state.auth.revoke_other_sessions(&user, tok.as_deref());
+    let keep_hash = tok.as_deref().map(AuthManager::hash_token);
+    let _ = state
+        .db
+        .delete_other_auth_sessions(&user, keep_hash.as_deref());
+    let _ = state.db.delete_trusted_2fa_for_user(&user);
     let ip = extract_client_ip(&state, &headers, addr);
     let _ = state.db.append_audit(
         &user,
         "password_changed",
         None,
         Some(&ip),
-        &format!("Vault password rotated via Argon2id (revoked {} other sessions)", revoked),
+        &format!("Vault password rotated via Argon2id (revoked {} other sessions & trusted 2FA devices)", revoked),
     );
     Json(serde_json::json!({ "ok": true, "revoked_other_sessions": revoked })).into_response()
 }
@@ -792,6 +848,7 @@ async fn api_totp_disable(
     }
     let _ = state.db.delete_setting(&format!("totp:{}", user));
     let _ = state.db.delete_setting(&format!("totp_last_step:{}", user));
+    let _ = state.db.delete_trusted_2fa_for_user(&user);
     let ip = extract_client_ip(&state, &headers, addr);
     let _ = state.db.append_audit(
         &user,
@@ -825,6 +882,7 @@ async fn api_revoke_session(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let revoked = state.auth.revoke_session_by_id(&auth.username, &session_id);
+    let _ = state.db.delete_auth_session_by_id(&auth.username, &session_id);
     Json(serde_json::json!({ "ok": true, "revoked": revoked })).into_response()
 }
 
@@ -839,15 +897,31 @@ async fn api_revoke_all_other_sessions(
     let revoked_count = state
         .auth
         .revoke_other_sessions(&auth.username, auth.token.as_deref());
+    let keep_hash = auth.token.as_deref().map(AuthManager::hash_token);
+    let _ = state
+        .db
+        .delete_other_auth_sessions(&auth.username, keep_hash.as_deref());
+    let revoked_trusted = state
+        .db
+        .delete_trusted_2fa_for_user(&auth.username)
+        .unwrap_or(0);
     let ip = extract_client_ip(&state, &headers, addr);
     let _ = state.db.append_audit(
         &auth.username,
         "sessions_revoked",
         None,
         Some(&ip),
-        &format!("Revoked {} other active login session(s)", revoked_count),
+        &format!(
+            "Revoked {} other active login session(s) and {} trusted 2FA device(s)",
+            revoked_count, revoked_trusted
+        ),
     );
-    Json(serde_json::json!({ "ok": true, "revoked_count": revoked_count })).into_response()
+    Json(serde_json::json!({
+        "ok": true,
+        "revoked_count": revoked_count,
+        "revoked_trusted_devices": revoked_trusted
+    }))
+    .into_response()
 }
 
 async fn api_create_ws_ticket(
@@ -947,93 +1021,6 @@ async fn api_put_policies(
         "Updated default fleet capability policies",
     );
     Json(policies).into_response()
-}
-
-async fn api_qr_create(
-    State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Response {
-    let ip = extract_client_ip(&state, &headers, addr);
-    if !state.auth.check_rate_limit(&format!("qr:{}", ip), 15, 300) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "error": "too many QR login requests" })),
-        )
-            .into_response();
-    }
-    let ua = extract_user_agent(&headers);
-    let Some(ch) = state.auth.create_qr_challenge(ip, ua) else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": "QR challenge capacity reached; retry shortly" })),
-        )
-            .into_response();
-    };
-    Json(serde_json::json!({
-        "challenge_id": ch.challenge_id,
-        "poll_secret": ch.poll_secret,
-        "expires_at": ch.expires_at.to_rfc3339(),
-        "qr_payload": format!("kestrel-qr:{}", ch.challenge_id),
-    }))
-    .into_response()
-}
-
-async fn api_qr_approve(
-    State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(req): Json<QrApproveReq>,
-) -> Response {
-    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let user = auth.username;
-    let clean_id = req
-        .challenge_id
-        .trim()
-        .strip_prefix("kestrel-qr:")
-        .unwrap_or(req.challenge_id.trim());
-    match state.auth.approve_qr_challenge(clean_id, &user) {
-        Ok(()) => {
-            let ip = extract_client_ip(&state, &headers, addr);
-            let _ = state.db.append_audit(
-                &user,
-                "qr_login_approved",
-                None,
-                Some(&ip),
-                &format!("Approved public-PC ephemeral login ({})", clean_id),
-            );
-            Json(serde_json::json!({ "ok": true })).into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_qr_poll(
-    State(state): State<Arc<AppState>>,
-    Path(challenge_id): Path<String>,
-    Query(q): Query<QrPollQuery>,
-) -> Response {
-    match state.auth.poll_qr_challenge(&challenge_id, &q.secret) {
-        Ok(Some((token, username))) => Json(serde_json::json!({
-            "status": "approved",
-            "token": token,
-            "username": username,
-            "ephemeral": true,
-        }))
-        .into_response(),
-        Ok(None) => Json(serde_json::json!({ "status": "pending" })).into_response(),
-        Err(e) => (
-            StatusCode::GONE,
-            Json(serde_json::json!({ "status": e })),
-        )
-            .into_response(),
-    }
 }
 
 async fn api_list_devices(
@@ -1485,32 +1472,18 @@ async fn api_list_downloads(
     }
     let catalog: &[(&str, &str, &str, &str, &str)] = &[
         (
-            "console-win-setup",
-            "Kestrel Console — Windows Installer",
+            "full-win-setup",
+            "Kestrel Full (Console + Host Agent) — Windows Installer",
             "Windows 10/11 x64",
-            "Kestrel-Console-Setup.exe",
-            "Installs ONLY the desktop viewer app + Desktop & Start Menu shortcuts. Open it like RustDesk, pick a PC, and connect.",
-        ),
-        (
-            "console-macos-dmg",
-            "Kestrel Console — macOS Installer",
-            "macOS 12.3+",
-            "Kestrel-Console-macOS.dmg",
-            "Drag Kestrel Console.app to Applications to view and control your remote computers from a Mac.",
-        ),
-        (
-            "console-android-apk",
-            "Kestrel Console — Android App",
-            "Android 8+",
-            "kestrel-android.apk",
-            "Native Android app with virtual trackpad, quick keys, and QR login to control your PCs from your phone.",
+            "Kestrel-Full-Setup.exe",
+            "All-in-one installer for your own PC: installs the Kestrel Console viewer app AND the 24/7 Host Agent boot service pre-connected to your server.",
         ),
         (
             "agent-win-setup",
             "Kestrel Host Agent — Windows Installer",
             "Windows 10/11 x64",
             "Kestrel-HostAgent-Setup.exe",
-            "Installs ONLY the background agent on a PC you want to reach 24/7. Prompts for Server URL & Enrollment Token and auto-starts silently.",
+            "Installs ONLY the 24/7 background boot service on a PC you want to connect TO (works at the Windows Login Screen after reboot).",
         ),
         (
             "agent-linux-deb",
@@ -1525,6 +1498,27 @@ async fn api_list_downloads(
             "Windows 10/11",
             "kestrel-quicksupport.exe",
             "Single file for friends & family. No installation: shows a 6-digit code, live permission toggles, and a red Panic Disconnect button.",
+        ),
+        (
+            "console-win-setup",
+            "Kestrel Console — Windows Installer (Viewer Only)",
+            "Windows 10/11 x64",
+            "Kestrel-Console-Setup.exe",
+            "Installs ONLY the desktop viewer app + Desktop & Start Menu shortcuts (no background Host Agent).",
+        ),
+        (
+            "console-macos-dmg",
+            "Kestrel Console — macOS Installer (Viewer Only)",
+            "macOS 12.3+",
+            "Kestrel-Console-macOS.dmg",
+            "Drag Kestrel Console.app to Applications to view and control your remote computers from a Mac.",
+        ),
+        (
+            "console-android-apk",
+            "Kestrel Console — Android App",
+            "Android 8+",
+            "kestrel-android.apk",
+            "Native Android app with virtual trackpad and quick keys to control your PCs from your phone.",
         ),
         (
             "console-win-portable",
@@ -1698,6 +1692,7 @@ async fn api_download_helper(
 
     // Allowlist strictly safe filenames (zero path traversal)
     let allowed_bins = [
+        "Kestrel-Full-Setup.exe",
         "Kestrel-Console-Setup.exe",
         "Kestrel-HostAgent-Setup.exe",
         "Kestrel-Console-macOS.dmg",
@@ -1736,13 +1731,15 @@ async fn api_download_helper(
             };
             // Pre-configure downloaded installers/executables via signature-preserving filename tag
             let download_name = match actual_name {
-                "Kestrel-Console-Setup.exe" | "kestrel-desktop.exe" => {
-                    let tag = kestrel_proto::encode_bootstrap_tag(&base_url, None);
-                    tagged_download_filename(actual_name, &tag)
-                }
-                "Kestrel-HostAgent-Setup.exe" | "kestrel-agent.exe" if is_admin_authed => {
+                "Kestrel-Full-Setup.exe" | "Kestrel-HostAgent-Setup.exe" | "kestrel-agent.exe"
+                    if is_admin_authed =>
+                {
                     let enroll = state.current_enroll_token();
                     let tag = kestrel_proto::encode_bootstrap_tag(&base_url, Some(&enroll));
+                    tagged_download_filename(actual_name, &tag)
+                }
+                "Kestrel-Full-Setup.exe" | "Kestrel-Console-Setup.exe" | "kestrel-desktop.exe" => {
+                    let tag = kestrel_proto::encode_bootstrap_tag(&base_url, None);
                     tagged_download_filename(actual_name, &tag)
                 }
                 "kestrel-quicksupport.exe" => {
@@ -1783,18 +1780,21 @@ async fn api_download_helper(
 
     let token = q.token.unwrap_or_default();
 
-    if filename == "kestrel-install-linux.sh" || filename == "kestrel-install-macos.sh" {
+    if filename == "kestrel-install-linux.sh"
+        || filename == "kestrel-install-macos.sh"
+        || filename == "kestrel-install-full-macos.sh"
+    {
         let enroll_tok = if is_admin_authed {
             sanitize_script_token(&state.current_enroll_token())
         } else {
             "PASTE_ENROLL_TOKEN".to_string()
         };
-        let is_mac = filename.contains("macos");
-        let bin_name = if is_mac { "kestrel-agent-macos" } else { "kestrel-agent-linux" };
-        let install_sh = if is_mac {
-            render_macos_install_script(&base_url, bin_name, &ws_url, &enroll_tok)
+        let install_sh = if filename == "kestrel-install-full-macos.sh" {
+            render_macos_full_install_script(&base_url, &ws_url, &enroll_tok)
+        } else if filename == "kestrel-install-macos.sh" {
+            render_macos_install_script(&base_url, "kestrel-agent-macos", &ws_url, &enroll_tok)
         } else {
-            render_linux_install_script(&base_url, bin_name, &ws_url, &enroll_tok)
+            render_linux_install_script(&base_url, "kestrel-agent-linux", &ws_url, &enroll_tok)
         };
         let disp = format!("attachment; filename=\"{}\"", filename);
         return (
@@ -2090,9 +2090,17 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or(default_enroll)
         });
 
+    let auth = Arc::new(AuthManager::new());
+    if let Ok(stored) = db.load_valid_auth_sessions() {
+        let restored = auth.load_persisted_sessions(stored);
+        if restored > 0 {
+            info!(restored, "Restored remembered vault sessions from SQLite");
+        }
+    }
+
     let state = Arc::new(AppState {
         db,
-        auth: Arc::new(AuthManager::new()),
+        auth,
         agents: dashmap::DashMap::new(),
         sessions: dashmap::DashMap::new(),
         enroll_token: RwLock::new(enroll_token),
@@ -2121,9 +2129,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/auth/sessions", get(api_list_sessions))
         .route("/api/auth/sessions/revoke-all", post(api_revoke_all_other_sessions))
         .route("/api/auth/sessions/{session_id}", delete(api_revoke_session))
-        .route("/api/auth/qr/create", post(api_qr_create))
-        .route("/api/auth/qr/approve", post(api_qr_approve))
-        .route("/api/auth/qr/poll/{challenge_id}", get(api_qr_poll))
         .route("/api/settings/rotate-enroll-token", post(api_rotate_enroll_token))
         .route("/api/settings/policies", get(api_get_policies).put(api_put_policies))
         .route("/api/devices", get(api_list_devices))
@@ -2166,6 +2171,57 @@ async fn main() -> anyhow::Result<()> {
     .await?;
 
     Ok(())
+}
+
+fn render_macos_full_install_script(
+    base_url: &str,
+    ws_url: &str,
+    enroll_tok: &str,
+) -> String {
+    let console_step = format!(
+        concat!(
+            "#!/usr/bin/env bash\n",
+            "set -euo pipefail\n",
+            "echo \"=== Installing Kestrel Full (Console + 24/7 Host Agent) ===\"\n",
+            "CONSOLE_APP=\"/Applications/Kestrel Console.app\"\n",
+            "TMP_DMG=\"$(mktemp /tmp/kestrel-console.XXXXXX.dmg)\"\n",
+            "TMP_MNT=\"$(mktemp -d /tmp/kestrel-mnt.XXXXXX)\"\n",
+            "cleanup_dmg() {{\n",
+            "  hdiutil detach \"$TMP_MNT\" -quiet 2>/dev/null || true\n",
+            "  rm -rf \"$TMP_DMG\" \"$TMP_MNT\"\n",
+            "}}\n",
+            "trap cleanup_dmg EXIT\n",
+            "echo \"[1/2] Downloading Kestrel Console.app for macOS...\"\n",
+            "if curl -fSL '{}/api/downloads/Kestrel-Console-macOS.dmg' -o \"$TMP_DMG\" && hdiutil attach -nobrowse -quiet -mountpoint \"$TMP_MNT\" \"$TMP_DMG\"; then\n",
+            "  if [ -d \"$TMP_MNT/Kestrel Console.app\" ]; then\n",
+            "    pkill -x kestrel-desktop 2>/dev/null || true\n",
+            "    sudo rm -rf \"$CONSOLE_APP\"\n",
+            "    sudo ditto \"$TMP_MNT/Kestrel Console.app\" \"$CONSOLE_APP\"\n",
+            "    sudo chown -R \"$(id -un)\":staff \"$CONSOLE_APP\"\n",
+            "    xattr -dr com.apple.quarantine \"$CONSOLE_APP\" 2>/dev/null || true\n",
+            "    CFG_DIR=\"$HOME/Library/Application Support/io.kestrel.kestrel-desktop\"\n",
+            "    mkdir -p \"$CFG_DIR\"\n",
+            "    printf '{{\\n  \"server_url\": \"%s\"\\n}}\\n' '{}' > \"$CFG_DIR/desktop.json\"\n",
+            "    echo \"Installed /Applications/Kestrel Console.app (pre-configured for {})!\"\n",
+            "  else\n",
+            "    echo \"WARNING: Kestrel Console.app not found inside DMG; continuing with Host Agent install.\"\n",
+            "  fi\n",
+            "  hdiutil detach \"$TMP_MNT\" -quiet 2>/dev/null || true\n",
+            "else\n",
+            "  echo \"WARNING: Could not download or mount Kestrel-Console-macOS.dmg; continuing with Host Agent install.\"\n",
+            "fi\n",
+            "rm -rf \"$TMP_DMG\" \"$TMP_MNT\"\n",
+            "trap - EXIT\n",
+            "echo \"\"\n",
+            "echo \"[2/2] Installing Kestrel Host Agent boot service...\"\n"
+        ),
+        base_url, base_url, base_url
+    );
+    let agent_script = render_macos_install_script(base_url, "kestrel-agent-macos", ws_url, enroll_tok);
+    let agent_body = agent_script
+        .strip_prefix("#!/usr/bin/env bash\nset -euo pipefail\n")
+        .unwrap_or(&agent_script);
+    format!("{}{}", console_step, agent_body)
 }
 
 fn render_macos_install_script(
@@ -2549,6 +2605,16 @@ mod tests {
         assert!(script.contains("open -W -n \"$APP_DIR\" --args --check-permissions"));
         assert!(!script.contains("{{"));
         assert!(!script.contains("}}"));
+        let full_mac_script = render_macos_full_install_script(
+            "https://remote.example.com",
+            "wss://remote.example.com/ws/agent",
+            "ksl_testtoken123",
+        );
+        assert!(full_mac_script.contains("Kestrel-Console-macOS.dmg"));
+        assert!(full_mac_script.contains("io.kestrel.kestrel-desktop"));
+        assert!(full_mac_script.contains("Kestrel Local Signing"));
+        assert!(!full_mac_script.contains("{{"));
+        assert!(!full_mac_script.contains("}}"));
         let linux_script = render_linux_install_script(
             "https://remote.example.com",
             "kestrel-agent-linux",
@@ -2559,7 +2625,11 @@ mod tests {
         assert!(!linux_script.contains("{{"));
         #[cfg(unix)]
         {
-            for (tag, body) in [("mac", &script), ("linux", &linux_script)] {
+            for (tag, body) in [
+                ("mac", &script),
+                ("mac_full", &full_mac_script),
+                ("linux", &linux_script),
+            ] {
                 let tmp = std::env::temp_dir().join(format!(
                     "kestrel_{}_sh_{}.sh",
                     tag,

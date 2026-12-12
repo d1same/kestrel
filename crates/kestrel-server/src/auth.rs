@@ -1,23 +1,23 @@
+use crate::db::StoredAuthSession;
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
 use chrono::{DateTime, Duration, Utc};
 use dashmap::DashMap;
-use kestrel_crypto::constant_time_str_eq;
 use rand::Rng;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::sync::watch;
 
-const MAX_QR_CHALLENGES: usize = 256;
 const MAX_RATE_ENTRIES: usize = 4096;
 const MAX_AUTH_SESSIONS: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct AuthSession {
     pub session_id: String,
-    pub token: String,
+    pub token_hash: String,
     pub username: String,
     pub ephemeral: bool,
     pub ip: String,
@@ -40,17 +40,6 @@ pub struct AuthSessionView {
 }
 
 #[derive(Debug, Clone)]
-pub struct QrLoginChallenge {
-    pub challenge_id: String,
-    pub poll_secret: String,
-    pub ip: String,
-    pub user_agent: String,
-    pub expires_at: DateTime<Utc>,
-    pub approved_token: Option<String>,
-    pub approved_by: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 struct RateBucket {
     count: u32,
     window_start: DateTime<Utc>,
@@ -59,7 +48,6 @@ struct RateBucket {
 
 pub struct AuthManager {
     sessions: DashMap<String, AuthSession>,
-    qr_challenges: DashMap<String, QrLoginChallenge>,
     pending_totp: DashMap<String, (String, DateTime<Utc>)>,
     rate_limits: DashMap<String, RateBucket>,
     dummy_hash: String,
@@ -71,7 +59,6 @@ impl AuthManager {
             .unwrap_or_else(|_| "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
         Self {
             sessions: DashMap::new(),
-            qr_challenges: DashMap::new(),
             pending_totp: DashMap::new(),
             rate_limits: DashMap::new(),
             dummy_hash,
@@ -80,6 +67,10 @@ impl AuthManager {
 
     pub fn dummy_hash(&self) -> &str {
         &self.dummy_hash
+    }
+
+    pub fn hash_token(token: &str) -> String {
+        hex::encode(Sha256::digest(token.as_bytes()))
     }
 
     pub fn hash_password(password: &str) -> Result<String, String> {
@@ -105,7 +96,7 @@ impl AuthManager {
         hex::encode(buf)
     }
 
-    /// Sliding-window rate limiter keyed by bucket (e.g. `login:<ip>` or `qr:<ip>`).
+    /// Sliding-window rate limiter keyed by bucket (e.g. `login:<ip>`).
     /// Returns `true` if allowed, `false` if rate limit exceeded.
     pub fn check_rate_limit(&self, key: &str, max_hits: u32, window_secs: i64) -> bool {
         let now = Utc::now();
@@ -120,7 +111,6 @@ impl AuthManager {
             for k in stale {
                 self.rate_limits.remove(&k);
             }
-            // Still at capacity under unique-key flood: evict oldest 10% to keep RAM strictly bounded
             if self.rate_limits.len() >= MAX_RATE_ENTRIES {
                 let mut entries: Vec<(String, DateTime<Utc>)> = self
                     .rate_limits
@@ -167,15 +157,54 @@ impl AuthManager {
         }
     }
 
+    /// Restore persistent sessions loaded from SQLite on server startup so container updates/restarts
+    /// never force remembered devices to re-authenticate.
+    pub fn load_persisted_sessions(&self, stored: Vec<StoredAuthSession>) -> usize {
+        let now = Utc::now();
+        let mut loaded = 0usize;
+        for s in stored {
+            let Ok(created_at) = DateTime::parse_from_rfc3339(&s.created_at) else {
+                continue;
+            };
+            let Ok(expires_at) = DateTime::parse_from_rfc3339(&s.expires_at) else {
+                continue;
+            };
+            let expires_utc = expires_at.with_timezone(&Utc);
+            if expires_utc <= now {
+                continue;
+            }
+            let (revoked_tx, _) = watch::channel(false);
+            let hash = s.token_hash.clone();
+            self.sessions.insert(
+                hash.clone(),
+                AuthSession {
+                    session_id: s.session_id,
+                    token_hash: hash,
+                    username: s.username,
+                    ephemeral: false,
+                    ip: s.ip,
+                    user_agent: s.user_agent,
+                    created_at: created_at.with_timezone(&Utc),
+                    expires_at: expires_utc,
+                    revoked_tx: Arc::new(revoked_tx),
+                },
+            );
+            loaded += 1;
+        }
+        loaded
+    }
+
+    /// Create a new auth session and return `(raw_token, session)`.
+    /// Remembered (`!ephemeral`) sessions live for 90 days (persisted by SHA-256 hash in SQLite);
+    /// temporary (`ephemeral`) sessions live for 4 hours in RAM only.
     pub fn create_session(
         &self,
         username: &str,
         ephemeral: bool,
         ip: String,
         user_agent: String,
-    ) -> AuthSession {
+    ) -> (String, AuthSession) {
         let now = Utc::now();
-        // Prune expired sessions and cap active sessions to prevent unbounded RAM growth
         let expired: Vec<String> = self
             .sessions
             .iter()
@@ -200,17 +229,18 @@ impl AuthManager {
                 }
             }
         }
-        let token = Self::random_token(32);
+        let raw_token = Self::random_token(32);
+        let token_hash = Self::hash_token(&raw_token);
         let session_id = format!("sid_{}", Self::random_token(8));
         let ttl = if ephemeral {
-            Duration::minutes(30)
+            Duration::hours(4)
         } else {
-            Duration::hours(24)
+            Duration::days(90)
         };
         let (revoked_tx, _) = watch::channel(false);
         let session = AuthSession {
             session_id,
-            token: token.clone(),
+            token_hash: token_hash.clone(),
             username: username.to_string(),
             ephemeral,
             ip,
@@ -219,15 +249,16 @@ impl AuthManager {
             expires_at: now + ttl,
             revoked_tx: Arc::new(revoked_tx),
         };
-        self.sessions.insert(token, session.clone());
-        session
+        self.sessions.insert(token_hash, session.clone());
+        (raw_token, session)
     }
 
-    pub fn validate_token(&self, token: &str) -> Option<AuthSession> {
-        let entry = self.sessions.get(token)?;
+    pub fn validate_token(&self, raw_token: &str) -> Option<AuthSession> {
+        let token_hash = Self::hash_token(raw_token);
+        let entry = self.sessions.get(&token_hash)?;
         if entry.expires_at < Utc::now() {
             drop(entry);
-            if let Some((_, sess)) = self.sessions.remove(token) {
+            if let Some((_, sess)) = self.sessions.remove(&token_hash) {
                 let _ = sess.revoked_tx.send(true);
             }
             return None;
@@ -235,14 +266,16 @@ impl AuthManager {
         Some(entry.clone())
     }
 
-    pub fn revoke_token(&self, token: &str) {
-        if let Some((_, sess)) = self.sessions.remove(token) {
+    pub fn revoke_token(&self, raw_token: &str) {
+        let token_hash = Self::hash_token(raw_token);
+        if let Some((_, sess)) = self.sessions.remove(&token_hash) {
             let _ = sess.revoked_tx.send(true);
         }
     }
 
     pub fn list_sessions(&self, username: &str, current_token: Option<&str>) -> Vec<AuthSessionView> {
         let now = Utc::now();
+        let current_hash = current_token.map(Self::hash_token);
         let mut expired_keys = Vec::new();
         let mut views = Vec::new();
 
@@ -261,7 +294,10 @@ impl AuthManager {
                     user_agent: s.user_agent.clone(),
                     created_at: s.created_at.to_rfc3339(),
                     expires_at: s.expires_at.to_rfc3339(),
-                    is_current: current_token.map(|t| t == s.token).unwrap_or(false),
+                    is_current: current_hash
+                        .as_deref()
+                        .map(|h| h == s.token_hash)
+                        .unwrap_or(false),
                 });
             }
         }
@@ -284,8 +320,8 @@ impl AuthManager {
             .iter()
             .find(|e| e.value().username == username && e.value().session_id == session_id)
             .map(|e| e.key().clone());
-        if let Some(tok) = target {
-            if let Some((_, sess)) = self.sessions.remove(&tok) {
+        if let Some(hash) = target {
+            if let Some((_, sess)) = self.sessions.remove(&hash) {
                 let _ = sess.revoked_tx.send(true);
                 return true;
             }
@@ -294,12 +330,16 @@ impl AuthManager {
     }
 
     pub fn revoke_other_sessions(&self, username: &str, keep_token: Option<&str>) -> usize {
+        let keep_hash = keep_token.map(Self::hash_token);
         let keys: Vec<String> = self
             .sessions
             .iter()
             .filter(|e| {
                 e.value().username == username
-                    && keep_token.map(|t| t != e.value().token).unwrap_or(true)
+                    && keep_hash
+                        .as_deref()
+                        .map(|h| h != e.value().token_hash)
+                        .unwrap_or(true)
             })
             .map(|e| e.key().clone())
             .collect();
@@ -312,117 +352,58 @@ impl AuthManager {
         }
         count
     }
-
-    /// Create a bounded QR-Code login challenge for a public/untrusted computer.
-    pub fn create_qr_challenge(&self, ip: String, user_agent: String) -> Option<QrLoginChallenge> {
-        let now = Utc::now();
-        // Prune expired challenges first to prevent unbounded memory growth
-        let expired: Vec<String> = self
-            .qr_challenges
-            .iter()
-            .filter(|e| e.value().expires_at < now)
-            .map(|e| e.key().clone())
-            .collect();
-        for k in expired {
-            self.qr_challenges.remove(&k);
-        }
-        if self.qr_challenges.len() >= MAX_QR_CHALLENGES {
-            return None;
-        }
-        let challenge_id = format!("qr_{}", Self::random_token(12));
-        let poll_secret = Self::random_token(16);
-        let ch = QrLoginChallenge {
-            challenge_id: challenge_id.clone(),
-            poll_secret,
-            ip,
-            user_agent,
-            expires_at: now + Duration::minutes(3),
-            approved_token: None,
-            approved_by: None,
-        };
-        self.qr_challenges.insert(challenge_id, ch.clone());
-        Some(ch)
-    }
-
-    /// Approve a QR challenge from an already-authenticated trusted device (e.g. Android phone).
-    pub fn approve_qr_challenge(&self, challenge_id: &str, approver: &str) -> Result<(), String> {
-        let mut entry = self
-            .qr_challenges
-            .get_mut(challenge_id)
-            .ok_or_else(|| "QR challenge not found or expired".to_string())?;
-        if entry.expires_at < Utc::now() {
-            drop(entry);
-            self.qr_challenges.remove(challenge_id);
-            return Err("QR challenge expired".into());
-        }
-        if entry.approved_token.is_some() {
-            return Err("QR challenge already approved".into());
-        }
-        let ip = entry.ip.clone();
-        let ua = entry.user_agent.clone();
-        let ephemeral_sess = self.create_session(approver, true, ip, ua);
-        entry.approved_token = Some(ephemeral_sess.token);
-        entry.approved_by = Some(approver.to_string());
-        Ok(())
-    }
-
-    /// Poll a QR challenge from the public browser. Atomically consumes the token once delivered.
-    pub fn poll_qr_challenge(
-        &self,
-        challenge_id: &str,
-        poll_secret: &str,
-    ) -> Result<Option<(String, String)>, String> {
-        let mut entry = self
-            .qr_challenges
-            .get_mut(challenge_id)
-            .ok_or_else(|| "expired".to_string())?;
-        if !constant_time_str_eq(&entry.poll_secret, poll_secret) {
-            return Err("forbidden".into());
-        }
-        if entry.expires_at < Utc::now() {
-            drop(entry);
-            self.qr_challenges.remove(challenge_id);
-            return Err("expired".into());
-        }
-        if entry.approved_token.is_some() {
-            let tok = entry.approved_token.take();
-            let user = entry.approved_by.take();
-            drop(entry);
-            self.qr_challenges.remove(challenge_id);
-            if let (Some(t), Some(u)) = (tok, user) {
-                return Ok(Some((t, u)));
-            }
-            return Err("expired".into());
-        }
-        Ok(None)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Database;
 
     #[test]
-    fn qr_poll_consumes_token_atomically_once_and_revoke_signals_watchers() {
-        let mgr = AuthManager::new();
-        let ch = mgr
-            .create_qr_challenge("192.0.2.10".into(), "TestBrowser".into())
-            .expect("create qr");
-        mgr.approve_qr_challenge(&ch.challenge_id, "admin").expect("approve");
-        let first = mgr
-            .poll_qr_challenge(&ch.challenge_id, &ch.poll_secret)
-            .expect("first poll");
-        assert!(first.is_some());
-        let (tok, _) = first.unwrap();
-        // Second poll must fail (never hand out token twice)
-        assert!(mgr.poll_qr_challenge(&ch.challenge_id, &ch.poll_secret).is_err());
+    fn persistent_sessions_reload_across_restart_and_revoke_signals_watchers() {
+        let db_path = std::env::temp_dir().join(format!(
+            "kestrel_auth_persist_test_{}_{}.db",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let db = Database::open(&db_path).unwrap();
 
-        // Active session watcher is signaled immediately on revoke
-        let sess = mgr.validate_token(&tok).expect("valid token");
-        let rx = sess.revoked_tx.subscribe();
+        let mgr1 = AuthManager::new();
+        let (raw_tok, sess1) =
+            mgr1.create_session("admin", false, "192.0.2.10".into(), "TestBrowser".into());
+        db.save_auth_session(&StoredAuthSession {
+            token_hash: sess1.token_hash.clone(),
+            session_id: sess1.session_id.clone(),
+            username: sess1.username.clone(),
+            ip: sess1.ip.clone(),
+            user_agent: sess1.user_agent.clone(),
+            created_at: sess1.created_at.to_rfc3339(),
+            expires_at: sess1.expires_at.to_rfc3339(),
+        })
+        .unwrap();
+
+        // Simulate server restart: brand-new AuthManager reloads hashed session from SQLite
+        let mgr2 = AuthManager::new();
+        let reloaded = mgr2.load_persisted_sessions(db.load_valid_auth_sessions().unwrap());
+        assert_eq!(reloaded, 1);
+
+        let sess2 = mgr2.validate_token(&raw_tok).expect("reloaded token must validate");
+        let rx = sess2.revoked_tx.subscribe();
         assert!(!*rx.borrow());
-        assert!(mgr.revoke_session_by_id("admin", &sess.session_id));
+        assert!(mgr2.revoke_session_by_id("admin", &sess2.session_id));
         assert!(*rx.borrow());
-        assert!(mgr.validate_token(&tok).is_none());
+        assert!(mgr2.validate_token(&raw_tok).is_none());
+
+        // Trusted 2FA device token roundtrip + revoke
+        let trust_raw = AuthManager::random_token(32);
+        let trust_hash = AuthManager::hash_token(&trust_raw);
+        let exp = (Utc::now() + Duration::days(90)).to_rfc3339();
+        db.save_trusted_2fa(&trust_hash, "admin", "Workstation", &exp).unwrap();
+        assert!(db.has_valid_trusted_2fa(&trust_hash, "admin").unwrap());
+        assert!(!db.has_valid_trusted_2fa(&trust_hash, "other").unwrap());
+        assert_eq!(db.delete_trusted_2fa_for_user("admin").unwrap(), 1);
+        assert!(!db.has_valid_trusted_2fa(&trust_hash, "admin").unwrap());
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

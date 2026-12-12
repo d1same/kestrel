@@ -1,7 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import {
-  QrCode,
   ShieldCheck,
   KeyRound,
   Lock,
@@ -11,8 +10,6 @@ import {
   Check,
   Trash2,
   Globe,
-  Camera,
-  X,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { buildAgentWsUrl, copyText } from '../lib/clipboard';
@@ -35,11 +32,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onEnrollTokenRotated,
   onToast,
 }) => {
-  // QR Public-PC Approver
-  const [qrApproveInput, setQrApproveInput] = useState('');
-  const [qrApproveResult, setQrApproveResult] = useState<{ ok: boolean; text: string } | null>(null);
-  const [scannerOpen, setScannerOpen] = useState(false);
-
   // Change Password
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
@@ -69,33 +61,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   useEffect(() => {
     loadSessions();
   }, []);
-
-  const handleApproveQr = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!qrApproveInput.trim()) return;
-    try {
-      await api.approveQrChallenge(qrApproveInput.trim());
-      setQrApproveResult({
-        ok: true,
-        text: 'Approved. Public browser now has a RAM-only ephemeral session.',
-      });
-      setQrApproveInput('');
-      loadSessions();
-    } catch (err) {
-      setQrApproveResult({
-        ok: false,
-        text: err instanceof Error ? err.message : 'Approval failed',
-      });
-    }
-  };
-
-  const handleStartCameraScan = async () => {
-    if (!('BarcodeDetector' in window) || !navigator.mediaDevices?.getUserMedia) {
-      onToast('Camera QR scanner requires Chrome/Edge over HTTPS (e.g. your Pangolin/Tailscale URL). Paste the qr_ code below instead.');
-      return;
-    }
-    setScannerOpen(true);
-  };
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -239,52 +204,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             {copiedEnroll ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
             {copiedEnroll ? 'Copied' : 'Copy Command'}
           </button>
-        </div>
-
-        {/* Public-PC QR Login Approver */}
-        <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <QrCode className="w-4 h-4 text-[var(--k-text-muted)]" />
-              <h2 className="text-sm font-semibold">Approve Public-PC QR Login</h2>
-            </div>
-            <button
-              type="button"
-              onClick={handleStartCameraScan}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-[11px] font-medium"
-            >
-              <Camera className="w-3 h-3" />
-              Scan QR
-            </button>
-          </div>
-          <p className="text-xs text-[var(--k-text-muted)]">
-            Approve a RAM-only login on an untrusted computer without typing your password there.
-          </p>
-          <form onSubmit={handleApproveQr} className="flex gap-2">
-            <input
-              value={qrApproveInput}
-              onChange={(e) => setQrApproveInput(e.target.value)}
-              placeholder="qr_... or kestrel-qr:qr_..."
-              className="flex-1 px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-xs focus:outline-none focus:border-[var(--k-text-muted)]"
-            />
-            <button
-              type="submit"
-              className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs shrink-0"
-            >
-              Approve
-            </button>
-          </form>
-          {qrApproveResult && (
-            <div
-              className={`p-2.5 rounded-lg border text-xs ${
-                qrApproveResult.ok
-                  ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-500'
-                  : 'bg-red-500/10 border-red-500/25 text-red-400'
-              }`}
-            >
-              {qrApproveResult.text}
-            </div>
-          )}
         </div>
 
         {/* TOTP 2FA */}
@@ -445,14 +364,19 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 try {
                   const res = await api.revokeAllOtherSessions();
                   loadSessions();
-                  onToast(`Revoked ${res.revoked_count} other session(s)`);
+                  const trusted = res.revoked_trusted_devices ?? 0;
+                  onToast(
+                    trusted > 0
+                      ? `Revoked ${res.revoked_count} other session(s) & ${trusted} trusted 2FA device(s)`
+                      : `Revoked ${res.revoked_count} other session(s) & trusted 2FA devices`
+                  );
                 } catch (err) {
                   onToast(err instanceof Error ? err.message : 'Failed to revoke sessions');
                 }
               }}
               className="text-[11px] text-red-400 hover:text-red-300 font-medium"
             >
-              Revoke All Others
+              Revoke All Others &amp; Trusted 2FA
             </button>
           </div>
           <div className="space-y-1.5 max-h-48 overflow-y-auto">
@@ -500,129 +424,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             ))}
           </div>
         </div>
-      </div>
-
-      {scannerOpen && (
-        <QrCameraScannerModal
-          onDetected={async (val) => {
-            setScannerOpen(false);
-            setQrApproveInput(val);
-            try {
-              await api.approveQrChallenge(val);
-              setQrApproveResult({ ok: true, text: 'QR scanned & approved cleanly.' });
-              loadSessions();
-            } catch (err) {
-              setQrApproveResult({
-                ok: false,
-                text: err instanceof Error ? err.message : 'Approval failed',
-              });
-            }
-          }}
-          onClose={() => setScannerOpen(false)}
-        />
-      )}
-    </div>
-  );
-};
-
-const QrCameraScannerModal: React.FC<{
-  onDetected: (val: string) => void;
-  onClose: () => void;
-}> = ({ onDetected, onClose }) => {
-  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
-  const [camErr, setCamErr] = useState<string | null>(null);
-  const onDetectedRef = useRef(onDetected);
-  onDetectedRef.current = onDetected;
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-
-  useEffect(() => {
-    if (!videoEl) return;
-    let stream: MediaStream | null = null;
-    let timer: number | null = null;
-    let active = true;
-    let busy = false;
-
-    navigator.mediaDevices
-      .getUserMedia({ video: { facingMode: 'environment' } })
-      .then((s) => {
-        if (!active) {
-          s.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        stream = s;
-        videoEl.srcObject = s;
-        videoEl.play().catch(() => {});
-
-        const DetectorCtor = (window as unknown as {
-          BarcodeDetector?: new (opts: { formats: string[] }) => {
-            detect: (img: HTMLVideoElement) => Promise<Array<{ rawValue: string }>>;
-          };
-        }).BarcodeDetector;
-        if (DetectorCtor) {
-          const detector = new DetectorCtor({ formats: ['qr_code'] });
-          timer = window.setInterval(async () => {
-            if (!active || busy) return;
-            busy = true;
-            try {
-              const codes = await detector.detect(videoEl);
-              if (active && codes.length > 0 && codes[0].rawValue) {
-                active = false;
-                if (timer) {
-                  clearInterval(timer);
-                  timer = null;
-                }
-                stream?.getTracks().forEach((t) => t.stop());
-                onDetectedRef.current(codes[0].rawValue);
-              }
-            } catch {
-              // ignore transient frame decode errors
-            } finally {
-              busy = false;
-            }
-          }, 400);
-        }
-      })
-      .catch((e) => setCamErr(e instanceof Error ? e.message : 'Camera permission denied'));
-
-    return () => {
-      active = false;
-      if (timer) clearInterval(timer);
-      stream?.getTracks().forEach((t) => t.stop());
-    };
-  }, [videoEl]);
-
-  return (
-    <div
-      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        className="w-full max-w-sm bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-4 space-y-3"
-      >
-        <div className="flex items-center justify-between">
-          <span className="text-sm font-semibold">Scan Public-PC Login QR</span>
-          <button onClick={onClose} aria-label="Close scanner" className="p-1">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-        {camErr ? (
-          <div className="p-3 rounded-lg bg-red-500/10 text-xs text-red-400">{camErr}</div>
-        ) : (
-          <video ref={setVideoEl} playsInline muted className="w-full rounded-lg bg-black aspect-square object-cover" />
-        )}
       </div>
     </div>
   );

@@ -28,6 +28,8 @@ jobs:
             choco install innosetup -y --no-progress
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
+          & $iscc packaging\windows\kestrel-full-setup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $iscc packaging\windows\kestrel-console-setup.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $iscc packaging\windows\kestrel-agent-setup.iss
@@ -47,7 +49,7 @@ jobs:
           try {
             $st = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Select-Object -Last 1 -ExpandProperty FullName
             if (-not $st) { throw "signtool.exe not found" }
-            foreach ($f in @("target\release\kestrel-desktop.exe","target\release\kestrel-agent.exe","target\release\kestrel-quicksupport.exe","dist-installers\Kestrel-Console-Setup.exe","dist-installers\Kestrel-HostAgent-Setup.exe")) {
+            foreach ($f in @("target\release\kestrel-desktop.exe","target\release\kestrel-agent.exe","target\release\kestrel-quicksupport.exe","dist-installers\Kestrel-Full-Setup.exe","dist-installers\Kestrel-Console-Setup.exe","dist-installers\Kestrel-HostAgent-Setup.exe")) {
               & $st sign /fd SHA256 /f $pfx /p $env:CERT_PASS /tr http://timestamp.digicert.com /td SHA256 $f
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
@@ -58,6 +60,7 @@ jobs:
         with:
           name: kestrel-windows-x64
           path: |
+            dist-installers/Kestrel-Full-Setup.exe
             dist-installers/Kestrel-Console-Setup.exe
             dist-installers/Kestrel-HostAgent-Setup.exe
             target/release/kestrel-desktop.exe
