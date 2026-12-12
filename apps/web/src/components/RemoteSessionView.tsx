@@ -164,8 +164,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     new Map()
   );
 
-  const [status, setStatus] = useState<'connecting' | 'connected' | 'error'>('connecting');
+  const [status, setStatus] = useState<'connecting' | 'connected' | 'reconnecting' | 'error'>('connecting');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [reconnectAttempt, setReconnectAttempt] = useState<number>(0);
+  const [reconnectInSec, setReconnectInSec] = useState<number>(0);
+  const [reconnectNonce, setReconnectNonce] = useState<number>(0);
   const [grantedCaps, setGrantedCaps] = useState<Capabilities>(device.capabilities);
   const [monitors, setMonitors] = useState<MonitorInfo[]>(device.telemetry?.monitors || []);
   const [monitorIdx, setMonitorIdx] = useState<number>(initialMonitor);
@@ -178,7 +181,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
   const [isLosslessFrame, setIsLosslessFrame] = useState<boolean>(false);
   const [activeCodecLabel, setActiveCodecLabel] = useState<string>('4:4:4');
-  const [pixelMode, setPixelMode] = useState<'fit' | 'pan' | 'scroll'>('fit');
+  const [pixelMode, setPixelMode] = useState<'fit' | 'fill' | 'pan' | 'scroll'>(() => {
+    try {
+      const saved = localStorage.getItem('kestrel_pixel_mode');
+      if (saved === 'fit' || saved === 'fill' || saved === 'pan' || saved === 'scroll') return saved;
+    } catch {
+      // ignore
+    }
+    return 'fit';
+  });
   const [matchLocalRes, setMatchLocalRes] = useState<boolean>(false);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(false);
   const [viewOnly, setViewOnly] = useState<boolean>(false);
@@ -259,31 +270,82 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const pendingMouseRef = useRef<{ x: number; y: number } | null>(null);
   const lastMouseSendRef = useRef<number>(0);
   const mouseTimerRef = useRef<number | null>(null);
+  const manualExitRef = useRef<boolean>(false);
+  const hasConnectedOnceRef = useRef<boolean>(false);
+  const reconnectAttemptRef = useRef<number>(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const countdownTimerRef = useRef<number | null>(null);
+  const streamPrefsRef = useRef<{
+    monitorIdx: number;
+    quality: QualityKey;
+    audioEnabled: boolean;
+    matchLocalRes: boolean;
+    pixelMode: 'fit' | 'fill' | 'pan' | 'scroll';
+  }>({
+    monitorIdx: initialMonitor,
+    quality: 'smooth',
+    audioEnabled: false,
+    matchLocalRes: false,
+    pixelMode,
+  });
 
-  // Track live viewport dimensions cleanly for exact aspect-ratio Fit & 1:1 Auto-Pan math
+  useEffect(() => {
+    streamPrefsRef.current = { monitorIdx, quality, audioEnabled, matchLocalRes, pixelMode };
+    try {
+      localStorage.setItem('kestrel_pixel_mode', pixelMode);
+    } catch {
+      // ignore
+    }
+  }, [monitorIdx, quality, audioEnabled, matchLocalRes, pixelMode]);
+
+  const clearReconnectTimers = () => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+  };
+
+  const triggerReconnectNow = () => {
+    clearReconnectTimers();
+    setStatus('connecting');
+    setErrorMsg(null);
+    setReconnectInSec(0);
+    setReconnectNonce((n) => n + 1);
+  };
+
+  // Track live viewport dimensions edge-to-edge (0px dead margins — HUD pill floats cleanly over top)
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || backgroundOnly) return;
     const update = () => {
-      const padX = 12;
-      const padY = hudCollapsed ? 16 : 60;
       setViewportSize({
-        w: Math.max(240, el.clientWidth - padX),
-        h: Math.max(180, el.clientHeight - padY),
+        w: Math.max(240, el.clientWidth),
+        h: Math.max(180, el.clientHeight),
       });
     };
     update();
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [backgroundOnly, hudCollapsed, drawerOpen]);
+  }, [backgroundOnly, drawerOpen]);
 
-  // Compute exact display CSS dimensions for Fit (scale up or down cleanly) vs true 1:1 DPI-aware native pixels
+  // Compute exact display CSS dimensions for edge-to-edge Fit, zero-bar Fill, or 1:1 native pixels
   const displayDims = (() => {
     const fw = Math.max(16, frameSize.w);
     const fh = Math.max(16, frameSize.h);
     const vw = Math.max(240, viewportSize.w);
     const vh = Math.max(180, viewportSize.h);
+    if (pixelMode === 'fill') {
+      return {
+        w: Math.floor(vw),
+        h: Math.floor(vh),
+        overflows: false,
+      };
+    }
     if (pixelMode === 'fit') {
       const s = Math.min(vw / fw, vh / fh);
       return {
@@ -419,27 +481,80 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         }
       : baseCaps;
 
+    let cancelled = false;
+    const isPermanentDisconnect = (reason: string) =>
+      /rejected|denied|invalid pairing|pairing code|unauthorized|401|forbidden|403|revoked|fingerprint|signature|user_disconnect|component_unmount|switch_to_desktop/i.test(
+        reason
+      );
+
+    const scheduleReconnect = (rawReason: string) => {
+      if (cancelled || manualExitRef.current) return;
+      clearReconnectTimers();
+      if (isPermanentDisconnect(rawReason)) {
+        setStatus('error');
+        setErrorMsg(rawReason);
+        return;
+      }
+      const nextAttempt = reconnectAttemptRef.current + 1;
+      if (nextAttempt > 60) {
+        setStatus('error');
+        setErrorMsg(`${rawReason} (host did not come back online after 60 attempts)`);
+        return;
+      }
+      reconnectAttemptRef.current = nextAttempt;
+      const delaySec = Math.min(5, nextAttempt + 1);
+      const friendly =
+        /host agent disconnected/i.test(rawReason)
+          ? 'Host disconnected (rebooting or updating?)'
+          : rawReason;
+      setStatus('reconnecting');
+      setErrorMsg(friendly);
+      setReconnectAttempt(nextAttempt);
+      setReconnectInSec(delaySec);
+      let remaining = delaySec;
+      countdownTimerRef.current = window.setInterval(() => {
+        remaining = Math.max(0, remaining - 1);
+        setReconnectInSec(remaining);
+      }, 1000);
+      reconnectTimerRef.current = window.setTimeout(() => {
+        clearReconnectTimers();
+        if (!cancelled && !manualExitRef.current) {
+          setStatus('connecting');
+          setReconnectNonce((n) => n + 1);
+        }
+      }, delaySec * 1000);
+    };
+
     const sess = new E2eeRemoteSession(
       device,
       username,
       {
         onAccepted: ({ grantedCaps: caps, monitors: mons }) => {
+          if (cancelled) return;
+          clearReconnectTimers();
+          reconnectAttemptRef.current = 0;
+          hasConnectedOnceRef.current = true;
+          setReconnectAttempt(0);
+          setReconnectInSec(0);
+          setErrorMsg(null);
           setGrantedCaps(caps);
           if (mons.length > 0) setMonitors(mons);
           setStatus('connected');
+          const prefs = streamPrefsRef.current;
           if (!backgroundOnly && caps.view_screen) {
-            const preset = QUALITY_PRESETS[quality];
+            const preset = QUALITY_PRESETS[prefs.quality];
+            const isScaledFit = prefs.pixelMode === 'fit' || prefs.pixelMode === 'fill';
             sess.sendPayload(ChannelId.Control, {
               kind: 'stream_config',
-              monitor_id: initialMonitor,
+              monitor_id: prefs.monitorIdx,
               fps: preset.fps,
               quality: preset.quality,
               scale: preset.scale,
               paused: false,
               lossless_sharpen: preset.lossless_sharpen,
-              native_res: preset.native_res || pixelMode !== 'fit',
+              native_res: preset.native_res || !isScaledFit,
               prefer_hw_h264: preset.prefer_hw_h264 && isWebCodecsH264Supported(),
-              audio_enabled: false,
+              audio_enabled: prefs.audioEnabled && caps.audio,
             });
           }
           if (caps.file_transfer) {
@@ -451,6 +566,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           }
         },
         onLatency: (ms) => {
+          if (cancelled) return;
           setLatencyMs(ms);
           const nextHist = [...latencyHistoryRef.current.slice(-29), ms];
           latencyHistoryRef.current = nextHist;
@@ -459,14 +575,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             setLatencyHistory(nextHist);
           }
         },
-        onPayload: (_channel, payload) => handleIncomingPayload(payload),
+        onPayload: (_channel, payload) => {
+          if (!cancelled) handleIncomingPayload(payload);
+        },
         onClosed: (reason) => {
-          setStatus('error');
-          setErrorMsg(`Session ended: ${reason}`);
+          scheduleReconnect(reason || 'host agent disconnected');
         },
         onError: (msg) => {
-          setStatus('error');
-          setErrorMsg(msg);
+          scheduleReconnect(msg || 'connection lost');
         },
       },
       pairingCode,
@@ -476,6 +592,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     sess.connect();
 
     return () => {
+      cancelled = true;
+      clearReconnectTimers();
       if (shellOpenedRef.current) {
         sess.sendPayload(ChannelId.Shell, { kind: 'shell_close', shell_id: shellIdRef.current });
       }
@@ -485,7 +603,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       audioPlayer.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [device.device_id]);
+  }, [device.device_id, reconnectNonce]);
 
   // Auto-fetch deep hardware & serial report when Info tab is opened
   const fetchDiagnostics = () => {
@@ -875,7 +993,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     nextQual: QualityKey,
     nextAudio: boolean = audioEnabled,
     nextMatchLocal: boolean = matchLocalRes,
-    nextPixelMode: 'fit' | 'pan' | 'scroll' = pixelMode
+    nextPixelMode: 'fit' | 'fill' | 'pan' | 'scroll' = pixelMode
   ) => {
     setMonitorIdx(nextMon);
     setQuality(nextQual);
@@ -886,9 +1004,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
     const preset = QUALITY_PRESETS[nextQual];
     let effectiveScale: number = preset.scale;
+    const isScaledFit = nextPixelMode === 'fit' || nextPixelMode === 'fill';
     // In 1:1 Pan or 1:1 Scroll mode, always stream true native remote pixels!
-    let effectiveNative: boolean = preset.native_res || nextPixelMode !== 'fit';
-    if (nextMatchLocal && nextPixelMode === 'fit' && nextMon !== 999) {
+    let effectiveNative: boolean = preset.native_res || !isScaledFit;
+    if (nextMatchLocal && isScaledFit && nextMon !== 999) {
       const mon = monitors[nextMon];
       const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
       const localPhysicalW = Math.round(viewportSize.w * dpr);
@@ -1356,6 +1475,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const handleDisconnect = () => {
+    manualExitRef.current = true;
+    clearReconnectTimers();
     if (lockOnDisconnect && grantedCaps.input_control) {
       sessionRef.current?.sendPayload(ChannelId.Control, {
         kind: 'special_action',
@@ -1468,6 +1589,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             {onSwitchToDesktop && (
               <button
                 onClick={() => {
+                  manualExitRef.current = true;
+                  clearReconnectTimers();
                   sessionRef.current?.close('switch_to_desktop');
                   onSwitchToDesktop();
                 }}
@@ -1500,8 +1623,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </button>
         </div>
       ) : (
-      <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center">
-        <div className="flex items-center gap-1.5 px-2 py-1.5 rounded-2xl bg-[#131822]/95 backdrop-blur-md border border-[#1F2937] shadow-2xl">
+      <div className="absolute top-1.5 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center">
+        <div className="flex items-center gap-1.5 px-2 py-1 rounded-2xl bg-[#131822]/90 backdrop-blur-md border border-[#1F2937] shadow-2xl">
           {/* Device Pill -> Opens Display, Quality & Live Stats Popover */}
           <button
             onClick={() => setHudMenu((m) => (m === 'display' ? 'none' : 'display'))}
@@ -1797,7 +1920,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   </option>
                 ))}
               </select>
-              <div className="grid grid-cols-3 p-0.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-[11px]">
+              <div className="grid grid-cols-4 p-0.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-[11px]">
                 <button
                   onClick={() => {
                     setPixelMode('fit');
@@ -1806,9 +1929,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   className={`py-1 rounded-md font-medium transition ${
                     pixelMode === 'fit' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
                   }`}
-                  title="Scale cleanly up or down to fit your screen"
+                  title="Edge-to-edge fit keeping original aspect ratio"
                 >
                   Fit
+                </button>
+                <button
+                  onClick={() => {
+                    setPixelMode('fill');
+                    applyStreamSettings(monitorIdx, quality, audioEnabled, matchLocalRes, 'fill');
+                  }}
+                  className={`py-1 rounded-md font-medium transition ${
+                    pixelMode === 'fill' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Fill 100% of window width & height with zero black bars"
+                >
+                  Fill
                 </button>
                 <button
                   onClick={() => {
@@ -1832,10 +1967,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   }`}
                   title="Full 1:1 native pixels with manual scrollbars"
                 >
-                  1:1 Scroll
+                  1:1
                 </button>
               </div>
-              {pixelMode === 'fit' && (
+              {(pixelMode === 'fit' || pixelMode === 'fill') && (
                 <button
                   type="button"
                   onClick={() => applyStreamSettings(monitorIdx, quality, audioEnabled, !matchLocalRes)}
@@ -2006,14 +2141,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         <div
           ref={viewportRef}
           onMouseMove={handleViewportMouseMove}
-          className={`flex-1 flex bg-[#06080D] relative p-1.5 ${hudCollapsed ? 'pt-3' : 'pt-14'} ${
+          className={`flex-1 flex bg-[#06080D] relative p-0 ${
             displayDims.overflows
               ? 'items-start justify-start overflow-auto'
               : 'items-center justify-center overflow-hidden'
           }`}
         >
-          {status === 'connecting' && (
-            <div className="text-center space-y-3">
+          {status === 'connecting' && !hasConnectedOnceRef.current && (
+            <div className="text-center space-y-3 z-20">
               <div className="w-10 h-10 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin mx-auto" />
               <div className="text-sm font-medium text-white">
                 Negotiating X25519 + Ed25519 E2EE Handshake...
@@ -2024,20 +2159,71 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             </div>
           )}
 
+          {(status === 'reconnecting' || (status === 'connecting' && hasConnectedOnceRef.current)) && (
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#06080D]/75 backdrop-blur-[2px] p-4">
+              <div className="max-w-md w-full p-6 rounded-2xl bg-[#131822]/95 border border-cyan-500/30 text-center space-y-3 shadow-2xl">
+                <div className="w-8 h-8 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin mx-auto" />
+                <div className="text-sm font-semibold text-white">
+                  {status === 'connecting'
+                    ? `Reconnecting to ${device.name}…`
+                    : `Waiting for ${device.name} to come back online…`}
+                </div>
+                <div className="text-xs text-slate-400 space-y-1">
+                  <div>{errorMsg || 'Connection interrupted'}</div>
+                  <div className="font-mono text-cyan-300">
+                    {status === 'connecting'
+                      ? `Attempt ${Math.max(1, reconnectAttempt)}/60 — connecting…`
+                      : `Retrying in ${reconnectInSec}s • Attempt ${reconnectAttempt}/60`}
+                  </div>
+                </div>
+                <div className="flex items-center justify-center gap-2 pt-1">
+                  <button
+                    onClick={triggerReconnectNow}
+                    className="px-4 py-2 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-[#0B0E14] text-xs font-semibold transition"
+                  >
+                    Reconnect Now
+                  </button>
+                  <button
+                    onClick={handleDisconnect}
+                    className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-medium transition"
+                  >
+                    Return to Dashboard
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {status === 'error' && (
-            <div className="max-w-md p-6 rounded-2xl bg-[#131822] border border-red-500/30 text-center space-y-3">
+            <div className="max-w-md p-6 rounded-2xl bg-[#131822] border border-red-500/30 text-center space-y-3 z-20">
               <div className="text-red-400 font-semibold">{errorMsg || 'Connection closed'}</div>
-              <button
-                onClick={onExit}
-                className="px-4 py-2 rounded-xl bg-cyan-400 text-[#0B0E14] text-xs font-semibold"
-              >
-                Return to Fleet Dashboard
-              </button>
+              <div className="flex items-center justify-center gap-2 pt-1">
+                <button
+                  onClick={() => {
+                    reconnectAttemptRef.current = 0;
+                    setReconnectAttempt(0);
+                    triggerReconnectNow();
+                  }}
+                  className="px-4 py-2 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-[#0B0E14] text-xs font-semibold transition"
+                >
+                  Try Again
+                </button>
+                <button
+                  onClick={handleDisconnect}
+                  className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-medium transition"
+                >
+                  Return to Fleet Dashboard
+                </button>
+              </div>
             </div>
           )}
 
           <div
-            className={`relative shrink-0 ${status === 'connected' ? 'block' : 'hidden'}`}
+            className={`relative shrink-0 ${
+              status === 'connected' || (hasConnectedOnceRef.current && status !== 'error')
+                ? 'block'
+                : 'hidden'
+            }`}
             style={{ width: `${displayDims.w}px`, height: `${displayDims.h}px` }}
           >
             <canvas
@@ -2054,9 +2240,13 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               onKeyDown={(e) => handleCanvasKey(e, true)}
               onKeyUp={(e) => handleCanvasKey(e, false)}
               style={{ width: `${displayDims.w}px`, height: `${displayDims.h}px` }}
-              className={`rounded-lg border border-[#1F2937] shadow-2xl focus:outline-none focus:ring-1 focus:ring-zinc-400/50 ${
+              className={`block border-0 rounded-none focus:outline-none ${
                 laserMode ? 'cursor-crosshair' : ''
-              } ${status === 'connected' ? 'block' : 'hidden'}`}
+              } ${
+                status === 'connected' || (hasConnectedOnceRef.current && status !== 'error')
+                  ? 'block'
+                  : 'hidden'
+              }`}
             />
             {laserDot && (
               <div
@@ -2074,7 +2264,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             className={
               backgroundOnly
                 ? 'flex-1 w-full max-w-5xl mx-auto bg-[#0D1119] border-x border-[#1F2937] flex flex-col z-20 select-text'
-                : 'w-80 max-w-[90vw] bg-[#131822] border-l border-[#1F2937] flex flex-col pt-14 z-20'
+                : 'w-80 max-w-[90vw] bg-[#131822] border-l border-[#1F2937] flex flex-col pt-2 z-20'
             }
           >
             {backgroundOnly && status === 'connecting' && (
@@ -2083,15 +2273,41 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 Establishing encrypted background channel (no screen capture)…
               </div>
             )}
+            {backgroundOnly && status === 'reconnecting' && (
+              <div className="px-4 py-2 bg-cyan-500/10 border-b border-cyan-500/20 text-xs text-cyan-200 flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2">
+                  <div className="w-3 h-3 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
+                  {errorMsg || 'Host disconnected'} — retrying in {reconnectInSec}s ({reconnectAttempt}/60)
+                </span>
+                <button
+                  onClick={triggerReconnectNow}
+                  className="px-2.5 py-1 rounded bg-cyan-400 text-[#0B0E14] text-[11px] font-semibold"
+                >
+                  Reconnect Now
+                </button>
+              </div>
+            )}
             {backgroundOnly && status === 'error' && (
               <div className="px-4 py-2 bg-red-500/10 border-b border-red-500/20 text-xs text-red-300 flex items-center justify-between gap-2">
                 <span>{errorMsg || 'Background session closed'}</span>
-                <button
-                  onClick={onExit}
-                  className="px-2.5 py-1 rounded bg-red-600 text-white text-[11px] font-medium"
-                >
-                  Back to Devices
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => {
+                      reconnectAttemptRef.current = 0;
+                      setReconnectAttempt(0);
+                      triggerReconnectNow();
+                    }}
+                    className="px-2.5 py-1 rounded bg-cyan-400 text-[#0B0E14] text-[11px] font-semibold"
+                  >
+                    Retry
+                  </button>
+                  <button
+                    onClick={handleDisconnect}
+                    className="px-2.5 py-1 rounded bg-red-600 text-white text-[11px] font-medium"
+                  >
+                    Back to Devices
+                  </button>
+                </div>
               </div>
             )}
             <div className="grid grid-cols-5 gap-1 p-2 border-b border-zinc-800">

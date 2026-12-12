@@ -373,8 +373,8 @@ fn main() -> anyhow::Result<()> {
     let window = WindowBuilder::new()
         .with_title("Kestrel Console")
         .with_window_icon(window_icon.clone())
-        .with_inner_size(LogicalSize::new(1360.0, 860.0))
-        .with_min_inner_size(LogicalSize::new(900.0, 600.0))
+        .with_inner_size(LogicalSize::new(1366.0, 768.0))
+        .with_min_inner_size(LogicalSize::new(900.0, 560.0))
         .build(&event_loop)?;
     let main_window_id = window.id();
 
