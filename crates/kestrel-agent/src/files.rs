@@ -78,12 +78,13 @@ impl FileManager {
     fn resolve_path(raw_path: &str, confined: bool) -> Result<PathBuf> {
         if confined {
             let root = Self::confined_root();
-            let candidate = if raw_path.trim().is_empty() || raw_path == "~" {
-                root.clone()
-            } else {
-                let p = PathBuf::from(raw_path);
-                if p.is_absolute() { p } else { root.join(p) }
-            };
+            let candidate =
+                if raw_path.trim().is_empty() || raw_path == "~" || raw_path == "~/Desktop" {
+                    root.clone()
+                } else {
+                    let p = PathBuf::from(raw_path);
+                    if p.is_absolute() { p } else { root.join(p) }
+                };
             let canon = std::fs::canonicalize(&candidate)?;
             if !canon.starts_with(&root) {
                 anyhow::bail!("access outside confined transfer folder denied (requires shell permission)");
@@ -92,6 +93,11 @@ impl FileManager {
                 anyhow::bail!("symlinks are blocked in confined transfer mode");
             }
             Ok(canon)
+        } else if raw_path == "~/Desktop" {
+            let desktop = directories::UserDirs::new()
+                .and_then(|u| u.desktop_dir().map(|d| d.to_path_buf()))
+                .filter(|d| d.exists());
+            Ok(desktop.unwrap_or_else(Self::default_root))
         } else if raw_path.trim().is_empty() || raw_path == "~" {
             Ok(Self::default_root())
         } else {

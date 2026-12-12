@@ -169,10 +169,27 @@ export const api = {
       body: JSON.stringify(policies),
     }),
   listDevices: () => req<DeviceSummary[]>('/api/devices'),
-  updateDeviceMeta: (deviceId: string, notes: string, tags: string[]) =>
-    req<{ notes: string; tags: string[] }>(`/api/devices/${encodeURIComponent(deviceId)}/meta`, {
+  updateDeviceMeta: (
+    deviceId: string,
+    meta: {
+      notes: string;
+      tags: string[];
+      pinned?: boolean;
+      auto_curtain?: boolean;
+      auto_block_input?: boolean;
+      auto_lock_on_disconnect?: boolean;
+    }
+  ) =>
+    req<{
+      notes: string;
+      tags: string[];
+      pinned: boolean;
+      auto_curtain: boolean;
+      auto_block_input: boolean;
+      auto_lock_on_disconnect: boolean;
+    }>(`/api/devices/${encodeURIComponent(deviceId)}/meta`, {
       method: 'PUT',
-      body: JSON.stringify({ notes, tags }),
+      body: JSON.stringify(meta),
     }),
   deleteDevice: (deviceId: string) =>
     req<{ ok: boolean }>(`/api/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' }),

@@ -96,6 +96,10 @@ export interface DeviceSummary {
   pairing_code_active: boolean;
   notes?: string;
   tags?: string[];
+  pinned?: boolean;
+  auto_curtain?: boolean;
+  auto_block_input?: boolean;
+  auto_lock_on_disconnect?: boolean;
 }
 
 export interface FullDiagnosticsReport {

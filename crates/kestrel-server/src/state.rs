@@ -70,6 +70,16 @@ pub struct AppState {
     pub sha256_cache: DashMap<std::path::PathBuf, (u64, std::time::SystemTime, String)>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StoredDeviceMeta {
+    pub notes: String,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub auto_curtain: bool,
+    pub auto_block_input: bool,
+    pub auto_lock_on_disconnect: bool,
+}
+
 pub fn is_private_lan_ip(raw: &str) -> bool {
     let Ok(ip) = raw.trim().parse::<std::net::IpAddr>() else {
         return false;
@@ -95,7 +105,7 @@ impl AppState {
 
         if let Ok(stored) = self.db.list_devices() {
             for d in stored {
-                let (notes, tags) = meta_map.get(&d.device_id).cloned().unwrap_or_default();
+                let meta = meta_map.get(&d.device_id).cloned().unwrap_or_default();
                 by_id.insert(
                     d.device_id.clone(),
                     DeviceSummary {
@@ -113,8 +123,12 @@ impl AppState {
                         last_seen: d.last_seen,
                         telemetry: None,
                         pairing_code_active: false,
-                        notes,
-                        tags,
+                        notes: meta.notes,
+                        tags: meta.tags,
+                        pinned: meta.pinned,
+                        auto_curtain: meta.auto_curtain,
+                        auto_block_input: meta.auto_block_input,
+                        auto_lock_on_disconnect: meta.auto_lock_on_disconnect,
                     },
                 );
             }
@@ -128,7 +142,7 @@ impl AppState {
                 "Pangolin WSS Relay".to_string()
             };
 
-            let (notes, tags) = meta_map.get(&a.device_id).cloned().unwrap_or_default();
+            let meta = meta_map.get(&a.device_id).cloned().unwrap_or_default();
             by_id.insert(
                 a.device_id.clone(),
                 DeviceSummary {
@@ -146,18 +160,27 @@ impl AppState {
                     last_seen: chrono::Utc::now().to_rfc3339(),
                     telemetry: a.telemetry.clone(),
                     pairing_code_active: a.pairing_code.is_some(),
-                    notes,
-                    tags,
+                    notes: meta.notes,
+                    tags: meta.tags,
+                    pinned: meta.pinned,
+                    auto_curtain: meta.auto_curtain,
+                    auto_block_input: meta.auto_block_input,
+                    auto_lock_on_disconnect: meta.auto_lock_on_disconnect,
                 },
             );
         }
 
         let mut list: Vec<DeviceSummary> = by_id.into_values().collect();
-        list.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
+        list.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.online.cmp(&a.online))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         list
     }
 
-    pub fn load_all_device_meta(&self) -> std::collections::HashMap<String, (String, Vec<String>)> {
+    pub fn load_all_device_meta(&self) -> std::collections::HashMap<String, StoredDeviceMeta> {
         let mut map = std::collections::HashMap::new();
         if let Ok(rows) = self.db.list_settings_with_prefix("device_meta:") {
             for (k, raw) in rows {
@@ -177,7 +200,30 @@ impl AppState {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        map.insert(dev_id.to_string(), (notes, tags));
+                        let pinned = v.get("pinned").and_then(|b| b.as_bool()).unwrap_or(false);
+                        let auto_curtain = v
+                            .get("auto_curtain")
+                            .and_then(|b| b.as_bool())
+                            .unwrap_or(false);
+                        let auto_block_input = v
+                            .get("auto_block_input")
+                            .and_then(|b| b.as_bool())
+                            .unwrap_or(false);
+                        let auto_lock_on_disconnect = v
+                            .get("auto_lock_on_disconnect")
+                            .and_then(|b| b.as_bool())
+                            .unwrap_or(false);
+                        map.insert(
+                            dev_id.to_string(),
+                            StoredDeviceMeta {
+                                notes,
+                                tags,
+                                pinned,
+                                auto_curtain,
+                                auto_block_input,
+                                auto_lock_on_disconnect,
+                            },
+                        );
                     }
                 }
             }

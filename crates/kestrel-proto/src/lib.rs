@@ -175,6 +175,14 @@ pub struct DeviceSummary {
     pub notes: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub auto_curtain: bool,
+    #[serde(default)]
+    pub auto_block_input: bool,
+    #[serde(default)]
+    pub auto_lock_on_disconnect: bool,
 }
 
 /// Messages sent over the signaling WebSocket between Agent <-> Server <-> Controller.

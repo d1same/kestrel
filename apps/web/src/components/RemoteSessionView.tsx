@@ -49,8 +49,16 @@ import {
   Hand,
   Laptop,
   ScrollText,
+  Minus,
+  ArrowLeftRight,
 } from 'lucide-react';
 import { E2eeRemoteSession } from '../lib/session';
+import { api } from '../lib/api';
+import {
+  loadDevicePrefs,
+  loadGlobalPrivacyDefaults,
+  saveDevicePrefs,
+} from '../lib/devicePrefs';
 import { MobileFoldDeck, StickyModifiers } from './MobileFoldDeck';
 import {
   MobileKeyboardBar,
@@ -79,12 +87,15 @@ import {
 interface RemoteSessionViewProps {
   device: DeviceSummary;
   username: string;
+  allDevices?: DeviceSummary[];
   initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat';
   initialMonitor?: number;
   pairingCode?: string;
   backgroundOnly?: boolean;
   defaultCapabilities?: Capabilities;
   onSwitchToDesktop?: () => void;
+  onSwitchDevice?: (device: DeviceSummary) => void;
+  onDeviceMetaUpdated?: (deviceId: string, patch: Partial<DeviceSummary>) => void;
   onExit: () => void;
 }
 
@@ -150,14 +161,22 @@ type QualityKey = keyof typeof QUALITY_PRESETS;
 export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   device,
   username,
+  allDevices = [],
   initialTab,
-  initialMonitor = 0,
+  initialMonitor,
   pairingCode,
   backgroundOnly = false,
   defaultCapabilities,
   onSwitchToDesktop,
+  onSwitchDevice,
+  onDeviceMetaUpdated,
   onExit,
 }) => {
+  const savedDevicePrefs = loadDevicePrefs(device.device_id);
+  const globalPrivacyDefaults = loadGlobalPrivacyDefaults();
+  const isDesktopConsole =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { __KESTREL_DESKTOP__?: boolean }).__KESTREL_DESKTOP__);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef<E2eeRemoteSession | null>(null);
@@ -181,8 +200,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [reconnectNonce, setReconnectNonce] = useState<number>(0);
   const [grantedCaps, setGrantedCaps] = useState<Capabilities>(device.capabilities);
   const [monitors, setMonitors] = useState<MonitorInfo[]>(device.telemetry?.monitors || []);
-  const [monitorIdx, setMonitorIdx] = useState<number>(initialMonitor);
-  const [quality, setQuality] = useState<QualityKey>('smooth');
+  const [monitorIdx, setMonitorIdx] = useState<number>(
+    initialMonitor !== undefined ? initialMonitor : (savedDevicePrefs.monitorIdx ?? 0)
+  );
+  const [quality, setQuality] = useState<QualityKey>(savedDevicePrefs.quality ?? 'smooth');
   const [fps, setFps] = useState<number>(0);
   const [bitrateKbps, setBitrateKbps] = useState<number>(0);
   const [latencyMs, setLatencyMs] = useState<number>(device.latency_ms ?? 12);
@@ -192,6 +213,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [isLosslessFrame, setIsLosslessFrame] = useState<boolean>(false);
   const [activeCodecLabel, setActiveCodecLabel] = useState<string>('4:4:4');
   const [pixelMode, setPixelMode] = useState<'fit' | 'fill' | 'pan' | 'scroll'>(() => {
+    if (savedDevicePrefs.pixelMode) return savedDevicePrefs.pixelMode;
     try {
       const saved = localStorage.getItem('kestrel_pixel_mode');
       if (saved === 'fit' || saved === 'fill' || saved === 'pan' || saved === 'scroll') return saved;
@@ -201,11 +223,18 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     return 'fit';
   });
   const [matchLocalRes, setMatchLocalRes] = useState<boolean>(false);
-  const [audioEnabled, setAudioEnabled] = useState<boolean>(false);
+  const [audioEnabled, setAudioEnabled] = useState<boolean>(Boolean(savedDevicePrefs.audioEnabled));
   const [viewOnly, setViewOnly] = useState<boolean>(false);
   const [curtain, setCurtain] = useState<boolean>(false);
   const [blockRemoteInput, setBlockRemoteInput] = useState<boolean>(false);
-  const [lockOnDisconnect, setLockOnDisconnect] = useState<boolean>(false);
+  const [lockOnDisconnect, setLockOnDisconnect] = useState<boolean>(
+    Boolean(device.auto_lock_on_disconnect || globalPrivacyDefaults.autoLockOnDisconnect)
+  );
+  const [grabSystemKeys, setGrabSystemKeys] = useState<boolean>(
+    Boolean(savedDevicePrefs.grabSystemKeys)
+  );
+  const [canvasFileDragActive, setCanvasFileDragActive] = useState<boolean>(false);
+  const [savingPrivacyDefault, setSavingPrivacyDefault] = useState<boolean>(false);
   const [hudCollapsed, setHudCollapsed] = useState<boolean>(false);
   const [hudMenu, setHudMenu] = useState<'none' | 'display' | 'more'>('none');
   const [dismissPermBanner, setDismissPermBanner] = useState<boolean>(false);
@@ -487,10 +516,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     matchLocalRes: boolean;
     pixelMode: 'fit' | 'fill' | 'pan' | 'scroll';
   }>({
-    monitorIdx: initialMonitor,
-    quality: 'smooth',
-    audioEnabled: false,
-    matchLocalRes: false,
+    monitorIdx,
+    quality,
+    audioEnabled,
+    matchLocalRes,
     pixelMode,
   });
 
@@ -595,6 +624,32 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }, 1000);
     return () => clearInterval(t);
   }, []);
+
+  // Grab System Keys (Alt+Tab, Win, Win+E, Win+D) in fullscreen via Keyboard Lock API (Chrome / Edge / Console WebView2)
+  useEffect(() => {
+    const kb = (
+      navigator as unknown as {
+        keyboard?: { lock?: (keys: string[]) => Promise<void>; unlock?: () => void };
+      }
+    ).keyboard;
+    if (!kb?.lock) return;
+    if (grabSystemKeys && status === 'connected' && !backgroundOnly) {
+      kb.lock(['AltLeft', 'AltRight', 'Tab', 'MetaLeft', 'MetaRight', 'Escape']).catch(() => {});
+    } else {
+      try {
+        kb.unlock?.();
+      } catch {
+        // ignore
+      }
+    }
+    return () => {
+      try {
+        kb.unlock?.();
+      } catch {
+        // ignore
+      }
+    };
+  }, [grabSystemKeys, isFullscreen, status, backgroundOnly]);
 
   // Multi-monitor hotkeys (Ctrl+Alt+1..4) & Hide/Show HUD hotkey (Ctrl+Shift+H)
   useEffect(() => {
@@ -765,6 +820,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           if (!backgroundOnly && caps.view_screen) {
             const preset = QUALITY_PRESETS[prefs.quality];
             const isScaledFit = prefs.pixelMode === 'fit' || prefs.pixelMode === 'fill';
+            if (prefs.audioEnabled && caps.audio) {
+              audioPlayerRef.current?.enable();
+            }
             sess.sendPayload(ChannelId.Control, {
               kind: 'stream_config',
               monitor_id: prefs.monitorIdx,
@@ -777,6 +835,27 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               prefer_hw_h264: preset.prefer_hw_h264 && isWebCodecsH264Supported(),
               audio_enabled: prefs.audioEnabled && caps.audio,
             });
+            // Auto-Privacy: immediately blank physical screens and/or block local input if enabled per-PC or globally
+            const gp = loadGlobalPrivacyDefaults();
+            const wantCurtain = Boolean(device.auto_curtain || gp.autoCurtain);
+            const wantBlock = Boolean(device.auto_block_input || gp.autoBlockInput);
+            if (caps.privacy_curtain && wantCurtain) {
+              sess.sendPayload(ChannelId.Control, { kind: 'privacy_curtain', enabled: true });
+              setCurtain(true);
+            }
+            if (caps.privacy_curtain && wantBlock) {
+              sess.sendPayload(ChannelId.Control, { kind: 'block_remote_input', enabled: true });
+              setBlockRemoteInput(true);
+            }
+            if (caps.privacy_curtain && (wantCurtain || wantBlock)) {
+              flashFeedback(
+                wantCurtain && wantBlock
+                  ? 'Auto-Privacy ON — remote screen blanked & local input locked'
+                  : wantCurtain
+                    ? 'Auto-Privacy ON — remote monitors blanked'
+                    : 'Auto-Privacy ON — local mouse & keyboard locked'
+              );
+            }
           }
           if (caps.file_transfer) {
             sess.sendPayload(ChannelId.Files, {
@@ -1220,6 +1299,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     setQuality(nextQual);
     setAudioEnabled(nextAudio);
     setMatchLocalRes(nextMatchLocal);
+    saveDevicePrefs(device.device_id, {
+      monitorIdx: nextMon,
+      quality: nextQual,
+      audioEnabled: nextAudio,
+      pixelMode: nextPixelMode,
+    });
     if (nextAudio) {
       audioPlayerRef.current?.enable();
     }
@@ -1424,48 +1509,68 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     });
   };
 
-  const handleFileUpload = async (fileList: FileList | null) => {
+  const handleFileUpload = async (fileList: FileList | null, destDirOverride?: string) => {
     if (!fileList || fileList.length === 0 || !sessionRef.current) return;
-    const file = fileList[0];
-    const buf = new Uint8Array(await file.arrayBuffer());
-    const transferId = `up_${Date.now()}`;
-    const digest = blake3Hex(buf);
-    setFileStatus(`Encrypting & uploading ${file.name}...`);
-    sessionRef.current.sendPayload(ChannelId.Files, {
-      kind: 'file_upload_start',
-      transfer_id: transferId,
-      dest_dir: currentPathRef.current,
-      filename: file.name,
-      total_size: buf.length,
-    });
+    const filesToSend = Array.from(fileList);
+    const destDir = destDirOverride ?? currentPathRef.current;
+    const isCanvasDrop = Boolean(destDirOverride);
+    let sentCount = 0;
 
-    const chunkSize = 160 * 1024;
-    for (let off = 0; off < buf.length || (buf.length === 0 && off === 0); off += chunkSize) {
-      const sess: E2eeRemoteSession | null = sessionRef.current;
-      if (!sess) break;
-      // Pace chunks against WebSocket backpressure so large uploads never freeze the UI or drop the WS
-      while (sess.bufferedAmount > 1_500_000 && sessionRef.current === sess) {
-        await new Promise((r) => window.setTimeout(r, 25));
+    for (const file of filesToSend) {
+      const sessStart = sessionRef.current;
+      if (!sessStart) break;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const transferId = `up_${Date.now()}_${sentCount}`;
+      const digest = blake3Hex(buf);
+      setFileStatus(`Encrypting & uploading ${file.name}...`);
+      if (isCanvasDrop) {
+        flashFeedback(`Sending ${file.name} to remote Desktop…`);
       }
-      if (sessionRef.current !== sess) break;
-      const slice = buf.subarray(off, Math.min(buf.length, off + chunkSize));
-      const isLast = off + chunkSize >= buf.length;
-      sess.sendPayload(ChannelId.Files, {
-        kind: 'file_chunk',
+      sessStart.sendPayload(ChannelId.Files, {
+        kind: 'file_upload_start',
         transfer_id: transferId,
+        dest_dir: destDir,
         filename: file.name,
-        offset: off,
         total_size: buf.length,
-        data_b64: toBase64(slice),
-        blake3_hex: isLast ? digest : null,
-        is_last: isLast,
       });
-      if (buf.length > chunkSize && !isLast) {
-        const pct = Math.min(99, Math.round(((off + slice.length) / buf.length) * 100));
-        setFileStatus(`Uploading ${file.name} (${pct}%)...`);
-        await new Promise((r) => window.setTimeout(r, 0));
+
+      const chunkSize = 160 * 1024;
+      for (let off = 0; off < buf.length || (buf.length === 0 && off === 0); off += chunkSize) {
+        const sess: E2eeRemoteSession | null = sessionRef.current;
+        if (!sess) break;
+        // Pace chunks against WebSocket backpressure so large uploads never freeze the UI or drop the WS
+        while (sess.bufferedAmount > 1_500_000 && sessionRef.current === sess) {
+          await new Promise((r) => window.setTimeout(r, 25));
+        }
+        if (sessionRef.current !== sess) break;
+        const slice = buf.subarray(off, Math.min(buf.length, off + chunkSize));
+        const isLast = off + chunkSize >= buf.length;
+        sess.sendPayload(ChannelId.Files, {
+          kind: 'file_chunk',
+          transfer_id: transferId,
+          filename: file.name,
+          offset: off,
+          total_size: buf.length,
+          data_b64: toBase64(slice),
+          blake3_hex: isLast ? digest : null,
+          is_last: isLast,
+        });
+        if (buf.length > chunkSize && !isLast) {
+          const pct = Math.min(99, Math.round(((off + slice.length) / buf.length) * 100));
+          setFileStatus(`Uploading ${file.name} (${pct}%)...`);
+          await new Promise((r) => window.setTimeout(r, 0));
+        }
+        if (buf.length === 0) break;
       }
-      if (buf.length === 0) break;
+      sentCount += 1;
+    }
+
+    if (isCanvasDrop && sentCount > 0) {
+      flashFeedback(
+        sentCount === 1
+          ? `Sent ${filesToSend[0].name} to remote Desktop`
+          : `Sent ${sentCount} files to remote Desktop`
+      );
     }
   };
 
@@ -1483,6 +1588,70 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const handlePushClipboard = () => void syncLocalClipboardToRemote(true);
+
+  const minimizeDesktopWindow = () => {
+    const win = window as unknown as {
+      __KESTREL_DESKTOP__?: boolean;
+      ipc?: { postMessage: (msg: string) => void };
+    };
+    if (win.__KESTREL_DESKTOP__ && win.ipc) {
+      win.ipc.postMessage('minimize_window');
+    } else if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+  };
+
+  const toggleGrabSystemKeys = () => {
+    setGrabSystemKeys((prev) => {
+      const next = !prev;
+      saveDevicePrefs(device.device_id, { grabSystemKeys: next });
+      const hasApi = Boolean(
+        (navigator as unknown as { keyboard?: { lock?: unknown } }).keyboard?.lock
+      );
+      if (next && !hasApi) {
+        flashFeedback('System key grab requires Kestrel Console or Chrome/Edge in Fullscreen');
+      } else {
+        flashFeedback(
+          next
+            ? 'System keys (Alt+Tab / Win) routed to remote PC in Fullscreen'
+            : 'System keys returned to local PC'
+        );
+      }
+      return next;
+    });
+  };
+
+  const savePrivacyAsDeviceDefault = async () => {
+    setSavingPrivacyDefault(true);
+    try {
+      await api.updateDeviceMeta(device.device_id, {
+        notes: device.notes || '',
+        tags: device.tags || [],
+        pinned: Boolean(device.pinned),
+        auto_curtain: curtain,
+        auto_block_input: blockRemoteInput,
+        auto_lock_on_disconnect: lockOnDisconnect,
+      });
+      onDeviceMetaUpdated?.(device.device_id, {
+        auto_curtain: curtain,
+        auto_block_input: blockRemoteInput,
+        auto_lock_on_disconnect: lockOnDisconnect,
+      });
+      flashFeedback(
+        curtain || blockRemoteInput || lockOnDisconnect
+          ? `Saved Always-Private defaults for ${device.name}`
+          : `Cleared Always-Private defaults for ${device.name}`
+      );
+    } catch {
+      flashFeedback('Unable to save privacy defaults');
+    } finally {
+      setSavingPrivacyDefault(false);
+    }
+  };
+
+  const otherOnlineDevices = allDevices.filter(
+    (d) => d.online && d.device_id !== device.device_id
+  );
 
   const toggleFullscreen = async () => {
     const win = window as unknown as {
@@ -2367,6 +2536,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           <div className="h-4 w-px bg-[#1F2937] shrink-0 hidden sm:block" />
 
           {/* Core Controls */}
+          {(isDesktopConsole || isFullscreen) && (
+            <button
+              onClick={minimizeDesktopWindow}
+              className="hidden sm:inline-flex p-1.5 rounded-lg border shrink-0 bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white transition"
+              title={
+                isDesktopConsole
+                  ? 'Minimize to Taskbar (Ctrl+Alt+M) — stays Fullscreen when restored'
+                  : 'Return to Local Desktop'
+              }
+              aria-label="Minimize window"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+          )}
+
           <button
             onClick={toggleFullscreen}
             className={`hidden sm:inline-flex p-1.5 rounded-lg border shrink-0 transition ${
@@ -2792,6 +2976,38 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 </span>
               </button>
             </div>
+
+            {/* Quick Switch Computer (1-click jump to another online PC without returning to Dashboard) */}
+            {otherOnlineDevices.length > 0 && onSwitchDevice && (
+              <div className="space-y-1.5 pt-2 border-t border-[#1F2937]">
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                  <ArrowLeftRight className="w-3 h-3 text-cyan-400" />
+                  <span>Switch Computer</span>
+                </div>
+                <div className="space-y-1 max-h-28 overflow-y-auto">
+                  {otherOnlineDevices.map((d) => (
+                    <button
+                      key={d.device_id}
+                      type="button"
+                      onClick={() => {
+                        setHudMenu('none');
+                        manualExitRef.current = true;
+                        clearReconnectTimers();
+                        sessionRef.current?.close('switch_device');
+                        onSwitchDevice(d);
+                      }}
+                      className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-200 transition"
+                    >
+                      <span className="inline-flex items-center gap-1.5 truncate">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                        <span className="truncate">{d.name}</span>
+                      </span>
+                      <span className="text-[10px] text-slate-500 capitalize shrink-0">{d.os}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -2841,7 +3057,33 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               </span>
             </button>
 
+            <button
+              type="button"
+              disabled={savingPrivacyDefault}
+              onClick={() => void savePrivacyAsDeviceDefault()}
+              className="w-full px-2.5 py-1.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/25 flex items-center justify-center gap-1.5 text-[11px] font-medium text-amber-200 transition disabled:opacity-50"
+              title="Automatically apply these Privacy settings every time you connect to this PC"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+              {savingPrivacyDefault ? 'Saving…' : 'Always Use These Privacy Settings'}
+            </button>
+
             <div className="h-px bg-[#1F2937] my-1" />
+
+            <button
+              type="button"
+              onClick={toggleGrabSystemKeys}
+              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+              title="Send Alt+Tab, Win, Win+E, Win+D straight to remote PC in Fullscreen"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Command className={`w-3.5 h-3.5 ${grabSystemKeys ? 'text-cyan-400' : 'text-slate-400'}`} />
+                Grab Alt+Tab / Win Keys
+              </span>
+              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${grabSystemKeys ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-500'}`}>
+                {grabSystemKeys ? 'ON' : 'OFF'}
+              </span>
+            </button>
 
             <button
               onClick={() => {
@@ -2949,12 +3191,41 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         <div
           ref={viewportRef}
           onMouseMove={handleViewportMouseMove}
+          onDragOver={(e) => {
+            if (!grantedCaps.file_transfer || status !== 'connected') return;
+            if (Array.from(e.dataTransfer.types).includes('Files')) {
+              e.preventDefault();
+              setCanvasFileDragActive(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget === e.target) setCanvasFileDragActive(false);
+          }}
+          onDrop={(e) => {
+            if (!grantedCaps.file_transfer || status !== 'connected') return;
+            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+              e.preventDefault();
+              setCanvasFileDragActive(false);
+              void handleFileUpload(e.dataTransfer.files, '~/Desktop');
+            }
+          }}
           className={`flex-1 flex bg-[#06080D] relative p-0 ${
             displayDims.overflows
               ? 'items-start justify-start overflow-auto'
               : 'items-center justify-center overflow-hidden'
           }`}
         >
+          {canvasFileDragActive && (
+            <div className="pointer-events-none absolute inset-4 z-30 rounded-2xl border-2 border-dashed border-cyan-400 bg-[#0B0E14]/85 backdrop-blur-sm flex flex-col items-center justify-center gap-2 text-center shadow-2xl">
+              <Upload className="w-8 h-8 text-cyan-400" />
+              <div className="text-sm font-semibold text-white">
+                Drop files to send to {device.name}&apos;s Desktop
+              </div>
+              <div className="text-xs text-slate-400">
+                Encrypted end-to-end (BLAKE3 verified)
+              </div>
+            </div>
+          )}
           {status === 'connecting' && !hasConnectedOnceRef.current && (
             <div className="text-center space-y-3 z-20">
               <div className="w-10 h-10 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin mx-auto" />
@@ -3669,6 +3940,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               {[
                 ['Ctrl + Shift + H', 'Hide / show top toolbar'],
                 ['F11', 'Toggle fullscreen'],
+                ['Ctrl + Alt + M', 'Minimize Console (stays fullscreen when restored)'],
                 ['Ctrl + Alt + 1..4', 'Switch remote monitor'],
                 ['Ctrl + Shift + L', 'Switch server (Desktop Console)'],
                 ['Spread Monitors', 'Open each remote display on its own monitor'],

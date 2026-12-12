@@ -29,8 +29,15 @@ import {
   Cpu,
   Pencil,
   KeyRound,
+  Star,
+  ShieldCheck,
 } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
+import {
+  GlobalPrivacyDefaults,
+  loadGlobalPrivacyDefaults,
+  saveGlobalPrivacyDefaults,
+} from '../lib/devicePrefs';
 import { buildAgentWsUrl, buildPublicBaseUrl, copyText } from '../lib/clipboard';
 import {
   AuditLogEntry,
@@ -100,6 +107,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
     device: DeviceSummary;
     notes: string;
     tagsText: string;
+    pinned: boolean;
+    autoCurtain: boolean;
+    autoBlockInput: boolean;
+    autoLockOnDisconnect: boolean;
+  } | null>(null);
+  const [globalPrivacy, setGlobalPrivacy] = useState<GlobalPrivacyDefaults>(() =>
+    loadGlobalPrivacyDefaults()
+  );
+  const [wakingDevice, setWakingDevice] = useState<{
+    deviceId: string;
+    name: string;
+    startedAt: number;
   } | null>(null);
 
   const popoutConsumedRef = useRef<boolean>(false);
@@ -174,6 +193,28 @@ export const Dashboard: React.FC<DashboardProps> = ({
     return () => clearInterval(t);
   }, []);
 
+  // Wake & Auto-Connect polling loop (polls every 2.5s for up to 90s, connects the instant target comes online)
+  useEffect(() => {
+    if (!wakingDevice) return;
+    const target = devices.find((d) => d.device_id === wakingDevice.deviceId);
+    if (target?.online) {
+      setWakingDevice(null);
+      showToast(`${target.name} is awake — connecting…`);
+      startConnect(target);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (Date.now() - wakingDevice.startedAt > 90_000) {
+        setWakingDevice(null);
+        showToast(`${wakingDevice.name} did not come online within 90s`);
+        return;
+      }
+      void refreshDevices(false);
+    }, 2500);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wakingDevice, devices]);
+
   useEffect(() => {
     if (nav === 'quick_support') {
       api.listSupportLinks().then(setSupportLinks).catch(() => {});
@@ -185,7 +226,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   }, [nav]);
 
   const filteredDevices = useMemo(() => {
-    return devices.filter((d) => {
+    const list = devices.filter((d) => {
       if (osFilter === 'online' && !d.online) return false;
       if (osFilter !== 'all' && osFilter !== 'online' && d.os !== osFilter) return false;
       if (search.trim()) {
@@ -193,10 +234,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
         return (
           d.name.toLowerCase().includes(q) ||
           d.device_id.toLowerCase().includes(q) ||
-          d.os_version.toLowerCase().includes(q)
+          d.os_version.toLowerCase().includes(q) ||
+          (d.tags || []).some((t) => t.toLowerCase().includes(q))
         );
       }
       return true;
+    });
+    return [...list].sort((a, b) => {
+      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+      if (pinDiff !== 0) return pinDiff;
+      const onlineDiff = Number(b.online) - Number(a.online);
+      if (onlineDiff !== 0) return onlineDiff;
+      return a.name.localeCompare(b.name);
     });
   }, [devices, osFilter, search]);
 
@@ -242,19 +291,64 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
   };
 
-  const handleWol = async (device: DeviceSummary) => {
+  const handleWol = async (device: DeviceSummary, autoConnect = false) => {
     const mac =
       device.telemetry?.mac_addresses?.[0] ||
       window.prompt('Enter MAC address (e.g. AA:BB:CC:DD:EE:FF):');
     if (!mac) return;
     try {
       const res = await api.wakeDevice(device.device_id, mac);
-      showToast(
-        `Wake-on-LAN sent for ${device.name} (local=${res.local_broadcast_sent}, relays=${res.relays_notified})`
-      );
+      if (autoConnect) {
+        setWakingDevice({
+          deviceId: device.device_id,
+          name: device.name,
+          startedAt: Date.now(),
+        });
+        showToast(`Waking ${device.name}… will auto-connect as soon as it boots online`);
+      } else {
+        showToast(
+          `Wake-on-LAN sent for ${device.name} (local=${res.local_broadcast_sent}, relays=${res.relays_notified})`
+        );
+      }
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'Wake-on-LAN failed');
     }
+  };
+
+  const handleTogglePin = async (d: DeviceSummary) => {
+    const nextPinned = !d.pinned;
+    setDevices((prev) =>
+      prev.map((item) => (item.device_id === d.device_id ? { ...item, pinned: nextPinned } : item))
+    );
+    try {
+      await api.updateDeviceMeta(d.device_id, {
+        notes: d.notes || '',
+        tags: d.tags || [],
+        pinned: nextPinned,
+        auto_curtain: Boolean(d.auto_curtain),
+        auto_block_input: Boolean(d.auto_block_input),
+        auto_lock_on_disconnect: Boolean(d.auto_lock_on_disconnect),
+      });
+      showToast(nextPinned ? `Pinned ${d.name} to top` : `Unpinned ${d.name}`);
+    } catch {
+      await refreshDevices(false);
+    }
+  };
+
+  const toggleGlobalAlwaysPrivate = () => {
+    const nextOn = !globalPrivacy.autoCurtain;
+    const next: GlobalPrivacyDefaults = {
+      autoCurtain: nextOn,
+      autoBlockInput: nextOn,
+      autoLockOnDisconnect: nextOn,
+    };
+    setGlobalPrivacy(next);
+    saveGlobalPrivacyDefaults(next);
+    showToast(
+      nextOn
+        ? 'Always Private ON — all connections blank remote screens, block local input & lock on exit'
+        : 'Global Always Private OFF (per-PC privacy defaults still apply)'
+    );
   };
 
   const handleRevokeDevice = async (device: DeviceSummary) => {
@@ -440,7 +534,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 ref={searchInputRef}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search devices..."
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && search.trim()) {
+                    const firstOnline = filteredDevices.find((d) => d.online);
+                    if (firstOnline) {
+                      e.preventDefault();
+                      startConnect(firstOnline);
+                    }
+                  }
+                }}
+                placeholder="Search devices (Enter to connect)..."
                 className="w-full pl-8 pr-14 py-1.5 rounded-lg bg-[var(--k-surface)] border border-[var(--k-border)] text-xs text-[var(--k-text)] placeholder:text-[var(--k-text-subtle)] focus:outline-none focus:border-[var(--k-text-muted)]"
               />
               <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-mono text-[var(--k-text-subtle)] px-1.5 py-0.5 rounded bg-[var(--k-bg)] border border-[var(--k-border)]">
@@ -506,13 +609,28 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     {onlineCount} online
                   </span>
                 </div>
-                <button
-                  onClick={() => refreshDevices(true)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-                  Refresh
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={toggleGlobalAlwaysPrivate}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition ${
+                      globalPrivacy.autoCurtain
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-400'
+                        : 'bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border-[var(--k-border)] text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
+                    }`}
+                    title="When ON, every connection automatically blanks remote monitors, blocks local mouse/keyboard, and locks on disconnect"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Always Private: {globalPrivacy.autoCurtain ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    onClick={() => refreshDevices(true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                </div>
               </div>
 
               {filteredDevices.length === 0 ? (
@@ -584,6 +702,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 Temporary
                               </span>
                             )}
+                            {(d.auto_curtain || d.auto_block_input || globalPrivacy.autoCurtain) && (
+                              <span
+                                title="Auto-Privacy enabled: remote monitors stay blanked on connect"
+                                className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-400 inline-flex items-center gap-0.5 shrink-0"
+                              >
+                                <MonitorOff className="w-2.5 h-2.5" />
+                                Private
+                              </span>
+                            )}
                             {d.online &&
                               d.os === 'macos' &&
                               (d.telemetry?.input_ready === false ||
@@ -598,17 +725,33 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 </span>
                               )}
                           </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              onClick={() => void handleTogglePin(d)}
+                              aria-label={d.pinned ? `Unpin ${d.name}` : `Pin ${d.name}`}
+                              title={d.pinned ? 'Unpin favorite' : 'Pin favorite to top'}
+                              className={`p-1 rounded hover:bg-[var(--k-surface-2)] ${
+                                d.pinned
+                                  ? 'text-amber-400'
+                                  : 'text-[var(--k-text-subtle)] hover:text-[var(--k-text)]'
+                              }`}
+                            >
+                              <Star className={`w-3.5 h-3.5 ${d.pinned ? 'fill-amber-400' : ''}`} />
+                            </button>
                             <button
                               onClick={() =>
                                 setEditingMeta({
                                   device: d,
                                   notes: d.notes || '',
                                   tagsText: (d.tags || []).join(', '),
+                                  pinned: Boolean(d.pinned),
+                                  autoCurtain: Boolean(d.auto_curtain),
+                                  autoBlockInput: Boolean(d.auto_block_input),
+                                  autoLockOnDisconnect: Boolean(d.auto_lock_on_disconnect),
                                 })
                               }
-                              aria-label={`Edit notes for ${d.name}`}
-                              title="Notes & Tags"
+                              aria-label={`Edit settings and privacy for ${d.name}`}
+                              title="Notes, Tags & Auto-Privacy"
                               className="p-1 rounded text-[var(--k-text-subtle)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
                             >
                               <Pencil className="w-3.5 h-3.5" />
@@ -718,14 +861,37 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 Files
                               </button>
                             </>
+                          ) : wakingDevice?.deviceId === d.device_id ? (
+                            <div className="col-span-4 flex items-center gap-1.5">
+                              <div className="flex-1 py-1.5 px-2.5 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 text-xs font-medium flex items-center justify-center gap-1.5">
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                Waking &amp; auto-connecting…
+                              </div>
+                              <button
+                                onClick={() => setWakingDevice(null)}
+                                className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+                              >
+                                Cancel
+                              </button>
+                            </div>
                           ) : (
-                            <button
-                              onClick={() => handleWol(d)}
-                              className="col-span-4 py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1.5"
-                            >
-                              <Power className="w-3.5 h-3.5" />
-                              Send Wake-on-LAN
-                            </button>
+                            <>
+                              <button
+                                onClick={() => void handleWol(d, true)}
+                                className="col-span-3 py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] text-xs font-medium flex items-center justify-center gap-1.5 transition"
+                                title="Send Wake-on-LAN and automatically connect as soon as this PC comes online"
+                              >
+                                <Power className="w-3.5 h-3.5" />
+                                Wake &amp; Connect
+                              </button>
+                              <button
+                                onClick={() => void handleWol(d, false)}
+                                className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center"
+                                title="Send Wake-on-LAN packet only"
+                              >
+                                Wake
+                              </button>
+                            </>
                           )}
                         </div>
                       </div>
@@ -985,7 +1151,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             aria-modal="true"
             className="w-full max-w-md bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-5 space-y-3.5"
           >
-            <h2 className="text-sm font-semibold">Notes & Tags — {editingMeta.device.name}</h2>
+            <h2 className="text-sm font-semibold">Settings &amp; Privacy — {editingMeta.device.name}</h2>
             <div>
               <label className="block text-xs text-[var(--k-text-muted)] mb-1">
                 Tags (comma-separated)
@@ -994,19 +1160,67 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 type="text"
                 value={editingMeta.tagsText}
                 onChange={(e) => setEditingMeta({ ...editingMeta, tagsText: e.target.value })}
-                placeholder="Studio, Family, Editing, Linux"
+                placeholder="Home, Work, Studio, Linux"
                 className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
               />
             </div>
             <div>
               <label className="block text-xs text-[var(--k-text-muted)] mb-1">Support Notes</label>
               <textarea
-                rows={3}
+                rows={2}
                 value={editingMeta.notes}
                 onChange={(e) => setEditingMeta({ ...editingMeta, notes: e.target.value })}
                 placeholder="e.g. Purchase date, GPU model, warranty or BitLocker hint..."
                 className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs resize-none"
               />
+            </div>
+            <div className="p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] space-y-2">
+              <div className="text-xs font-semibold flex items-center gap-1.5 text-amber-400">
+                <MonitorOff className="w-3.5 h-3.5" />
+                Auto-Privacy Defaults (synced to server)
+              </div>
+              <label className="flex items-start gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editingMeta.autoCurtain}
+                  onChange={(e) =>
+                    setEditingMeta({ ...editingMeta, autoCurtain: e.target.checked })
+                  }
+                  className="mt-0.5 accent-amber-500"
+                />
+                <span>
+                  <strong className="text-[var(--k-text)]">Always blank remote screens on connect</strong>
+                  <span className="block text-[11px] text-[var(--k-text-muted)]">
+                    Keeps physical monitors dark while you work remotely (fail-safe restores on disconnect).
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editingMeta.autoBlockInput}
+                  onChange={(e) =>
+                    setEditingMeta({ ...editingMeta, autoBlockInput: e.target.checked })
+                  }
+                  className="mt-0.5 accent-amber-500"
+                />
+                <span>
+                  <strong className="text-[var(--k-text)]">Always block local mouse &amp; keyboard</strong>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editingMeta.autoLockOnDisconnect}
+                  onChange={(e) =>
+                    setEditingMeta({ ...editingMeta, autoLockOnDisconnect: e.target.checked })
+                  }
+                  className="mt-0.5 accent-amber-500"
+                />
+                <span>
+                  <strong className="text-[var(--k-text)]">Always lock remote PC on disconnect</strong>
+                </span>
+              </label>
             </div>
             <div className="flex gap-2">
               <button
@@ -1021,10 +1235,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     .split(',')
                     .map((t) => t.trim())
                     .filter(Boolean);
-                  await api.updateDeviceMeta(editingMeta.device.device_id, editingMeta.notes, tags);
+                  await api.updateDeviceMeta(editingMeta.device.device_id, {
+                    notes: editingMeta.notes,
+                    tags,
+                    pinned: editingMeta.pinned,
+                    auto_curtain: editingMeta.autoCurtain,
+                    auto_block_input: editingMeta.autoBlockInput,
+                    auto_lock_on_disconnect: editingMeta.autoLockOnDisconnect,
+                  });
                   setEditingMeta(null);
                   await refreshDevices(true);
-                  showToast('Device notes & tags saved');
+                  showToast('Device settings & privacy defaults saved');
                 }}
                 className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
               >
@@ -1178,6 +1399,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           key={`${activeSession.device.device_id}-${activeSession.backgroundOnly ? 'bg' : 'desktop'}`}
           device={activeSession.device}
           username={username}
+          allDevices={devices}
           initialTab={activeSession.initialTab}
           initialMonitor={activeSession.initialMonitor}
           pairingCode={activeSession.pairingCode}
@@ -1188,6 +1410,25 @@ export const Dashboard: React.FC<DashboardProps> = ({
               prev ? { ...prev, backgroundOnly: false } : null
             )
           }
+          onSwitchDevice={(nextDevice) => {
+            if (nextDevice.pairing_code_active) {
+              setActiveSession(null);
+              setPairingInput('');
+              setPairingPrompt({ device: nextDevice });
+            } else {
+              setActiveSession({ device: nextDevice });
+            }
+          }}
+          onDeviceMetaUpdated={(deviceId, patch) => {
+            setDevices((prev) =>
+              prev.map((d) => (d.device_id === deviceId ? { ...d, ...patch } : d))
+            );
+            setActiveSession((prev) =>
+              prev && prev.device.device_id === deviceId
+                ? { ...prev, device: { ...prev.device, ...patch } }
+                : prev
+            );
+          }}
           onExit={() => {
             setActiveSession(null);
             refreshDevices(false);

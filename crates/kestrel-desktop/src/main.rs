@@ -42,6 +42,7 @@ struct DesktopConfig {
 enum UserEvent {
     Navigate(String),
     ToggleFullscreen(Option<WindowId>),
+    MinimizeWindow(Option<WindowId>),
     ShowLauncher,
     SpreadMonitors {
         origin: String,
@@ -324,6 +325,9 @@ const DESKTOP_INIT_SCRIPT: &str = r#"
     if (e.key === 'F11') {
       e.preventDefault();
       window.ipc && window.ipc.postMessage('toggle_fullscreen');
+    } else if (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'm') {
+      e.preventDefault();
+      window.ipc && window.ipc.postMessage('minimize_window');
     } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'l') {
       e.preventDefault();
       window.ipc && window.ipc.postMessage('show_launcher');
@@ -459,6 +463,8 @@ fn main() -> anyhow::Result<()> {
                 }
             } else if body == "toggle_fullscreen" {
                 let _ = ipc_proxy.send_event(UserEvent::ToggleFullscreen(Some(main_window_id)));
+            } else if body == "minimize_window" {
+                let _ = ipc_proxy.send_event(UserEvent::MinimizeWindow(Some(main_window_id)));
             } else if body == "show_launcher" {
                 let _ = ipc_proxy.send_event(UserEvent::ShowLauncher);
             } else if body == "restart_app" {
@@ -533,6 +539,14 @@ fn main() -> anyhow::Result<()> {
                     });
                 }
             }
+            Event::UserEvent(UserEvent::MinimizeWindow(target_id)) => {
+                let tid = target_id.unwrap_or(main_window_id);
+                if tid == main_window_id {
+                    window.set_minimized(true);
+                } else if let Some((swin, _, _)) = secondary_windows.get(&tid) {
+                    swin.set_minimized(true);
+                }
+            }
             Event::UserEvent(UserEvent::ShowLauncher) => {
                 // Only mark launcher active when actually switching back to built-in launcher HTML
                 launcher_active.store(true, Ordering::SeqCst);
@@ -602,6 +616,8 @@ fn main() -> anyhow::Result<()> {
                         .with_ipc_handler(move |r| {
                             if r.body() == "toggle_fullscreen" {
                                 let _ = sec_proxy.send_event(UserEvent::ToggleFullscreen(Some(sec_id)));
+                            } else if r.body() == "minimize_window" {
+                                let _ = sec_proxy.send_event(UserEvent::MinimizeWindow(Some(sec_id)));
                             }
                         })
                         .with_url(&target_url)
@@ -646,6 +662,8 @@ fn main() -> anyhow::Result<()> {
                         .with_ipc_handler(move |r| {
                             if r.body() == "toggle_fullscreen" {
                                 let _ = sec_proxy.send_event(UserEvent::ToggleFullscreen(Some(sec_id)));
+                            } else if r.body() == "minimize_window" {
+                                let _ = sec_proxy.send_event(UserEvent::MinimizeWindow(Some(sec_id)));
                             }
                         })
                         .with_url(&url)

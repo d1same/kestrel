@@ -102,6 +102,14 @@ struct DeviceMetaReq {
     notes: String,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    auto_curtain: bool,
+    #[serde(default)]
+    auto_block_input: bool,
+    #[serde(default)]
+    auto_lock_on_disconnect: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1062,6 +1070,10 @@ async fn api_update_device_meta(
     let payload = DeviceMetaReq {
         notes: req.notes.chars().take(500).collect(),
         tags: clean_tags,
+        pinned: req.pinned,
+        auto_curtain: req.auto_curtain,
+        auto_block_input: req.auto_block_input,
+        auto_lock_on_disconnect: req.auto_lock_on_disconnect,
     };
     let Ok(json) = serde_json::to_string(&payload) else {
         return StatusCode::BAD_REQUEST.into_response();
