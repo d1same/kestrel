@@ -137,6 +137,12 @@ pub struct DeviceTelemetry {
     pub monitors: Vec<MonitorInfo>,
     pub mac_addresses: Vec<String>,
     pub preview_jpeg_b64: Option<String>,
+    #[serde(default)]
+    pub agent_build: Option<String>,
+    #[serde(default)]
+    pub input_ready: Option<bool>,
+    #[serde(default)]
+    pub screen_ready: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

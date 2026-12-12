@@ -154,7 +154,7 @@ mod win32_tray {
         } else if st.connected {
             format!(
                 "Kestrel Host Agent v{} — Connected ({})",
-                env!("CARGO_PKG_VERSION"),
+                crate::agent_build_label(),
                 cfg.device_name
             )
         } else {

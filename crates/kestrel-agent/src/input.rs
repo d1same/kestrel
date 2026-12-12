@@ -1,24 +1,22 @@
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 use enigo::Coordinate;
+#[cfg(not(target_os = "macos"))]
 use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use kestrel_proto::{MouseBtn, SpecialActionKind};
+#[cfg(not(target_os = "macos"))]
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+#[cfg(not(target_os = "macos"))]
 fn silent_enigo_settings() -> Settings {
     Settings {
-        // Never let Enigo spam macOS TCC modal popups on reconnect or every mouse move;
-        // permissions are requested once explicitly via `--request-permissions` during setup.
         open_prompt_to_get_permissions: false,
         ..Settings::default()
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn try_create_enigo() -> Option<Enigo> {
-    #[cfg(target_os = "macos")]
-    if !crate::macos_permissions::check_permissions().accessibility {
-        return None;
-    }
     Enigo::new(&silent_enigo_settings()).ok()
 }
 
@@ -48,103 +46,11 @@ impl Default for InputController {
 
 impl InputController {
     pub fn new() -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<InputCommand>();
-        std::thread::spawn(move || {
-            crate::win_service::sync_thread_to_input_desktop();
-            let mut enigo = try_create_enigo();
-            let mut last_init_retry = Instant::now();
-            let mut last_desk_sync = Instant::now();
-            let mut deferred: Option<InputCommand> = None;
-            loop {
-                let first = match deferred.take() {
-                    Some(cmd) => cmd,
-                    None => match rx.blocking_recv() {
-                        Some(cmd) => cmd,
-                        None => break,
-                    },
-                };
-                // Keep input thread attached to whichever Windows desktop is active (Login Screen / UAC / Default)
-                if last_desk_sync.elapsed() >= Duration::from_millis(250)
-                    || !matches!(first, InputCommand::MouseMove { .. })
-                {
-                    crate::win_service::sync_thread_to_input_desktop();
-                    last_desk_sync = Instant::now();
-                }
-                if enigo.is_none() && last_init_retry.elapsed() >= Duration::from_secs(5) {
-                    last_init_retry = Instant::now();
-                    enigo = try_create_enigo();
-                }
-                let Some(ref mut e) = enigo else { continue };
-                match first {
-                    InputCommand::MouseMove {
-                        mut monitor_idx,
-                        mut nx,
-                        mut ny,
-                    } => {
-                        // Coalesce any backlogged MouseMove burst so the cursor snaps immediately to
-                        // the latest pointer coordinate instead of lagging behind stale moves!
-                        while let Ok(next) = rx.try_recv() {
-                            match next {
-                                InputCommand::MouseMove {
-                                    monitor_idx: m2,
-                                    nx: x2,
-                                    ny: y2,
-                                } => {
-                                    monitor_idx = m2;
-                                    nx = x2;
-                                    ny = y2;
-                                }
-                                other => {
-                                    deferred = Some(other);
-                                    break;
-                                }
-                            }
-                        }
-                        move_abs(e, monitor_idx, nx, ny);
-                    }
-                    InputCommand::MouseButton { monitor_idx, button, pressed, nx, ny } => {
-                        move_abs(e, monitor_idx, nx, ny);
-                        let btn = match button {
-                            MouseBtn::Left => Button::Left,
-                            MouseBtn::Right => Button::Right,
-                            MouseBtn::Middle => Button::Middle,
-                        };
-                        let dir = if pressed { Direction::Press } else { Direction::Release };
-                        let _ = e.button(btn, dir);
-                    }
-                    InputCommand::MouseWheel { dx, dy } => {
-                        if dy != 0 {
-                            let _ = e.scroll(dy.clamp(-10, 10), Axis::Vertical);
-                        }
-                        if dx != 0 {
-                            let _ = e.scroll(dx.clamp(-10, 10), Axis::Horizontal);
-                        }
-                    }
-                    InputCommand::KeyEvent { code, key, pressed } => {
-                        let dir = if pressed { Direction::Press } else { Direction::Release };
-                        if let Some(mapped) = map_dom_key(&code, &key) {
-                            let _ = e.key(mapped, dir);
-                        } else if pressed && key.chars().count() == 1 {
-                            let _ = e.text(&key);
-                        }
-                    }
-                    InputCommand::TextInput { text } => {
-                        let _ = e.text(&text);
-                    }
-                    InputCommand::SpecialAction { action } => {
-                        run_special_action(e, action);
-                    }
-                    InputCommand::ReleaseAllModifiers => {
-                        for k in [Key::Control, Key::Shift, Key::Alt, Key::Meta] {
-                            let _ = e.key(k, Direction::Release);
-                        }
-                        for b in [Button::Left, Button::Right, Button::Middle] {
-                            let _ = e.button(b, Direction::Release);
-                        }
-                    }
-                }
-            }
-        });
+        let (tx, rx) = mpsc::unbounded_channel::<InputCommand>();
+        #[cfg(target_os = "macos")]
+        std::thread::spawn(move || macos_input::run_loop(rx));
+        #[cfg(not(target_os = "macos"))]
+        std::thread::spawn(move || run_enigo_loop(rx));
         Self { tx }
     }
 
@@ -190,6 +96,118 @@ impl InputController {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
+    crate::win_service::sync_thread_to_input_desktop();
+    let mut enigo = try_create_enigo();
+    let mut last_init_retry = Instant::now();
+    let mut last_desk_sync = Instant::now();
+    let mut deferred: Option<InputCommand> = None;
+    loop {
+        let first = match deferred.take() {
+            Some(cmd) => cmd,
+            None => match rx.blocking_recv() {
+                Some(cmd) => cmd,
+                None => break,
+            },
+        };
+        // Keep input thread attached to whichever Windows desktop is active (Login Screen / UAC / Default)
+        if last_desk_sync.elapsed() >= Duration::from_millis(250)
+            || !matches!(first, InputCommand::MouseMove { .. })
+        {
+            crate::win_service::sync_thread_to_input_desktop();
+            last_desk_sync = Instant::now();
+        }
+        if enigo.is_none() && last_init_retry.elapsed() >= Duration::from_secs(5) {
+            last_init_retry = Instant::now();
+            enigo = try_create_enigo();
+        }
+        let Some(ref mut e) = enigo else { continue };
+        match first {
+            InputCommand::MouseMove {
+                mut monitor_idx,
+                mut nx,
+                mut ny,
+            } => {
+                // Coalesce any backlogged MouseMove burst so the cursor snaps immediately to
+                // the latest pointer coordinate instead of lagging behind stale moves!
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        InputCommand::MouseMove {
+                            monitor_idx: m2,
+                            nx: x2,
+                            ny: y2,
+                        } => {
+                            monitor_idx = m2;
+                            nx = x2;
+                            ny = y2;
+                        }
+                        other => {
+                            deferred = Some(other);
+                            break;
+                        }
+                    }
+                }
+                move_abs(e, monitor_idx, nx, ny);
+            }
+            InputCommand::MouseButton {
+                monitor_idx,
+                button,
+                pressed,
+                nx,
+                ny,
+            } => {
+                move_abs(e, monitor_idx, nx, ny);
+                let btn = match button {
+                    MouseBtn::Left => Button::Left,
+                    MouseBtn::Right => Button::Right,
+                    MouseBtn::Middle => Button::Middle,
+                };
+                let dir = if pressed {
+                    Direction::Press
+                } else {
+                    Direction::Release
+                };
+                let _ = e.button(btn, dir);
+            }
+            InputCommand::MouseWheel { dx, dy } => {
+                if dy != 0 {
+                    let _ = e.scroll(dy.clamp(-10, 10), Axis::Vertical);
+                }
+                if dx != 0 {
+                    let _ = e.scroll(dx.clamp(-10, 10), Axis::Horizontal);
+                }
+            }
+            InputCommand::KeyEvent { code, key, pressed } => {
+                let dir = if pressed {
+                    Direction::Press
+                } else {
+                    Direction::Release
+                };
+                if let Some(mapped) = map_dom_key(&code, &key) {
+                    let _ = e.key(mapped, dir);
+                } else if pressed && key.chars().count() == 1 {
+                    let _ = e.text(&key);
+                }
+            }
+            InputCommand::TextInput { text } => {
+                let _ = e.text(&text);
+            }
+            InputCommand::SpecialAction { action } => {
+                run_special_action(e, action);
+            }
+            InputCommand::ReleaseAllModifiers => {
+                for k in [Key::Control, Key::Shift, Key::Alt, Key::Meta] {
+                    let _ = e.key(k, Direction::Release);
+                }
+                for b in [Button::Left, Button::Right, Button::Middle] {
+                    let _ = e.button(b, Direction::Release);
+                }
+            }
+        }
+    }
+}
+
 fn monitor_bounds(monitor_idx: u32) -> (i32, i32, u32, u32) {
     crate::capture::cached_monitor_bounds(monitor_idx)
 }
@@ -228,6 +246,7 @@ fn move_abs_virtual_desktop(x: i32, y: i32) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn move_abs(enigo: &mut Enigo, monitor_idx: u32, nx: f32, ny: f32) {
     if !nx.is_finite() || !ny.is_finite() {
         return;
@@ -246,6 +265,7 @@ fn move_abs(enigo: &mut Enigo, monitor_idx: u32, nx: f32, ny: f32) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn run_special_action(enigo: &mut Enigo, action: SpecialActionKind) {
     match action {
         SpecialActionKind::WinKey => {
@@ -267,12 +287,6 @@ fn run_special_action(enigo: &mut Enigo, action: SpecialActionKind) {
                     LockWorkStation();
                 }
             }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = std::process::Command::new("pmset")
-                    .args(["displaysleepnow"])
-                    .spawn();
-            }
             #[cfg(target_os = "linux")]
             {
                 let _ = std::process::Command::new("loginctl")
@@ -290,6 +304,7 @@ fn run_special_action(enigo: &mut Enigo, action: SpecialActionKind) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn map_dom_key(code: &str, key: &str) -> Option<Key> {
     match code {
         "Enter" | "NumpadEnter" => Some(Key::Return),
@@ -391,26 +406,624 @@ fn dom_code_to_windows_vk(code: &str) -> Option<u32> {
     }
 }
 
+/// Map physical DOM `KeyboardEvent.code` to macOS ANSI virtual keycodes (`kVK_*`).
+/// Works identically across all threads without touching Carbon `TISCopyCurrentKeyboardInputSource`
+/// (which aborts with `SIGTRAP` when invoked off the main thread on modern macOS).
+pub fn dom_code_to_macos_vk(code: &str) -> Option<u16> {
+    match code {
+        "KeyA" => Some(0x00),
+        "KeyS" => Some(0x01),
+        "KeyD" => Some(0x02),
+        "KeyF" => Some(0x03),
+        "KeyH" => Some(0x04),
+        "KeyG" => Some(0x05),
+        "KeyZ" => Some(0x06),
+        "KeyX" => Some(0x07),
+        "KeyC" => Some(0x08),
+        "KeyV" => Some(0x09),
+        "KeyB" => Some(0x0B),
+        "KeyQ" => Some(0x0C),
+        "KeyW" => Some(0x0D),
+        "KeyE" => Some(0x0E),
+        "KeyR" => Some(0x0F),
+        "KeyY" => Some(0x10),
+        "KeyT" => Some(0x11),
+        "Digit1" => Some(0x12),
+        "Digit2" => Some(0x13),
+        "Digit3" => Some(0x14),
+        "Digit4" => Some(0x15),
+        "Digit6" => Some(0x16),
+        "Digit5" => Some(0x17),
+        "Equal" => Some(0x18),
+        "Digit9" => Some(0x19),
+        "Digit7" => Some(0x1A),
+        "Minus" => Some(0x1B),
+        "Digit8" => Some(0x1C),
+        "Digit0" => Some(0x1D),
+        "BracketRight" => Some(0x1E),
+        "KeyO" => Some(0x1F),
+        "KeyU" => Some(0x20),
+        "BracketLeft" => Some(0x21),
+        "KeyI" => Some(0x22),
+        "KeyP" => Some(0x23),
+        "Enter" => Some(0x24),
+        "KeyL" => Some(0x25),
+        "KeyJ" => Some(0x26),
+        "Quote" => Some(0x27),
+        "KeyK" => Some(0x28),
+        "Semicolon" => Some(0x29),
+        "Backslash" => Some(0x2A),
+        "Comma" => Some(0x2B),
+        "Slash" => Some(0x2C),
+        "KeyN" => Some(0x2D),
+        "KeyM" => Some(0x2E),
+        "Period" => Some(0x2F),
+        "Tab" => Some(0x30),
+        "Space" => Some(0x31),
+        "Backquote" => Some(0x32),
+        "Backspace" => Some(0x33),
+        "Escape" => Some(0x35),
+        "MetaRight" => Some(0x36),
+        "MetaLeft" => Some(0x37),
+        "ShiftLeft" => Some(0x38),
+        "CapsLock" => Some(0x39),
+        "AltLeft" => Some(0x3A),
+        "ControlLeft" => Some(0x3B),
+        "ShiftRight" => Some(0x3C),
+        "AltRight" => Some(0x3D),
+        "ControlRight" => Some(0x3E),
+        "NumpadDecimal" => Some(0x41),
+        "NumpadMultiply" => Some(0x43),
+        "NumpadAdd" => Some(0x45),
+        "NumpadDivide" => Some(0x4B),
+        "NumpadEnter" => Some(0x4C),
+        "NumpadSubtract" => Some(0x4E),
+        "Numpad0" => Some(0x52),
+        "Numpad1" => Some(0x53),
+        "Numpad2" => Some(0x54),
+        "Numpad3" => Some(0x55),
+        "Numpad4" => Some(0x56),
+        "Numpad5" => Some(0x57),
+        "Numpad6" => Some(0x58),
+        "Numpad7" => Some(0x59),
+        "Numpad8" => Some(0x5B),
+        "Numpad9" => Some(0x5C),
+        "F5" => Some(0x60),
+        "F6" => Some(0x61),
+        "F7" => Some(0x62),
+        "F3" => Some(0x63),
+        "F8" => Some(0x64),
+        "F9" => Some(0x65),
+        "F11" => Some(0x67),
+        "F10" => Some(0x6D),
+        "F12" => Some(0x6F),
+        "Home" => Some(0x73),
+        "PageUp" => Some(0x74),
+        "Delete" => Some(0x75),
+        "F4" => Some(0x76),
+        "End" => Some(0x77),
+        "F2" => Some(0x78),
+        "PageDown" => Some(0x79),
+        "F1" => Some(0x7A),
+        "ArrowLeft" => Some(0x7B),
+        "ArrowRight" => Some(0x7C),
+        "ArrowDown" => Some(0x7D),
+        "ArrowUp" => Some(0x7E),
+        _ => None,
+    }
+}
+
+/// Native, 100% thread-safe CoreGraphics (`CGEvent`) input engine for macOS.
+/// Avoids AppKit `NSEvent` and Carbon `TISCopyCurrentKeyboardInputSource` (which crash off the
+/// main thread on macOS 14/15/26) and injects mouse, double-click, scroll, keyboard shortcuts, and
+/// Unicode text cleanly at both `LoginWindow` and `Aqua`.
+#[cfg(target_os = "macos")]
+mod macos_input {
+    use super::{dom_code_to_macos_vk, monitor_bounds, InputCommand};
+    use kestrel_proto::{MouseBtn, SpecialActionKind};
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc;
+    use tracing::warn;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    const K_CG_EVENT_SOURCE_COMBINED: i32 = 0;
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+    const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+    const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+    const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+    const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+
+    const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+    const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+    const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+    const K_CG_SCROLL_UNIT_LINE: u32 = 1;
+
+    const FLAG_CAPS: u64 = 0x0001_0000;
+    const FLAG_SHIFT: u64 = 0x0002_0000;
+    const FLAG_CTRL: u64 = 0x0004_0000;
+    const FLAG_ALT: u64 = 0x0008_0000;
+    const FLAG_CMD: u64 = 0x0010_0000;
+    const FLAG_NON_COALESCED: u64 = 0x0000_0100;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceCreate(state_id: i32) -> *const c_void;
+        fn CGEventCreateMouseEvent(
+            source: *const c_void,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventKeyboardSetUnicodeString(
+            event: *mut c_void,
+            string_length: usize,
+            unicode_string: *const u16,
+        );
+        fn CGEventCreateScrollWheelEvent2(
+            source: *const c_void,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
+        ) -> *mut c_void;
+        fn CGEventSetType(event: *mut c_void, event_type: u32);
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct MacInputState {
+        source: *const c_void,
+        flags: u64,
+        pressed_buttons: u8,
+        last_x: f64,
+        last_y: f64,
+        last_click_at: Option<Instant>,
+        last_click_pos: (f64, f64),
+        click_count: i64,
+        last_denied_warn: Option<Instant>,
+    }
+
+    impl Drop for MacInputState {
+        fn drop(&mut self) {
+            if !self.source.is_null() {
+                unsafe { CFRelease(self.source) };
+            }
+        }
+    }
+
+    impl MacInputState {
+        fn new() -> Self {
+            let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_COMBINED) };
+            Self {
+                source,
+                flags: 0,
+                pressed_buttons: 0,
+                last_x: 0.0,
+                last_y: 0.0,
+                last_click_at: None,
+                last_click_pos: (0.0, 0.0),
+                click_count: 1,
+                last_denied_warn: None,
+            }
+        }
+
+        fn ensure_allowed(&mut self) -> bool {
+            if crate::macos_permissions::check_permissions().accessibility {
+                return true;
+            }
+            let should_warn = self
+                .last_denied_warn
+                .map(|t| t.elapsed() >= Duration::from_secs(30))
+                .unwrap_or(true);
+            if should_warn {
+                self.last_denied_warn = Some(Instant::now());
+                warn!("macOS input blocked: enable 'Kestrel Host Agent' under System Settings -> Privacy & Security -> Accessibility / Device Control and Data Access");
+            }
+            false
+        }
+
+        fn to_point(monitor_idx: u32, nx: f32, ny: f32) -> Option<CGPoint> {
+            if !nx.is_finite() || !ny.is_finite() {
+                return None;
+            }
+            let (mx, my, mw, mh) = monitor_bounds(monitor_idx);
+            let x = mx as f64 + (nx.clamp(0.0, 1.0) as f64 * mw.saturating_sub(1) as f64).round();
+            let y = my as f64 + (ny.clamp(0.0, 1.0) as f64 * mh.saturating_sub(1) as f64).round();
+            Some(CGPoint { x, y })
+        }
+
+        fn move_abs(&mut self, monitor_idx: u32, nx: f32, ny: f32) {
+            let Some(pt) = Self::to_point(monitor_idx, nx, ny) else {
+                return;
+            };
+            let dx = (pt.x - self.last_x).round() as i64;
+            let dy = (pt.y - self.last_y).round() as i64;
+            self.last_x = pt.x;
+            self.last_y = pt.y;
+
+            let (ev_type, btn) = if self.pressed_buttons & 1 != 0 {
+                (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+            } else if self.pressed_buttons & 2 != 0 {
+                (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+            } else if self.pressed_buttons & 4 != 0 {
+                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+            } else {
+                (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+            };
+
+            unsafe {
+                let ev = CGEventCreateMouseEvent(self.source, ev_type, pt, btn);
+                if !ev.is_null() {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
+                    CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev.cast());
+                }
+            }
+        }
+
+        fn mouse_button(
+            &mut self,
+            monitor_idx: u32,
+            button: MouseBtn,
+            pressed: bool,
+            nx: f32,
+            ny: f32,
+        ) {
+            let Some(pt) = Self::to_point(monitor_idx, nx, ny) else {
+                return;
+            };
+            self.last_x = pt.x;
+            self.last_y = pt.y;
+            let (mask, cg_btn, ev_type) = match button {
+                MouseBtn::Left => (
+                    1u8,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                    if pressed {
+                        K_CG_EVENT_LEFT_MOUSE_DOWN
+                    } else {
+                        K_CG_EVENT_LEFT_MOUSE_UP
+                    },
+                ),
+                MouseBtn::Right => (
+                    2u8,
+                    K_CG_MOUSE_BUTTON_RIGHT,
+                    if pressed {
+                        K_CG_EVENT_RIGHT_MOUSE_DOWN
+                    } else {
+                        K_CG_EVENT_RIGHT_MOUSE_UP
+                    },
+                ),
+                MouseBtn::Middle => (
+                    4u8,
+                    K_CG_MOUSE_BUTTON_CENTER,
+                    if pressed {
+                        K_CG_EVENT_OTHER_MOUSE_DOWN
+                    } else {
+                        K_CG_EVENT_OTHER_MOUSE_UP
+                    },
+                ),
+            };
+            if pressed {
+                self.pressed_buttons |= mask;
+                let near = (pt.x - self.last_click_pos.0).abs() <= 6.0
+                    && (pt.y - self.last_click_pos.1).abs() <= 6.0;
+                let within_double_click = self
+                    .last_click_at
+                    .map(|t| t.elapsed() <= Duration::from_millis(500))
+                    .unwrap_or(false);
+                if within_double_click && near {
+                    self.click_count = (self.click_count + 1).min(3);
+                } else {
+                    self.click_count = 1;
+                }
+                self.last_click_at = Some(Instant::now());
+                self.last_click_pos = (pt.x, pt.y);
+            } else {
+                self.pressed_buttons &= !mask;
+            }
+            unsafe {
+                let ev = CGEventCreateMouseEvent(self.source, ev_type, pt, cg_btn);
+                if !ev.is_null() {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, self.click_count);
+                    CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev.cast());
+                }
+            }
+        }
+
+        fn scroll(&self, dx: i32, dy: i32) {
+            let v = -dy.clamp(-10, 10);
+            let h = -dx.clamp(-10, 10);
+            if v == 0 && h == 0 {
+                return;
+            }
+            unsafe {
+                let ev = CGEventCreateScrollWheelEvent2(
+                    self.source,
+                    K_CG_SCROLL_UNIT_LINE,
+                    2,
+                    v,
+                    h,
+                    0,
+                );
+                if !ev.is_null() {
+                    CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev.cast());
+                }
+            }
+        }
+
+        fn post_vk(&self, vk: u16, pressed: bool, is_modifier: bool) {
+            unsafe {
+                let ev = CGEventCreateKeyboardEvent(self.source, vk, pressed);
+                if !ev.is_null() {
+                    if is_modifier {
+                        CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
+                    }
+                    CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev.cast());
+                }
+            }
+        }
+
+        fn key_event(&mut self, code: &str, key: &str, pressed: bool) {
+            let mod_flag = match code {
+                "ShiftLeft" | "ShiftRight" => Some(FLAG_SHIFT),
+                "ControlLeft" | "ControlRight" => Some(FLAG_CTRL),
+                "AltLeft" | "AltRight" => Some(FLAG_ALT),
+                "MetaLeft" | "MetaRight" => Some(FLAG_CMD),
+                "CapsLock" => Some(FLAG_CAPS),
+                _ => None,
+            };
+            if let Some(flag) = mod_flag {
+                if flag == FLAG_CAPS {
+                    if pressed {
+                        self.flags ^= FLAG_CAPS;
+                    }
+                } else if pressed {
+                    self.flags |= flag;
+                } else {
+                    self.flags &= !flag;
+                }
+                if let Some(vk) = dom_code_to_macos_vk(code) {
+                    self.post_vk(vk, pressed, true);
+                }
+                return;
+            }
+
+            if let Some(vk) = dom_code_to_macos_vk(code) {
+                self.post_vk(vk, pressed, false);
+            } else if pressed && key.chars().count() == 1 {
+                self.type_unicode(key);
+            }
+        }
+
+        fn type_unicode(&self, text: &str) {
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            for chunk in utf16.chunks(20) {
+                unsafe {
+                    let down = CGEventCreateKeyboardEvent(self.source, 0, true);
+                    if !down.is_null() {
+                        CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                        CGEventSetFlags(down, FLAG_NON_COALESCED);
+                        CGEventPost(K_CG_HID_EVENT_TAP, down);
+                        CFRelease(down.cast());
+                    }
+                    let up = CGEventCreateKeyboardEvent(self.source, 0, false);
+                    if !up.is_null() {
+                        CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                        CGEventSetFlags(up, FLAG_NON_COALESCED);
+                        CGEventPost(K_CG_HID_EVENT_TAP, up);
+                        CFRelease(up.cast());
+                    }
+                }
+            }
+        }
+
+        fn special_action(&mut self, action: SpecialActionKind) {
+            match action {
+                SpecialActionKind::WinKey => {
+                    // Cmd+Space opens Spotlight on macOS
+                    let prev = self.flags;
+                    self.flags |= FLAG_CMD;
+                    self.post_vk(0x37, true, true);
+                    self.post_vk(0x31, true, false);
+                    self.post_vk(0x31, false, false);
+                    self.flags = prev;
+                    self.post_vk(0x37, false, true);
+                }
+                SpecialActionKind::AltTab => {
+                    // Cmd+Tab switches apps on macOS
+                    let prev = self.flags;
+                    self.flags |= FLAG_CMD;
+                    self.post_vk(0x37, true, true);
+                    self.post_vk(0x30, true, false);
+                    self.post_vk(0x30, false, false);
+                    self.flags = prev;
+                    self.post_vk(0x37, false, true);
+                }
+                SpecialActionKind::LockScreen => {
+                    let _ = std::process::Command::new("pmset")
+                        .args(["displaysleepnow"])
+                        .spawn();
+                }
+                SpecialActionKind::TaskManager | SpecialActionKind::CtrlAltDel => {
+                    // Cmd+Option+Esc opens Force Quit on macOS
+                    let prev = self.flags;
+                    self.flags |= FLAG_CMD | FLAG_ALT;
+                    self.post_vk(0x37, true, true);
+                    self.post_vk(0x3A, true, true);
+                    self.post_vk(0x35, true, false);
+                    self.post_vk(0x35, false, false);
+                    self.flags = prev;
+                    self.post_vk(0x3A, false, true);
+                    self.post_vk(0x37, false, true);
+                }
+            }
+        }
+
+        fn release_all(&mut self) {
+            let had_flags = self.flags;
+            self.flags = 0;
+            if had_flags & FLAG_SHIFT != 0 {
+                self.post_vk(0x38, false, true);
+            }
+            if had_flags & FLAG_CTRL != 0 {
+                self.post_vk(0x3B, false, true);
+            }
+            if had_flags & FLAG_ALT != 0 {
+                self.post_vk(0x3A, false, true);
+            }
+            if had_flags & FLAG_CMD != 0 {
+                self.post_vk(0x37, false, true);
+            }
+            let pt = CGPoint {
+                x: self.last_x,
+                y: self.last_y,
+            };
+            let btns = self.pressed_buttons;
+            self.pressed_buttons = 0;
+            for (mask, ev_type, cg_btn) in [
+                (1u8, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
+                (2u8, K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
+                (4u8, K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
+            ] {
+                if btns & mask != 0 {
+                    unsafe {
+                        let ev = CGEventCreateMouseEvent(self.source, ev_type, pt, cg_btn);
+                        if !ev.is_null() {
+                            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                            CFRelease(ev.cast());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn run_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
+        let mut state = MacInputState::new();
+        let mut deferred: Option<InputCommand> = None;
+        loop {
+            let first = match deferred.take() {
+                Some(cmd) => cmd,
+                None => match rx.blocking_recv() {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+            };
+            if !state.ensure_allowed() {
+                continue;
+            }
+            match first {
+                InputCommand::MouseMove {
+                    mut monitor_idx,
+                    mut nx,
+                    mut ny,
+                } => {
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            InputCommand::MouseMove {
+                                monitor_idx: m2,
+                                nx: x2,
+                                ny: y2,
+                            } => {
+                                monitor_idx = m2;
+                                nx = x2;
+                                ny = y2;
+                            }
+                            other => {
+                                deferred = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    state.move_abs(monitor_idx, nx, ny);
+                }
+                InputCommand::MouseButton {
+                    monitor_idx,
+                    button,
+                    pressed,
+                    nx,
+                    ny,
+                } => state.mouse_button(monitor_idx, button, pressed, nx, ny),
+                InputCommand::MouseWheel { dx, dy } => state.scroll(dx, dy),
+                InputCommand::KeyEvent { code, key, pressed } => {
+                    state.key_event(&code, &key, pressed)
+                }
+                InputCommand::TextInput { text } => state.type_unicode(&text),
+                InputCommand::SpecialAction { action } => state.special_action(action),
+                InputCommand::ReleaseAllModifiers => state.release_all(),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn maps_shifted_letters_and_shortcuts_consistently() {
-        let upper_c = map_dom_key("KeyC", "C");
-        let lower_c = map_dom_key("KeyC", "c");
-        assert!(upper_c.is_some());
-        #[cfg(target_os = "windows")]
+        assert_eq!(dom_code_to_macos_vk("KeyA"), Some(0x00));
+        assert_eq!(dom_code_to_macos_vk("KeyC"), Some(0x08));
+        assert_eq!(dom_code_to_macos_vk("Enter"), Some(0x24));
+        assert_eq!(dom_code_to_macos_vk("MetaLeft"), Some(0x37));
+        assert_eq!(dom_code_to_macos_vk("ArrowUp"), Some(0x7E));
+
+        #[cfg(not(target_os = "macos"))]
         {
-            assert_eq!(upper_c, Some(Key::Other(b'C' as u32)));
-            assert_eq!(lower_c, Some(Key::Other(b'C' as u32)));
-            assert_eq!(map_dom_key("Digit5", "%"), Some(Key::Other(b'5' as u32)));
-            assert_eq!(map_dom_key("Slash", "?"), Some(Key::Other(0xBF)));
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            assert_eq!(upper_c, Some(Key::Unicode('C')));
-            assert_eq!(lower_c, Some(Key::Unicode('c')));
+            let upper_c = map_dom_key("KeyC", "C");
+            let lower_c = map_dom_key("KeyC", "c");
+            assert!(upper_c.is_some());
+            #[cfg(target_os = "windows")]
+            {
+                assert_eq!(upper_c, Some(Key::Other(b'C' as u32)));
+                assert_eq!(lower_c, Some(Key::Other(b'C' as u32)));
+                assert_eq!(map_dom_key("Digit5", "%"), Some(Key::Other(b'5' as u32)));
+                assert_eq!(map_dom_key("Slash", "?"), Some(Key::Other(0xBF)));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                assert_eq!(upper_c, Some(Key::Unicode('C')));
+                assert_eq!(lower_c, Some(Key::Unicode('c')));
+            }
         }
     }
 }

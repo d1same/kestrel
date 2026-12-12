@@ -37,8 +37,9 @@ Source: "..\..\target\release\kestrel-agent.exe"; DestDir: "{app}"; Flags: ignor
 [Registry]
 ; Per-user non-admin fallback only (Admin installs use the LocalSystem boot service so remote reboots work at the Login Screen!)
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "KestrelHostAgent"; ValueData: """{app}\kestrel-agent.exe"" --background"; Flags: uninsdeletevalue; Check: not IsAdminInstallMode
-; Clean up any legacy per-user Run entry when upgrading to the LocalSystem boot service
+; Clean up any legacy per-user Run entry & per-user Uninstall entry when upgrading to the LocalSystem boot service
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "KestrelHostAgent"; Flags: deletevalue; Check: IsAdminInstallMode
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Uninstall\{{9F4E2B71-6A1C-4E33-8D20-4B9A1F7C2002}_is1"; Flags: deletekey; Check: IsAdminInstallMode
 
 [Run]
 ; Admin mode: install & start the LocalSystem Windows Boot Service (auto-starts before login, works on Login Screen & UAC!)
@@ -197,7 +198,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   JsonText: AnsiString;
-  ConfigPath, SvcDir: string;
+  ConfigPath, SvcDir, OldIdPath, SvcIdPath, OldUserDir, OldPsDir: string;
 begin
   if CurStep = ssPostInstall then
   begin
@@ -214,6 +215,18 @@ begin
       SvcDir := ExpandConstant('{commonappdata}\Kestrel');
       ForceDirectories(SvcDir);
       SaveStringToFile(SvcDir + '\agent-config.json', JsonText, False);
+      // Preserve existing per-user device identity so upgrading to the boot service never creates a duplicate PC!
+      OldIdPath := ExpandConstant('{userappdata}\kestrel\kestrel-agent\config\identity.json');
+      SvcIdPath := SvcDir + '\agent-identity.json';
+      if FileExists(OldIdPath) and (not FileExists(SvcIdPath)) then
+        FileCopy(OldIdPath, SvcIdPath, False);
+      // Remove any stale per-user agent folder so only the clean Program Files service binary remains
+      OldUserDir := ExpandConstant('{localappdata}\Programs\Kestrel Host Agent');
+      if (CompareText(OldUserDir, ExpandConstant('{app}')) <> 0) and DirExists(OldUserDir) then
+        DelTree(OldUserDir, True, True, True);
+      OldPsDir := ExpandConstant('{localappdata}\Kestrel');
+      if (CompareText(OldPsDir, ExpandConstant('{app}')) <> 0) and DirExists(OldPsDir) then
+        DelTree(OldPsDir, True, True, True);
     end;
   end;
 end;

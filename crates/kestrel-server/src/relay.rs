@@ -34,6 +34,9 @@ fn sanitize_telemetry(mut t: DeviceTelemetry) -> DeviceTelemetry {
             t.preview_jpeg_b64 = None;
         }
     }
+    if let Some(ref mut b) = t.agent_build {
+        *b = sanitize_str(std::mem::take(b), 64);
+    }
     t
 }
 

@@ -173,7 +173,7 @@ pub fn cleanup_old_binary() {
 /// Detect whether the host agent is managed by Windows SCM (`--service-child`), macOS `launchd`
 /// (`KeepAlive=true`), or Linux `systemd` (`Restart=always`) so self-update exits cleanly and lets
 /// the supervisor launch the new binary instead of spawning a duplicate conflicting process.
-fn is_supervised_by_service_manager() -> bool {
+pub fn is_supervised_by_service_manager() -> bool {
     #[cfg(target_os = "windows")]
     {
         std::env::var_os("KESTREL_SERVICE_CHILD").is_some()
@@ -917,8 +917,14 @@ mod tests {
         }
         #[cfg(not(windows))]
         {
-            let mut child = spawn_relaunched_agent(Path::new("/bin/true"), &[])
-                .expect("spawn_relaunched_agent must succeed cleanly");
+            let mut child = spawn_relaunched_agent(
+                Path::new("/bin/sh"),
+                &[
+                    std::ffi::OsString::from("-c"),
+                    std::ffi::OsString::from("exit 0"),
+                ],
+            )
+            .expect("spawn_relaunched_agent must succeed cleanly");
             let st = child.wait().unwrap();
             assert!(st.success());
         }

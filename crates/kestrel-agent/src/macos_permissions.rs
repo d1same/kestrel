@@ -27,6 +27,8 @@ mod imp {
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGRequestScreenCaptureAccess() -> bool;
+        fn CGPreflightPostEventAccess() -> bool;
+        fn CGRequestPostEventAccess() -> bool;
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -61,11 +63,12 @@ mod imp {
     }
 
     fn has_accessibility() -> bool {
-        unsafe { AXIsProcessTrusted() != 0 }
+        unsafe { AXIsProcessTrusted() != 0 || CGPreflightPostEventAccess() }
     }
 
     fn request_accessibility_prompt() -> bool {
         unsafe {
+            let _ = CGRequestPostEventAccess();
             let keys = [kAXTrustedCheckOptionPrompt];
             let values = [kCFBooleanTrue];
             let dict = CFDictionaryCreate(
@@ -77,11 +80,11 @@ mod imp {
                 addr_of!(kCFTypeDictionaryValueCallBacks).cast(),
             );
             if dict.is_null() {
-                return AXIsProcessTrusted() != 0;
+                return has_accessibility();
             }
             let trusted = AXIsProcessTrustedWithOptions(dict) != 0;
             CFRelease(dict);
-            trusted
+            trusted || CGPreflightPostEventAccess()
         }
     }
 

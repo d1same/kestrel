@@ -1794,10 +1794,7 @@ async fn api_download_helper(
         let install_sh = if is_mac {
             render_macos_install_script(&base_url, bin_name, &ws_url, &enroll_tok)
         } else {
-            format!(
-                "#!/usr/bin/env bash\nset -euo pipefail\nif [ -n \"${{DISPLAY:-}}\" ] || [ -n \"${{WAYLAND_DISPLAY:-}}\" ]; then\n  # Desktop Linux: install as a user systemd service so it inherits X11/Wayland, PipeWire, Clipboard & Audio!\n  mkdir -p \"$HOME/.local/bin\" \"$HOME/.config/kestrel\" \"$HOME/.config/systemd/user\"\n  curl -fSL '{}/api/downloads/{}' -o \"$HOME/.local/bin/kestrel-agent\"\n  chmod 755 \"$HOME/.local/bin/kestrel-agent\"\n  printf 'KESTREL_SERVER=%s\\nKESTREL_TOKEN=%s\\n' '{}' '{}' > \"$HOME/.config/kestrel/agent.env\"\n  chmod 600 \"$HOME/.config/kestrel/agent.env\"\n  cat > \"$HOME/.config/systemd/user/kestrel-agent.service\" <<'EOF'\n[Unit]\nDescription=Kestrel Zero-Port E2EE Remote Host Agent\nAfter=graphical-session.target network-online.target\n[Service]\nType=simple\nEnvironmentFile=%h/.config/kestrel/agent.env\nExecStart=%h/.local/bin/kestrel-agent\nRestart=always\nRestartSec=3\n[Install]\nWantedBy=default.target\nEOF\n  systemctl --user daemon-reload\n  systemctl --user enable --now kestrel-agent\n  loginctl enable-linger \"$USER\" 2>/dev/null || true\n  echo \"Kestrel Host Agent installed & running as user desktop service (0 open ports)!\"\n  if [ -n \"${{WAYLAND_DISPLAY:-}}\" ]; then\n    echo \"Note (Wayland): Accept the desktop Screen Share portal prompt on first connect. For full mouse/keyboard input on Ubuntu/GNOME, X11 session is recommended.\"\n  fi\nelse\n  # Headless Linux server: install as a system-wide systemd service (Backstage Shell, Files & Diagnostics)\n  sudo curl -fSL '{}/api/downloads/{}' -o /usr/local/bin/kestrel-agent\n  sudo chmod 755 /usr/local/bin/kestrel-agent\n  sudo mkdir -p /etc/kestrel\n  printf 'KESTREL_SERVER=%s\\nKESTREL_TOKEN=%s\\n' '{}' '{}' | sudo tee /etc/kestrel/agent.env >/dev/null\n  sudo chmod 600 /etc/kestrel/agent.env\n  sudo tee /etc/systemd/system/kestrel-agent.service >/dev/null <<'EOF'\n[Unit]\nDescription=Kestrel Zero-Port E2EE Remote Host Agent\nAfter=network-online.target\n[Service]\nType=simple\nEnvironmentFile=/etc/kestrel/agent.env\nExecStart=/usr/local/bin/kestrel-agent\nRestart=always\nRestartSec=3\n[Install]\nWantedBy=multi-user.target\nEOF\n  sudo systemctl daemon-reload\n  sudo systemctl enable --now kestrel-agent\n  echo \"Kestrel Host Agent installed & running as headless systemd service (0 open ports)!\"\nfi\n",
-                base_url, bin_name, ws_url, enroll_tok, base_url, bin_name, ws_url, enroll_tok
-            )
+            render_linux_install_script(&base_url, bin_name, &ws_url, &enroll_tok)
         };
         let disp = format!("attachment; filename=\"{}\"", filename);
         return (
@@ -1819,7 +1816,7 @@ async fn api_download_helper(
             "PASTE_ENROLL_TOKEN".to_string()
         };
         let ps1 = format!(
-            "$ErrorActionPreference = 'Stop'\r\n$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\r\n$installDir = if ($isAdmin) {{ Join-Path $env:ProgramFiles 'Kestrel Host Agent' }} else {{ Join-Path $env:LOCALAPPDATA 'Kestrel' }}\r\nNew-Item -ItemType Directory -Force -Path $installDir | Out-Null\r\nif ($isAdmin) {{ sc.exe stop KestrelHostAgent 2>$null | Out-Null; Start-Sleep -Milliseconds 500 }}\r\nStop-Process -Name 'kestrel-agent' -Force -ErrorAction SilentlyContinue\r\n$exe = Join-Path $installDir 'kestrel-agent.exe'\r\nWrite-Host 'Downloading kestrel-agent.exe...' -ForegroundColor Cyan\r\nInvoke-WebRequest -Uri '{}/api/downloads/kestrel-agent.exe' -OutFile $exe\r\n$hdr = [IO.File]::ReadAllBytes($exe)\r\nif ($hdr.Length -lt 1024 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {{ Remove-Item -Force $exe -ErrorAction SilentlyContinue; throw 'Downloaded file is not a valid Windows executable (check Pangolin bypass for /api/downloads/*)' }}\r\n$cfgJson = @{{ server = '{}'; token = '{}'; name = '' }} | ConvertTo-Json\r\n$utf8NoBom = [Text.UTF8Encoding]::new($false)\r\n[IO.File]::WriteAllText((Join-Path $installDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\nif ($isAdmin) {{\r\n  $svcDir = Join-Path $env:ProgramData 'Kestrel'\r\n  New-Item -ItemType Directory -Force -Path $svcDir | Out-Null\r\n  [IO.File]::WriteAllText((Join-Path $svcDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\n  Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'KestrelHostAgent' -ErrorAction SilentlyContinue\r\n  Unregister-ScheduledTask -TaskName 'KestrelHostAgent' -Confirm:$false -ErrorAction SilentlyContinue\r\n  sc.exe delete KestrelHostAgent 2>$null | Out-Null\r\n  Start-Sleep -Milliseconds 400\r\n  New-Service -Name 'KestrelHostAgent' -BinaryPathName \"`\"$exe`\" --service\" -DisplayName 'Kestrel Host Agent' -Description 'Zero-port E2EE Kestrel Remote Host Agent (starts at boot before login)' -StartupType Automatic | Out-Null\r\n  sc.exe failure KestrelHostAgent reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null\r\n  Start-Service -Name 'KestrelHostAgent'\r\n  Write-Host 'Kestrel Host Agent installed as Windows Boot Service (online even at Login Screen after reboot)!' -ForegroundColor Green\r\n}} else {{\r\n  $action = New-ScheduledTaskAction -Execute $exe -Argument '--server \"{}\" --token \"{}\" --background'\r\n  $trigger = New-ScheduledTaskTrigger -AtLogOn\r\n  Register-ScheduledTask -TaskName 'KestrelHostAgent' -Action $action -Trigger $trigger -Force | Out-Null\r\n  Start-Process -FilePath $exe -ArgumentList '--server','{}','--token','{}','--background' -WindowStyle Hidden\r\n  Write-Host 'Kestrel Host Agent installed (user-logon mode). Re-run PowerShell as Administrator to install the pre-login Boot Service.' -ForegroundColor Green\r\n}}\r\n",
+            "$ErrorActionPreference = 'Stop'\r\n$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\r\n$installDir = if ($isAdmin) {{ Join-Path $env:ProgramFiles 'Kestrel Host Agent' }} else {{ Join-Path $env:LOCALAPPDATA 'Kestrel' }}\r\nNew-Item -ItemType Directory -Force -Path $installDir | Out-Null\r\nif ($isAdmin) {{ sc.exe stop KestrelHostAgent 2>$null | Out-Null; Start-Sleep -Milliseconds 500 }}\r\nStop-Process -Name 'kestrel-agent' -Force -ErrorAction SilentlyContinue\r\nStart-Sleep -Milliseconds 300\r\n$exe = Join-Path $installDir 'kestrel-agent.exe'\r\nRemove-Item -Force (Join-Path $installDir 'kestrel-agent.exe*.old') -ErrorAction SilentlyContinue\r\n$tmpExe = Join-Path $installDir '.kestrel-agent.download.exe'\r\nWrite-Host 'Downloading kestrel-agent.exe...' -ForegroundColor Cyan\r\nInvoke-WebRequest -Uri '{}/api/downloads/kestrel-agent.exe' -OutFile $tmpExe\r\n$hdr = [IO.File]::ReadAllBytes($tmpExe)\r\nif ($hdr.Length -lt 1024 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {{ Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue; throw 'Downloaded file is not a valid Windows executable (check Pangolin bypass for /api/downloads/*)' }}\r\nMove-Item -Force $tmpExe $exe\r\n$cfgJson = @{{ server = '{}'; token = '{}'; name = '' }} | ConvertTo-Json\r\n$utf8NoBom = [Text.UTF8Encoding]::new($false)\r\n[IO.File]::WriteAllText((Join-Path $installDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\nif ($isAdmin) {{\r\n  $svcDir = Join-Path $env:ProgramData 'Kestrel'\r\n  New-Item -ItemType Directory -Force -Path $svcDir | Out-Null\r\n  [IO.File]::WriteAllText((Join-Path $svcDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\n  $oldId = Join-Path $env:APPDATA 'kestrel\\kestrel-agent\\config\\identity.json'\r\n  $svcId = Join-Path $svcDir 'agent-identity.json'\r\n  if ((Test-Path $oldId) -and -not (Test-Path $svcId)) {{ Copy-Item $oldId $svcId -Force }}\r\n  Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'KestrelHostAgent' -ErrorAction SilentlyContinue\r\n  Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{9F4E2B71-6A1C-4E33-8D20-4B9A1F7C2002}}_is1' -Recurse -Force -ErrorAction SilentlyContinue\r\n  Unregister-ScheduledTask -TaskName 'KestrelHostAgent' -Confirm:$false -ErrorAction SilentlyContinue\r\n  foreach ($oldDir in @((Join-Path $env:LOCALAPPDATA 'Programs\\Kestrel Host Agent'), (Join-Path $env:LOCALAPPDATA 'Kestrel'))) {{ if ((Test-Path $oldDir) -and ($oldDir -ne $installDir)) {{ Remove-Item -Recurse -Force $oldDir -ErrorAction SilentlyContinue }} }}\r\n  sc.exe delete KestrelHostAgent 2>$null | Out-Null\r\n  Start-Sleep -Milliseconds 400\r\n  New-Service -Name 'KestrelHostAgent' -BinaryPathName \"`\"$exe`\" --service\" -DisplayName 'Kestrel Host Agent' -Description 'Zero-port E2EE Kestrel Remote Host Agent (starts at boot before login)' -StartupType Automatic | Out-Null\r\n  sc.exe failure KestrelHostAgent reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null\r\n  Start-Service -Name 'KestrelHostAgent'\r\n  Write-Host 'Kestrel Host Agent installed as Windows Boot Service (online even at Login Screen after reboot)!' -ForegroundColor Green\r\n}} else {{\r\n  $action = New-ScheduledTaskAction -Execute $exe -Argument '--server \"{}\" --token \"{}\" --background'\r\n  $trigger = New-ScheduledTaskTrigger -AtLogOn\r\n  Register-ScheduledTask -TaskName 'KestrelHostAgent' -Action $action -Trigger $trigger -Force | Out-Null\r\n  Start-Process -FilePath $exe -ArgumentList '--server','{}','--token','{}','--background' -WindowStyle Hidden\r\n  Write-Host 'Kestrel Host Agent installed (user-logon mode). Re-run PowerShell as Administrator to install the pre-login Boot Service.' -ForegroundColor Green\r\n}}\r\n",
             base_url, ws_url, enroll_tok, ws_url, enroll_tok, ws_url, enroll_tok
         );
         return (
@@ -2198,6 +2195,8 @@ fn render_macos_install_script(
             "launchctl bootout \"gui/$CUR_UID\" \"$PLIST\" 2>/dev/null || sudo launchctl bootout \"gui/$CUR_UID\" \"$PLIST\" 2>/dev/null || launchctl unload \"$PLIST\" 2>/dev/null || true\n",
             "sudo pkill -x kestrel-agent 2>/dev/null || true\n",
             "rm -rf \"$OLD_USER_APP\"\n",
+            "# Replace the .app bundle cleanly (keeps $SYS_DATA identity & persistent signing cert intact!)\n",
+            "sudo rm -rf \"$APP_DIR\"\n",
             "sudo mkdir -p \"$APP_DIR/Contents/MacOS\" \"$APP_DIR/Contents/Resources\" \"$SYS_DATA\" /Library/LaunchAgents\n",
             "mkdir -p \"$HOME/.local/bin\"\n",
             "echo \"Downloading Kestrel Host Agent for macOS...\"\n",
@@ -2227,10 +2226,11 @@ fn render_macos_install_script(
             "  <key>NSLocalNetworkUsageDescription</key><string>Kestrel Host Agent connects to your Kestrel server over local network and supports Wake-on-LAN.</string>\n",
             "</dict></plist>\n",
             "EOF\n",
-            "OLD_ID=\"$HOME/Library/Application Support/io.kestrel.kestrel-agent/agent-identity.json\"\n",
-            "if [ -f \"$OLD_ID\" ] && [ ! -f \"$SYS_DATA/agent-identity.json\" ]; then\n",
-            "  sudo cp \"$OLD_ID\" \"$SYS_DATA/agent-identity.json\"\n",
-            "fi\n",
+            "for OLD_ID in \"$HOME/Library/Application Support/io.kestrel.kestrel-agent/identity.json\" \"$HOME/Library/Application Support/io.kestrel.kestrel-agent/agent-identity.json\"; do\n",
+            "  if [ -f \"$OLD_ID\" ] && [ ! -f \"$SYS_DATA/agent-identity.json\" ]; then\n",
+            "    sudo cp \"$OLD_ID\" \"$SYS_DATA/agent-identity.json\"\n",
+            "  fi\n",
+            "done\n",
             "sudo chown -R \"$CUR_USER\":staff \"$APP_DIR\" \"$SYS_DATA\"\n",
             "sudo chmod 775 \"$SYS_DATA\"\n",
             "[ -f \"$SYS_DATA/agent-identity.json\" ] && sudo chmod 660 \"$SYS_DATA/agent-identity.json\" || true\n",
@@ -2365,6 +2365,83 @@ fn render_macos_install_script(
     )
 }
 
+fn render_linux_install_script(
+    base_url: &str,
+    bin_name: &str,
+    ws_url: &str,
+    enroll_tok: &str,
+) -> String {
+    format!(
+        concat!(
+            "#!/usr/bin/env bash\n",
+            "set -euo pipefail\n",
+            "TMP_BIN=\"$(mktemp)\"\n",
+            "trap 'rm -f \"$TMP_BIN\"' EXIT\n",
+            "echo \"Downloading Kestrel Host Agent for Linux...\"\n",
+            "curl -fSL '{}/api/downloads/{}' -o \"$TMP_BIN\"\n",
+            "chmod 755 \"$TMP_BIN\"\n",
+            "if [ -n \"${{DISPLAY:-}}\" ] || [ -n \"${{WAYLAND_DISPLAY:-}}\" ]; then\n",
+            "  # Desktop Linux: cleanly replace binary and run as user systemd service (inherits X11/Wayland/PipeWire)\n",
+            "  systemctl --user stop kestrel-agent 2>/dev/null || true\n",
+            "  sudo systemctl disable --now kestrel-agent 2>/dev/null || true\n",
+            "  mkdir -p \"$HOME/.local/bin\" \"$HOME/.config/kestrel\" \"$HOME/.config/systemd/user\"\n",
+            "  rm -f \"$HOME/.local/bin/kestrel-agent\"\n",
+            "  mv \"$TMP_BIN\" \"$HOME/.local/bin/kestrel-agent\"\n",
+            "  printf 'KESTREL_SERVER=%s\\nKESTREL_TOKEN=%s\\n' '{}' '{}' > \"$HOME/.config/kestrel/agent.env\"\n",
+            "  chmod 600 \"$HOME/.config/kestrel/agent.env\"\n",
+            "  cat > \"$HOME/.config/systemd/user/kestrel-agent.service\" <<'EOF'\n",
+            "[Unit]\n",
+            "Description=Kestrel Zero-Port E2EE Remote Host Agent\n",
+            "After=graphical-session.target network-online.target\n",
+            "[Service]\n",
+            "Type=simple\n",
+            "EnvironmentFile=%h/.config/kestrel/agent.env\n",
+            "ExecStart=%h/.local/bin/kestrel-agent\n",
+            "Restart=always\n",
+            "RestartSec=3\n",
+            "[Install]\n",
+            "WantedBy=default.target\n",
+            "EOF\n",
+            "  systemctl --user daemon-reload\n",
+            "  systemctl --user enable --now kestrel-agent\n",
+            "  systemctl --user restart kestrel-agent\n",
+            "  loginctl enable-linger \"$USER\" 2>/dev/null || true\n",
+            "  echo \"Kestrel Host Agent cleanly installed & running as user desktop boot service (0 open ports)!\"\n",
+            "  if [ -n \"${{WAYLAND_DISPLAY:-}}\" ]; then\n",
+            "    echo \"Note (Wayland): Accept the desktop Screen Share portal prompt on first connect. For full mouse/keyboard input on Ubuntu/GNOME, X11 session is recommended.\"\n",
+            "  fi\n",
+            "else\n",
+            "  # Headless Linux server: cleanly replace binary and run as system-wide systemd boot service\n",
+            "  sudo systemctl stop kestrel-agent 2>/dev/null || true\n",
+            "  sudo rm -f /usr/local/bin/kestrel-agent\n",
+            "  sudo mv \"$TMP_BIN\" /usr/local/bin/kestrel-agent\n",
+            "  sudo chmod 755 /usr/local/bin/kestrel-agent\n",
+            "  sudo mkdir -p /etc/kestrel\n",
+            "  printf 'KESTREL_SERVER=%s\\nKESTREL_TOKEN=%s\\n' '{}' '{}' | sudo tee /etc/kestrel/agent.env >/dev/null\n",
+            "  sudo chmod 600 /etc/kestrel/agent.env\n",
+            "  sudo tee /etc/systemd/system/kestrel-agent.service >/dev/null <<'EOF'\n",
+            "[Unit]\n",
+            "Description=Kestrel Zero-Port E2EE Remote Host Agent\n",
+            "After=network-online.target\n",
+            "[Service]\n",
+            "Type=simple\n",
+            "EnvironmentFile=/etc/kestrel/agent.env\n",
+            "ExecStart=/usr/local/bin/kestrel-agent\n",
+            "Restart=always\n",
+            "RestartSec=3\n",
+            "[Install]\n",
+            "WantedBy=multi-user.target\n",
+            "EOF\n",
+            "  sudo systemctl daemon-reload\n",
+            "  sudo systemctl enable --now kestrel-agent\n",
+            "  sudo systemctl restart kestrel-agent\n",
+            "  echo \"Kestrel Host Agent cleanly installed & running as headless systemd boot service (0 open ports)!\"\n",
+            "fi\n"
+        ),
+        base_url, bin_name, ws_url, enroll_tok, ws_url, enroll_tok
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2466,17 +2543,31 @@ mod tests {
         assert!(script.contains("open -W -n \"$APP_DIR\" --args --check-permissions"));
         assert!(!script.contains("{{"));
         assert!(!script.contains("}}"));
+        let linux_script = render_linux_install_script(
+            "https://remote.example.com",
+            "kestrel-agent-linux",
+            "wss://remote.example.com/ws/agent",
+            "ksl_testtoken123",
+        );
+        assert!(linux_script.contains("TMP_BIN="));
+        assert!(!linux_script.contains("{{"));
         #[cfg(unix)]
         {
-            let tmp = std::env::temp_dir().join(format!("kestrel_mac_sh_{}.sh", std::process::id()));
-            std::fs::write(&tmp, &script).unwrap();
-            let status = std::process::Command::new("bash")
-                .args(["-n"])
-                .arg(&tmp)
-                .status()
-                .expect("bash -n should execute on unix");
-            let _ = std::fs::remove_file(&tmp);
-            assert!(status.success(), "macOS install script must pass bash -n syntax check");
+            for (tag, body) in [("mac", &script), ("linux", &linux_script)] {
+                let tmp = std::env::temp_dir().join(format!(
+                    "kestrel_{}_sh_{}.sh",
+                    tag,
+                    std::process::id()
+                ));
+                std::fs::write(&tmp, body).unwrap();
+                let status = std::process::Command::new("bash")
+                    .args(["-n"])
+                    .arg(&tmp)
+                    .status()
+                    .expect("bash -n should execute on unix");
+                let _ = std::fs::remove_file(&tmp);
+                assert!(status.success(), "{} install script must pass bash -n syntax check", tag);
+            }
         }
     }
 }

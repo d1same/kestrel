@@ -584,6 +584,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 Temporary
                               </span>
                             )}
+                            {d.online &&
+                              d.os === 'macos' &&
+                              (d.telemetry?.input_ready === false ||
+                                d.telemetry?.screen_ready === false) && (
+                                <span
+                                  title="Enable Kestrel Host Agent in macOS System Settings -> Privacy & Security"
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-400 shrink-0"
+                                >
+                                  {d.telemetry?.screen_ready === false
+                                    ? 'Screen Perm'
+                                    : 'Input Blocked'}
+                                </span>
+                              )}
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
@@ -637,11 +650,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           )}
                         </div>
 
-                        <div className="flex items-center justify-between text-[11px] font-mono text-[var(--k-text-muted)] tabular-nums">
-                          <span>
+                        <div className="flex items-center justify-between text-[11px] font-mono text-[var(--k-text-muted)] tabular-nums gap-2">
+                          <span className="truncate">
                             {d.online ? (d.latency_ms != null ? `${d.latency_ms} ms` : 'Online') : 'Offline'}
+                            {d.telemetry?.agent_build ? ` • v${d.telemetry.agent_build}` : ''}
                           </span>
-                          <span>
+                          <span className="shrink-0">
                             CPU <strong className="text-[var(--k-text)]">{cpu.toFixed(0)}%</strong> • RAM{' '}
                             <strong className="text-[var(--k-text)]">{ramPct}%</strong>
                           </span>

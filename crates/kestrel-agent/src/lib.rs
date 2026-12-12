@@ -237,6 +237,16 @@ pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Resul
     Ok(id)
 }
 
+/// Compact build identifier embedded at compile time (e.g. `0.1.0-abc1234` or `0.1.0-abc1234 (svc)`).
+pub fn agent_build_label() -> String {
+    let base = format!("{}-{}", env!("CARGO_PKG_VERSION"), env!("KESTREL_GIT_SHA"));
+    if updater::is_supervised_by_service_manager() {
+        format!("{} (svc)", base)
+    } else {
+        base
+    }
+}
+
 fn collect_telemetry(sys: &mut System, include_preview: bool) -> DeviceTelemetry {
     sys.refresh_cpu_usage();
     sys.refresh_memory();
@@ -255,6 +265,7 @@ fn collect_telemetry(sys: &mut System, include_preview: bool) -> DeviceTelemetry
     } else {
         None
     };
+    let perms = macos_permissions::check_permissions();
     DeviceTelemetry {
         cpu_percent: (cpu * 10.0).round() / 10.0,
         ram_used_mb: ram_used,
@@ -263,6 +274,9 @@ fn collect_telemetry(sys: &mut System, include_preview: bool) -> DeviceTelemetry
         monitors: capture::list_monitors(),
         mac_addresses: macs,
         preview_jpeg_b64: preview,
+        agent_build: Some(agent_build_label()),
+        input_ready: Some(perms.accessibility),
+        screen_ready: Some(perms.screen_recording),
     }
 }
 

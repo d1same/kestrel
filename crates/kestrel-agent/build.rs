@@ -1,5 +1,23 @@
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/kestrel.ico");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    let git_sha = std::env::var("GITHUB_SHA")
+        .ok()
+        .filter(|s| s.len() >= 7)
+        .map(|s| s[..7].to_string())
+        .or_else(|| {
+            std::process::Command::new("git")
+                .args(["rev-parse", "--short=7", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "dev".to_string());
+    println!("cargo:rustc-env=KESTREL_GIT_SHA={}", git_sha);
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();

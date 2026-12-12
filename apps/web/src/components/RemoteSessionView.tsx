@@ -43,6 +43,7 @@ import {
   Info,
   Power,
   SlidersHorizontal,
+  AlertTriangle,
   X,
 } from 'lucide-react';
 import { E2eeRemoteSession } from '../lib/session';
@@ -186,6 +187,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [lockOnDisconnect, setLockOnDisconnect] = useState<boolean>(false);
   const [hudCollapsed, setHudCollapsed] = useState<boolean>(false);
   const [hudMenu, setHudMenu] = useState<'none' | 'display' | 'more'>('none');
+  const [dismissPermBanner, setDismissPermBanner] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [dictating, setDictating] = useState<boolean>(false);
   const [dictationPreview, setDictationPreview] = useState<string>('');
@@ -1957,6 +1959,28 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       )}
 
       {/* Subtle Floating Action Toast & Live Voice Dictation Pill */}
+      {!backgroundOnly &&
+        !dismissPermBanner &&
+        device.os === 'macos' &&
+        (device.telemetry?.input_ready === false || device.telemetry?.screen_ready === false) && (
+          <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-amber-950/95 border border-amber-500/50 text-amber-100 text-xs shadow-xl max-w-xl">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span className="leading-snug">
+              {device.telemetry?.input_ready === false && device.telemetry?.screen_ready === false
+                ? 'macOS Screen Recording & Control permissions are missing — enable Kestrel Host Agent in System Settings → Privacy & Security.'
+                : device.telemetry?.input_ready === false
+                  ? 'macOS blocked mouse/keyboard control — enable Kestrel Host Agent in System Settings → Privacy & Security → Device Control and Data Access (Accessibility).'
+                  : 'macOS Screen Recording permission is missing — enable Kestrel Host Agent in System Settings → Privacy & Security → Screen & System Audio Recording.'}
+            </span>
+            <button
+              onClick={() => setDismissPermBanner(true)}
+              className="text-amber-300 hover:text-white shrink-0"
+              aria-label="Dismiss permission notice"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       {!backgroundOnly && actionFeedback && (
         <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none px-3.5 py-1.5 rounded-xl bg-[#131822]/95 border border-emerald-500/30 text-emerald-300 text-xs shadow-xl">
           {actionFeedback}

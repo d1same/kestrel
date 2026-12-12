@@ -74,6 +74,9 @@ export interface DeviceTelemetry {
   monitors: MonitorInfo[];
   mac_addresses: string[];
   preview_jpeg_b64?: string | null;
+  agent_build?: string | null;
+  input_ready?: boolean | null;
+  screen_ready?: boolean | null;
 }
 
 export interface DeviceSummary {

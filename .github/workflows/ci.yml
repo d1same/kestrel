@@ -27,7 +27,61 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libpipewire-0.3-dev libclang-dev libgbm-dev libdrm-dev libxdo-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
+        with:
+          components: clippy
+      - name: Rust Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rust Tests
+        run: cargo test --workspace
+      - name: Shell Script Syntax Checks (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: bash -n packaging/linux/build-deb.sh packaging/macos/build-dmg.sh
+      - name: macOS Persistent Code-Signing Smoke Check
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          TMP="$(mktemp -d)"
+          trap 'sudo security delete-certificate -c "Kestrel Local Signing" /Library/Keychains/System.keychain 2>/dev/null || true; rm -rf "$TMP"' EXIT
+          KC="$TMP/signing.keychain-db"
+          KC_PASS="$(openssl rand -hex 24)"
+          APP="$TMP/Kestrel Host Agent.app"
+          mkdir -p "$APP/Contents/MacOS"
+          cp /bin/sh "$APP/Contents/MacOS/kestrel-agent"
+          cat > "$APP/Contents/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>io.kestrel.agent</string>
+            <key>CFBundleExecutable</key><string>kestrel-agent</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+          </dict></plist>
+          EOF
+          cat > "$TMP/cert.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          x509_extensions = v3_ext
+          prompt = no
+          [dn]
+          CN = Kestrel Local Signing
+          O = Kestrel Remote
+          [v3_ext]
+          basicConstraints = critical,CA:FALSE
+          keyUsage = critical,digitalSignature
+          extendedKeyUsage = critical,codeSigning
+          EOF
+          openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout "$TMP/k.key" -out "$TMP/k.crt" -config "$TMP/cert.cnf"
+          openssl pkcs12 -export -legacy -in "$TMP/k.crt" -inkey "$TMP/k.key" -out "$TMP/k.p12" -passout "pass:$KC_PASS" 2>/dev/null \
+            || openssl pkcs12 -export -in "$TMP/k.crt" -inkey "$TMP/k.key" -out "$TMP/k.p12" -passout "pass:$KC_PASS"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security import "$TMP/k.p12" -k "$KC" -P "$KC_PASS" -T /usr/bin/codesign -A >/dev/null
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$TMP/k.crt"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC" >/dev/null
+          codesign --force --deep --keychain "$KC" --identifier io.kestrel.agent --sign "Kestrel Local Signing" "$APP"
+          codesign --verify --deep --strict "$APP"
+          codesign -dvv "$APP" 2>&1 | grep -q "Identifier=io.kestrel.agent"
+          echo "macOS persistent code-signing smoke check PASSED"
 
   web-build:
     name: Web & Android PWA Build
