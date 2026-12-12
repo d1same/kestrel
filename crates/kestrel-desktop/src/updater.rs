@@ -150,7 +150,7 @@ pub fn check_and_stage_update(server_url: &str) -> anyhow::Result<bool> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = server_url;
-        return Ok(false);
+        Ok(false)
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
