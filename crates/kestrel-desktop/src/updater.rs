@@ -5,33 +5,33 @@
 //! - Blocks semver downgrades, verifies native executable magic bytes + exact SHA-256
 //! - Stages into exclusive `create_new(true)` temp file and atomically swaps on disk
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use reqwest::Url;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use serde::Deserialize;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use sha2::{Digest, Sha256};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::collections::HashMap;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::fs::OpenOptions;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::io::Write;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::path::Path;
 #[cfg(target_os = "windows")]
 use std::path::PathBuf;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[derive(Debug, Deserialize)]
 struct DownloadManifest {
     #[serde(default)]
     artifacts: HashMap<String, ManifestEntry>,
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[derive(Debug, Deserialize)]
 struct ManifestEntry {
     #[serde(default)]
@@ -40,12 +40,12 @@ struct ManifestEntry {
     download_url: String,
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn sha256_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
     let clean = v.trim().trim_start_matches('v').split('-').next()?;
     let mut parts = clean.split('.');
@@ -56,7 +56,7 @@ fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn has_valid_magic(bytes: &[u8]) -> bool {
     if bytes.len() < 4 {
         return false;
@@ -73,13 +73,17 @@ fn has_valid_magic(bytes: &[u8]) -> bool {
             0xFEED_FACF | 0xCFFA_EDFE | 0xFEED_FACE | 0xCEFA_EDFE | 0xCAFE_BABE | 0xBEBA_FECA
         )
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        bytes[0] == 0x7F && bytes[1] == b'E' && bytes[2] == b'L' && bytes[3] == b'F'
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         false
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn platform_desktop_filename() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -88,6 +92,10 @@ fn platform_desktop_filename() -> &'static str {
     #[cfg(target_os = "macos")]
     {
         "kestrel-desktop-macos"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "kestrel-desktop-linux"
     }
 }
 
@@ -104,7 +112,7 @@ pub fn cleanup_old_binary() {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn validate_same_origin(base_url: &str, target: &str, allow_http: bool) -> anyhow::Result<Url> {
     let base = Url::parse(base_url)?;
     if base.scheme() != "https" && !(allow_http && base.scheme() == "http") {
@@ -124,7 +132,7 @@ fn validate_same_origin(base_url: &str, target: &str, allow_http: bool) -> anyho
     Ok(resolved)
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn resolve_same_origin_artifact(
     base_url: &str,
     target: &str,
@@ -143,17 +151,17 @@ fn resolve_same_origin_artifact(
     validate_same_origin(base_url, target, allow_http)
 }
 
-/// Checks `<server_base>/api/downloads/manifest.json` for a newer Windows (`kestrel-desktop.exe`)
-/// or macOS (`kestrel-desktop-macos`) Console build.
+/// Checks `<server_base>/api/downloads/manifest.json` for a newer Windows (`kestrel-desktop.exe`),
+/// macOS (`kestrel-desktop-macos`), or Linux (`kestrel-desktop-linux`) Console build.
 /// Returns `Ok(true)` if an update was downloaded, SHA-256 verified, and swapped on disk.
 pub fn check_and_stage_update(server_url: &str) -> anyhow::Result<bool> {
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = server_url;
         Ok(false)
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
         if std::env::var_os("KESTREL_NO_AUTO_UPDATE").is_some() {
             return Ok(false);
@@ -234,7 +242,7 @@ pub fn check_and_stage_update(server_url: &str) -> anyhow::Result<bool> {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn stage_and_swap(target: &Path, new_bytes: &[u8]) -> anyhow::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let nanos = std::time::SystemTime::now()
@@ -279,6 +287,14 @@ fn stage_and_swap(target: &Path, new_bytes: &[u8]) -> anyhow::Result<()> {
                 .args(["--force", "--deep", "--sign", "-"])
                 .arg(app_bundle)
                 .status();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(e) = std::fs::rename(&staging, target) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(e.into());
         }
     }
 

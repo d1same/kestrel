@@ -170,6 +170,7 @@ const MANAGED_BINS: &[&str] = &[
     "kestrel-android.apk",
     "kestrel-desktop.exe",
     "kestrel-desktop-macos",
+    "kestrel-desktop-linux",
     "kestrel-agent.exe",
     "kestrel-agent-macos",
     "kestrel-agent-linux",
@@ -1528,6 +1529,13 @@ async fn api_list_downloads(
             "Standalone ~0.7 MB viewer executable with no installer (run from USB or any folder).",
         ),
         (
+            "console-linux-bin",
+            "Kestrel Console (Linux Binary)",
+            "Linux x86_64",
+            "kestrel-desktop-linux",
+            "Standalone Linux desktop viewer binary installed automatically by the Linux Full setup script.",
+        ),
+        (
             "agent-win-portable",
             "Kestrel Host Agent (Portable .exe)",
             "Windows 10/11",
@@ -1700,6 +1708,7 @@ async fn api_download_helper(
         "kestrel-agent_0.1.0_amd64.deb",
         "kestrel-desktop.exe",
         "kestrel-desktop-macos",
+        "kestrel-desktop-linux",
         "kestrel-agent.exe",
         "kestrel-quicksupport.exe",
         "kestrel-quicksupport-windows.exe",
@@ -1781,6 +1790,7 @@ async fn api_download_helper(
     let token = q.token.unwrap_or_default();
 
     if filename == "kestrel-install-linux.sh"
+        || filename == "kestrel-install-full-linux.sh"
         || filename == "kestrel-install-macos.sh"
         || filename == "kestrel-install-full-macos.sh"
     {
@@ -1793,6 +1803,8 @@ async fn api_download_helper(
             render_macos_full_install_script(&base_url, &ws_url, &enroll_tok)
         } else if filename == "kestrel-install-macos.sh" {
             render_macos_install_script(&base_url, "kestrel-agent-macos", &ws_url, &enroll_tok)
+        } else if filename == "kestrel-install-full-linux.sh" {
+            render_linux_full_install_script(&base_url, &ws_url, &enroll_tok)
         } else {
             render_linux_install_script(&base_url, "kestrel-agent-linux", &ws_url, &enroll_tok)
         };
@@ -2427,6 +2439,54 @@ fn render_macos_install_script(
     )
 }
 
+fn render_linux_full_install_script(
+    base_url: &str,
+    ws_url: &str,
+    enroll_tok: &str,
+) -> String {
+    let console_step = format!(
+        concat!(
+            "#!/usr/bin/env bash\n",
+            "set -euo pipefail\n",
+            "echo \"=== Installing Kestrel Full (Console + 24/7 Host Agent) for Linux ===\"\n",
+            "echo \"[1/2] Downloading Kestrel Console for Linux...\"\n",
+            "TMP_CONSOLE=\"$(mktemp)\"\n",
+            "cleanup_console() {{ rm -f \"$TMP_CONSOLE\"; }}\n",
+            "trap cleanup_console EXIT\n",
+            "if curl -fSL '{}/api/downloads/kestrel-desktop-linux' -o \"$TMP_CONSOLE\" && \\\n",
+            "   od -An -tx1 -N4 \"$TMP_CONSOLE\" | tr -d ' \\n' | grep -qi '^7f454c46'; then\n",
+            "  pkill -x kestrel-desktop 2>/dev/null || true\n",
+            "  mkdir -p \"$HOME/.local/bin\" \"${{XDG_CONFIG_HOME:-$HOME/.config}}/kestrel-desktop\" \"$HOME/.local/share/applications\"\n",
+            "  mv -f \"$TMP_CONSOLE\" \"$HOME/.local/bin/kestrel-desktop\"\n",
+            "  chmod 755 \"$HOME/.local/bin/kestrel-desktop\"\n",
+            "  printf '{{\\n  \"server_url\": \"%s\"\\n}}\\n' '{}' > \"${{XDG_CONFIG_HOME:-$HOME/.config}}/kestrel-desktop/desktop.json\"\n",
+            "  cat > \"$HOME/.local/share/applications/kestrel-console.desktop\" <<EOF\n",
+            "[Desktop Entry]\n",
+            "Type=Application\n",
+            "Name=Kestrel Console\n",
+            "Comment=Private Zero-Port E2EE Remote Desktop Console\n",
+            "Exec=$HOME/.local/bin/kestrel-desktop\n",
+            "Terminal=false\n",
+            "Categories=Network;RemoteAccess;\n",
+            "EOF\n",
+            "  echo \"Installed Kestrel Console ($HOME/.local/bin/kestrel-desktop + app menu launcher, pre-configured for {})!\"\n",
+            "else\n",
+            "  echo \"WARNING: Could not download valid kestrel-desktop-linux binary; continuing with Host Agent install.\"\n",
+            "fi\n",
+            "rm -f \"$TMP_CONSOLE\"\n",
+            "trap - EXIT\n",
+            "echo \"\"\n",
+            "echo \"[2/2] Installing Kestrel Host Agent boot service...\"\n"
+        ),
+        base_url, base_url, base_url
+    );
+    let agent_script = render_linux_install_script(base_url, "kestrel-agent-linux", ws_url, enroll_tok);
+    let agent_body = agent_script
+        .strip_prefix("#!/usr/bin/env bash\nset -euo pipefail\n")
+        .unwrap_or(&agent_script);
+    format!("{}{}", console_step, agent_body)
+}
+
 fn render_linux_install_script(
     base_url: &str,
     bin_name: &str,
@@ -2623,12 +2683,23 @@ mod tests {
         );
         assert!(linux_script.contains("TMP_BIN="));
         assert!(!linux_script.contains("{{"));
+        let full_linux_script = render_linux_full_install_script(
+            "https://remote.example.com",
+            "wss://remote.example.com/ws/agent",
+            "ksl_testtoken123",
+        );
+        assert!(full_linux_script.contains("kestrel-desktop-linux"));
+        assert!(full_linux_script.contains("kestrel-console.desktop"));
+        assert!(full_linux_script.contains("TMP_BIN="));
+        assert!(!full_linux_script.contains("{{"));
+        assert!(!full_linux_script.contains("}}"));
         #[cfg(unix)]
         {
             for (tag, body) in [
                 ("mac", &script),
                 ("mac_full", &full_mac_script),
                 ("linux", &linux_script),
+                ("linux_full", &full_linux_script),
             ] {
                 let tmp = std::env::temp_dir().join(format!(
                     "kestrel_{}_sh_{}.sh",

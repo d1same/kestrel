@@ -32,6 +32,7 @@ const ADVANCED_IDS = new Set([
   'console-macos-dmg',
   'console-android-apk',
   'console-win-portable',
+  'console-linux-bin',
   'agent-win-portable',
   'agent-macos-bin',
   'agent-linux-bin',
@@ -59,6 +60,11 @@ const ADVANCED_LABELS: Record<
   'console-win-portable': {
     title: 'Console (Portable .exe)',
     subtitle: 'Standalone Windows viewer, no installer',
+    icon: Package,
+  },
+  'console-linux-bin': {
+    title: 'Console (Linux Binary)',
+    subtitle: 'Used automatically by Linux Full install script',
     icon: Package,
   },
   'agent-win-portable': {
@@ -292,7 +298,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold">1. Kestrel Full</h2>
                 <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-500 border border-emerald-500/25">
-                  Recommended for your own PC / Mac
+                  Recommended for your own PC / Mac / Linux
                 </span>
               </div>
               <p className="text-xs text-[var(--k-text-muted)] mt-0.5">
@@ -302,14 +308,14 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           {/* Windows Full */}
           <div className="p-3.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex flex-col justify-between gap-3">
-            <div className="flex items-start gap-3">
+            <div className="flex items-start gap-2.5">
               <Monitor className="w-4 h-4 text-[var(--k-text)] mt-0.5 shrink-0" />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold">Windows (Full Installer)</h3>
+                <div className="flex items-center justify-between gap-1">
+                  <h3 className="text-sm font-semibold">Windows</h3>
                   <span className="text-[11px] font-mono text-[var(--k-text-subtle)]">
                     {fullWin?.available ? formatBytes(fullWin.size_bytes) : 'Pending'}
                   </span>
@@ -326,32 +332,32 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
                 className="w-full py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center justify-center gap-1.5 transition"
               >
                 <Download className="w-3.5 h-3.5" />
-                Download Kestrel-Full-Setup.exe
+                Full-Setup.exe
               </button>
             ) : (
               <div className="w-full py-2 rounded-lg bg-[var(--k-surface)] border border-[var(--k-border)] text-xs text-[var(--k-text-subtle)] text-center">
-                Build pending — use Host Agent or sync bundled installers
+                Build pending
               </div>
             )}
           </div>
 
           {/* macOS Full */}
           <div className="p-3.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex flex-col justify-between gap-3">
-            <div className="flex items-start gap-3">
+            <div className="flex items-start gap-2.5">
               <Laptop className="w-4 h-4 text-[var(--k-text)] mt-0.5 shrink-0" />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold">macOS (Full 1-Line Install)</h3>
+                <div className="flex items-center justify-between gap-1">
+                  <h3 className="text-sm font-semibold">macOS</h3>
                   <span className="text-[11px] font-mono text-[var(--k-text-subtle)]">
                     {macAgentBin?.available ? 'Ready' : 'Pending'}
                   </span>
                 </div>
                 <p className="text-xs text-[var(--k-text-muted)] mt-0.5">
-                  Installs Console.app + Host Agent.app boot service + persistent signing cert in Terminal.
+                  Console.app + Host Agent boot LaunchAgent + signing cert.
                 </p>
               </div>
             </div>
-            <div className="flex gap-2">
+            <div className="flex gap-1.5">
               <button
                 type="button"
                 onClick={() =>
@@ -365,13 +371,57 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
                 className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center justify-center gap-1.5 transition"
               >
                 {copiedId === 'mac-full' ? <Check className="w-3.5 h-3.5" /> : <Terminal className="w-3.5 h-3.5" />}
-                {copiedId === 'mac-full' ? 'Copied — Paste in Terminal' : 'Copy Terminal Command'}
+                {copiedId === 'mac-full' ? 'Copied' : 'Copy Command'}
               </button>
               <button
                 type="button"
                 onClick={() => void triggerDownload('/api/downloads/kestrel-install-full-macos.sh', true)}
-                className="px-3 py-2 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1 shrink-0"
-                title="Download .sh script"
+                className="px-2.5 py-2 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1 shrink-0"
+                title="Download macOS Full .sh script"
+              >
+                <Download className="w-3.5 h-3.5" />
+                .sh
+              </button>
+            </div>
+          </div>
+
+          {/* Linux Full */}
+          <div className="p-3.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex flex-col justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Terminal className="w-4 h-4 text-[var(--k-text)] mt-0.5 shrink-0" />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-1">
+                  <h3 className="text-sm font-semibold">Linux</h3>
+                  <span className="text-[11px] font-mono text-[var(--k-text-subtle)]">
+                    {linuxAgentBin?.available ? 'Ready' : 'Pending'}
+                  </span>
+                </div>
+                <p className="text-xs text-[var(--k-text-muted)] mt-0.5">
+                  Console desktop app + app menu launcher + systemd boot service.
+                </p>
+              </div>
+            </div>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCopyTicketScript(
+                    'linux-full',
+                    'kestrel-install-full-linux.sh',
+                    'bash',
+                    'Linux Full Terminal command'
+                  )
+                }
+                className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center justify-center gap-1.5 transition"
+              >
+                {copiedId === 'linux-full' ? <Check className="w-3.5 h-3.5" /> : <Terminal className="w-3.5 h-3.5" />}
+                {copiedId === 'linux-full' ? 'Copied' : 'Copy Command'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void triggerDownload('/api/downloads/kestrel-install-full-linux.sh', true)}
+                className="px-2.5 py-2 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1 shrink-0"
+                title="Download Linux Full .sh script"
               >
                 <Download className="w-3.5 h-3.5" />
                 .sh

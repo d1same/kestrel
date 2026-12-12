@@ -194,10 +194,11 @@ jobs:
           sudo apt-get install -y libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libpipewire-0.3-dev libclang-dev libgbm-dev libdrm-dev libxdo-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev
       - uses: dtolnay/rust-toolchain@stable
       - run: |
-          cargo build --release -p kestrel-agent
+          cargo build --release -p kestrel-agent -p kestrel-desktop
           chmod +x packaging/linux/build-deb.sh
           ./packaging/linux/build-deb.sh dist-installers
           cp target/release/kestrel-agent dist-installers/kestrel-agent-linux
+          cp target/release/kestrel-desktop dist-installers/kestrel-desktop-linux
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-linux
@@ -205,6 +206,7 @@ jobs:
           path: |
             dist-installers/kestrel-agent_0.1.0_amd64.deb
             dist-installers/kestrel-agent-linux
+            dist-installers/kestrel-desktop-linux
 
   bundle-android:
     name: Bundle Android APK
@@ -267,6 +269,7 @@ jobs:
           test -f bundled-bins/kestrel-android.apk
           test -f bundled-bins/kestrel-desktop.exe
           test -f bundled-bins/kestrel-desktop-macos
+          test -f bundled-bins/kestrel-desktop-linux
           test -f bundled-bins/kestrel-agent.exe
           test -f bundled-bins/kestrel-quicksupport.exe
           test -f bundled-bins/kestrel-agent-macos
