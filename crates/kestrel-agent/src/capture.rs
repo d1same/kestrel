@@ -75,24 +75,169 @@ pub fn sorted_monitors() -> Vec<Monitor> {
 }
 
 /// When a Linux agent starts at boot before desktop login (`systemd --user` with linger or system
-/// service), `DISPLAY`/`WAYLAND_DISPLAY` may not be populated yet. Probe standard X11/Wayland
-/// sockets dynamically so the agent picks up the graphical session the instant a user logs in.
+/// service), `DISPLAY`/`WAYLAND_DISPLAY`/`XAUTHORITY` may not be populated yet. Probe standard
+/// X11/Wayland sockets & Xauthority cookies dynamically so the agent picks up the graphical
+/// session the instant a user logs in (including GDM/SDDM/LightDM greeters).
 #[cfg(target_os = "linux")]
 fn ensure_linux_display_env() {
-    if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        return;
-    }
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        let wayland0 = std::path::Path::new(&runtime_dir).join("wayland-0");
-        if wayland0.exists() {
-            std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+    // 1. Discover Wayland runtime dir / socket if running as system service
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            if std::path::Path::new(&runtime_dir).join("wayland-0").exists() {
+                std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+            }
+        } else if let Ok(entries) = std::fs::read_dir("/run/user") {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.join("wayland-0").exists() {
+                    std::env::set_var("XDG_RUNTIME_DIR", &p);
+                    std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+                    break;
+                }
+            }
         }
     }
-    if std::path::Path::new("/tmp/.X11-unix/X0").exists() {
-        std::env::set_var("DISPLAY", ":0");
-    } else if std::path::Path::new("/tmp/.X11-unix/X1").exists() {
-        std::env::set_var("DISPLAY", ":1");
+
+    // 2. Discover active X11 display socket (:0, :1, :2...)
+    if std::env::var_os("DISPLAY").is_none() {
+        for idx in 0..=4 {
+            let sock = format!("/tmp/.X11-unix/X{}", idx);
+            if std::path::Path::new(&sock).exists() {
+                std::env::set_var("DISPLAY", format!(":{}", idx));
+                break;
+            }
+        }
     }
+
+    // 3. Discover XAUTHORITY so X11 screen capture does not fail with Authorization Required
+    if std::env::var_os("XAUTHORITY").is_none() {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(std::path::PathBuf::from(home).join(".Xauthority"));
+        }
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            let rd = std::path::PathBuf::from(runtime_dir);
+            candidates.push(rd.join("gdm").join("Xauthority"));
+            if let Ok(rd_entries) = std::fs::read_dir(&rd) {
+                for e in rd_entries.flatten() {
+                    let name = e.file_name();
+                    if name.to_string_lossy().starts_with(".mutter-Xwaylandauth") {
+                        candidates.push(e.path());
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/run/user") {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                candidates.push(p.join("gdm").join("Xauthority"));
+                if let Ok(sub) = std::fs::read_dir(&p) {
+                    for e in sub.flatten() {
+                        if e.file_name().to_string_lossy().starts_with(".mutter-Xwaylandauth") {
+                            candidates.push(e.path());
+                        }
+                    }
+                }
+            }
+        }
+        candidates.push(std::path::PathBuf::from("/var/run/lightdm/root/:0"));
+        if let Ok(entries) = std::fs::read_dir("/run/sddm") {
+            for entry in entries.flatten() {
+                candidates.push(entry.path());
+            }
+        }
+        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+            std::env::set_var("XAUTHORITY", found);
+        }
+    }
+}
+
+/// Wake the host display on Windows (reclaim active/disconnected RDP to Console + DPMS wake),
+/// macOS (`caffeinate -u` display wake), and Linux (`xset dpms force on` + `xset s reset`),
+/// and invalidate cached capture buffers so the first frame is live non-black pixels.
+pub fn prepare_display_for_remote_session() {
+    invalidate_bounds_cache();
+    #[cfg(windows)]
+    {
+        release_gdi_scratch();
+        let _ = crate::win_service::reclaim_rdp_session_to_console();
+        crate::win_service::wake_windows_display();
+        let _ = crate::win_service::sync_thread_to_input_desktop();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/caffeinate")
+            .args(["-u", "-t", "15"])
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ensure_linux_display_env();
+        let _ = std::process::Command::new("xset")
+            .args(["dpms", "force", "on"])
+            .spawn();
+        let _ = std::process::Command::new("xset")
+            .args(["s", "reset"])
+            .spawn();
+    }
+}
+
+/// Keep the host display awake while a remote video session is actively streaming (throttled to
+/// once every 25 seconds so there is zero overhead).
+pub fn keep_display_awake_pulse() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static LAST_PULSE_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_PULSE_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 25_000 {
+        return;
+    }
+    LAST_PULSE_MS.store(now_ms, Ordering::Relaxed);
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{
+            SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+        };
+        unsafe {
+            let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/caffeinate")
+            .args(["-d", "-i", "-t", "35"])
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ensure_linux_display_env();
+        let _ = std::process::Command::new("xset")
+            .args(["s", "reset"])
+            .spawn();
+    }
+}
+
+/// Fast sampled check (~512 pixels) for an all-black RGBA image from xcap (e.g. sleeping macOS/Linux display).
+fn is_rgba_all_black(rgba: &[u8]) -> bool {
+    let pixel_count = rgba.len() / 4;
+    if pixel_count == 0 {
+        return true;
+    }
+    let step = (pixel_count / 512).max(1);
+    let mut idx = 0usize;
+    while idx < pixel_count {
+        let off = idx * 4;
+        if rgba[off] > 2 || rgba[off + 1] > 2 || rgba[off + 2] > 2 {
+            return false;
+        }
+        idx += step;
+    }
+    true
 }
 
 pub fn invalidate_bounds_cache() {
@@ -366,6 +511,7 @@ fn capture_windows_gdi_reuse(
     if is_bgra_all_black(bgra) {
         *scratch_slot = None;
         invalidate_bounds_cache();
+        let _ = crate::win_service::reclaim_rdp_session_to_console();
         crate::win_service::wake_windows_display();
         anyhow::bail!("GDI BitBlt returned all-black frame (post-RDP or sleeping display)");
     }
@@ -620,9 +766,45 @@ fn capture_monitor_internal(
     };
 
     let rgba = match rgba_res {
-        Ok(img) => img,
+        Ok(img) => {
+            if is_rgba_all_black(img.as_raw()) {
+                // Display is likely asleep or recovering from RDP/DPMS blank; wake asynchronously
+                #[cfg(target_os = "macos")]
+                let _ = std::process::Command::new("/usr/bin/caffeinate")
+                    .args(["-u", "-t", "5"])
+                    .spawn();
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = std::process::Command::new("xset")
+                        .args(["dpms", "force", "on"])
+                        .spawn();
+                }
+                #[cfg(windows)]
+                {
+                    let _ = crate::win_service::reclaim_rdp_session_to_console();
+                    crate::win_service::wake_windows_display();
+                }
+            }
+            img
+        }
         Err(e) => {
-            tracing::debug!(error = %e, "host display locked/headless; sending status frame");
+            tracing::debug!(error = %e, "host display locked/headless; waking display & sending status frame");
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("/usr/bin/caffeinate")
+                .args(["-u", "-t", "5"])
+                .spawn();
+            #[cfg(target_os = "linux")]
+            {
+                ensure_linux_display_env();
+                let _ = std::process::Command::new("xset")
+                    .args(["dpms", "force", "on"])
+                    .spawn();
+            }
+            #[cfg(windows)]
+            {
+                let _ = crate::win_service::reclaim_rdp_session_to_console();
+                crate::win_service::wake_windows_display();
+            }
             let w = max_width.unwrap_or(1280).min(1280);
             let h = (w * 9 / 16).max(180);
             let frame = generate_headless_status_frame(w, h);

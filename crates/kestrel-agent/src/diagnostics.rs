@@ -359,17 +359,89 @@ pub fn run_maintenance_command(cmd_name: &str) -> (bool, String) {
         }
         "reboot" => {
             #[cfg(target_os = "windows")]
-            let ok = {
+            {
                 use std::os::windows::process::CommandExt;
-                Command::new("shutdown")
+                // `/f` forces reboot even if an RDP session is connected or apps have unsaved dialogs;
+                // works cleanly from LocalSystem even on Winlogon lock screen (outside logged-in Windows).
+                let ok = Command::new("shutdown")
                     .creation_flags(0x0800_0000)
-                    .args(["/r", "/t", "5"])
-                    .spawn()
-                    .is_ok()
-            };
-            #[cfg(not(target_os = "windows"))]
-            let ok = Command::new("shutdown").args(["-r", "+0"]).spawn().is_ok();
-            (ok, if ok { "System reboot scheduled in 5s".into() } else { "Reboot failed (insufficient privileges)".into() })
+                    .args(["/r", "/f", "/t", "3"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                (
+                    ok,
+                    if ok {
+                        "Windows force-reboot scheduled in 3s".into()
+                    } else {
+                        "Windows reboot failed (insufficient privileges)".into()
+                    },
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let ok = Command::new("/sbin/shutdown")
+                    .args(["-r", "now"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+                    || Command::new("/usr/bin/osascript")
+                        .args(["-e", "tell application \"System Events\" to restart"])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                    || Command::new("sudo")
+                        .args(["-n", "/sbin/shutdown", "-r", "now"])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                (
+                    ok,
+                    if ok {
+                        "macOS reboot initiated".into()
+                    } else {
+                        "macOS reboot failed (grant Automation or root privileges)".into()
+                    },
+                )
+            }
+            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+            {
+                let ok = Command::new("systemctl")
+                    .args(["reboot", "--no-wall"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+                    || Command::new("dbus-send")
+                        .args([
+                            "--system",
+                            "--print-reply",
+                            "--dest=org.freedesktop.login1",
+                            "/org/freedesktop/login1",
+                            "org.freedesktop.login1.Manager.Reboot",
+                            "boolean:true",
+                        ])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                    || Command::new("sudo")
+                        .args(["-n", "shutdown", "-r", "now"])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                    || Command::new("shutdown")
+                        .args(["-r", "now"])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                (
+                    ok,
+                    if ok {
+                        "Linux reboot initiated".into()
+                    } else {
+                        "Linux reboot failed (insufficient logind/root privileges)".into()
+                    },
+                )
+            }
         }
         _ => (false, format!("Unknown maintenance action: {}", cmd_name)),
     }

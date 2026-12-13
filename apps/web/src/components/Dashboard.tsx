@@ -33,6 +33,7 @@ import {
   ShieldCheck,
   PanelLeftClose,
   PanelLeftOpen,
+  RotateCw,
 } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
 import {
@@ -445,6 +446,22 @@ export const Dashboard: React.FC<DashboardProps> = ({
       showToast(`Revoked ${device.name}`);
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'Failed to revoke device');
+    }
+  };
+
+  const handleRebootDevice = async (device: DeviceSummary) => {
+    if (
+      !window.confirm(
+        `Force-reboot ${device.name} now?\n\nAny unsaved work will be closed, and the agent will automatically reconnect once booted (even at the login screen).`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await api.rebootDevice(device.device_id);
+      showToast(res.message || `Reboot sent to ${device.name}`);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : `Failed to reboot ${device.name}`);
     }
   };
 
@@ -931,6 +948,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
+                            {d.online && d.access_mode === 'permanent' && (
+                              <button
+                                onClick={() => void handleRebootDevice(d)}
+                                aria-label={`Reboot ${d.name}`}
+                                title="Force Reboot Computer (works even without opening a remote desktop)"
+                                className="p-1 rounded text-[var(--k-text-subtle)] hover:text-amber-400 hover:bg-amber-500/10"
+                              >
+                                <RotateCw className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             <button
                               onClick={() => handleRevokeDevice(d)}
                               aria-label={`Remove ${d.name}`}

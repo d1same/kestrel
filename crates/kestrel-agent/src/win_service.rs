@@ -45,6 +45,20 @@ pub fn wake_windows_display() {
     imp::wake_windows_display();
 }
 
+/// Reclaim an active or disconnected Windows RDP session back to the physical console (`tscon`)
+/// when running as `LocalSystem` (boot service child), so a connecting Kestrel viewer cleanly
+/// takes over live desktop pixels instead of seeing a black screen. Throttled to once every 5s.
+pub fn reclaim_rdp_session_to_console() -> bool {
+    #[cfg(windows)]
+    {
+        imp::reclaim_rdp_session_to_console()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Entry point for `kestrel-agent.exe --service` (invoked by Windows SCM).
 pub fn run_windows_service() -> anyhow::Result<()> {
     #[cfg(windows)]
@@ -112,8 +126,8 @@ mod imp {
         SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
     };
     use windows_sys::Win32::System::RemoteDesktop::{
-        WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
-        WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+        WTSActive, WTSDisconnected, WTSEnumerateSessionsW, WTSFreeMemory,
+        WTSGetActiveConsoleSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
     };
     use windows_sys::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
@@ -156,6 +170,7 @@ mod imp {
     static SESSION_CHANGED: AtomicBool = AtomicBool::new(false);
     static FORCE_RESPAWN: AtomicBool = AtomicBool::new(false);
     static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_RECLAIM_MS: AtomicU64 = AtomicU64::new(0);
     static STATUS_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
     thread_local! {
@@ -250,6 +265,92 @@ mod imp {
                 &mut result,
             );
         }
+    }
+
+    unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < 256 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        String::from_utf16_lossy(slice)
+    }
+
+    pub fn reclaim_rdp_session_to_console() -> bool {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = LAST_RECLAIM_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < 5_000 {
+            return false;
+        }
+
+        let target_sid: Option<u32> = unsafe {
+            let mut ptr: *mut WTS_SESSION_INFOW = null_mut();
+            let mut count: u32 = 0;
+            if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut ptr, &mut count) == 0
+                || ptr.is_null()
+            {
+                return false;
+            }
+            let sessions = std::slice::from_raw_parts(ptr, count as usize);
+            let mut active_console_exists = false;
+            let mut active_rdp_sid: Option<u32> = None;
+            let mut disconnected_user_sid: Option<u32> = None;
+
+            for s in sessions {
+                if s.SessionId == 0 {
+                    continue;
+                }
+                let station = wide_ptr_to_string(s.pWinStationName);
+                let station_upper = station.to_ascii_uppercase();
+                if s.State == WTSActive && station_upper == "CONSOLE" {
+                    active_console_exists = true;
+                } else if s.State == WTSActive && station_upper.starts_with("RDP") {
+                    active_rdp_sid = Some(s.SessionId);
+                } else if s.State == WTSDisconnected && disconnected_user_sid.is_none() {
+                    disconnected_user_sid = Some(s.SessionId);
+                }
+            }
+            WTSFreeMemory(ptr.cast());
+
+            // 1) Someone is currently connected via RDP -> take over back to physical Console GPU.
+            // 2) Someone previously disconnected from RDP leaving no active Console user -> reclaim it.
+            if let Some(sid) = active_rdp_sid {
+                Some(sid)
+            } else if !active_console_exists {
+                disconnected_user_sid
+            } else {
+                None
+            }
+        };
+
+        let Some(sid) = target_sid else {
+            return false;
+        };
+        LAST_RECLAIM_MS.store(now_ms, Ordering::Relaxed);
+
+        use std::os::windows::process::CommandExt;
+        let tscon = std::env::var("SystemRoot")
+            .map(|r| format!(r"{}\System32\tscon.exe", r))
+            .unwrap_or_else(|_| r"C:\Windows\System32\tscon.exe".to_string());
+        let ok = std::process::Command::new(&tscon)
+            .creation_flags(0x0800_0000)
+            .args([&sid.to_string(), "/dest:console"])
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        if ok {
+            tracing::info!(session_id = sid, "reclaimed RDP/disconnected session to physical console via tscon");
+            std::thread::sleep(Duration::from_millis(350));
+            wake_windows_display();
+            let _ = sync_thread_to_input_desktop();
+        }
+        ok
     }
 
     /// Choose the best interactive Windows session to host the capture/input child:

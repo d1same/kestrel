@@ -256,6 +256,11 @@ pub enum SignalMessage {
     WakeOnLan {
         mac_address: String,
     },
+    /// Authenticated out-of-band host maintenance action (e.g. `"reboot"`) from Fleet Dashboard
+    /// so operators can reboot Windows/macOS/Linux hosts even without opening a remote desktop session.
+    HostAction {
+        action: String,
+    },
     /// Live ping/pong for latency display.
     Ping {
         nonce: u64,

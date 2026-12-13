@@ -338,6 +338,23 @@ const DESKTOP_INIT_SCRIPT: &str = r#"
 
 type SavedWindowBounds = Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>;
 
+fn minimize_window(win: &Window) {
+    #[cfg(windows)]
+    {
+        // Bypass tao's Windows `set_minimized(true)` bug where `apply_diff` calls `SW_SHOW`
+        // right after `SW_MINIMIZE` when `WindowFlags::VISIBLE` is set.
+        use tao::platform::windows::WindowExtWindows;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+        unsafe {
+            ShowWindow(win.hwnd() as _, SW_MINIMIZE);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        win.set_minimized(true);
+    }
+}
+
 fn toggle_window_fullscreen(win: &Window, wv: &WebView, saved_bounds: &mut SavedWindowBounds) {
     let currently_fs = win.fullscreen().is_some();
     if !currently_fs {
@@ -571,9 +588,9 @@ fn main() -> anyhow::Result<()> {
             Event::UserEvent(UserEvent::MinimizeWindow(target_id)) => {
                 let tid = target_id.unwrap_or(main_window_id);
                 if tid == main_window_id {
-                    window.set_minimized(true);
+                    minimize_window(&window);
                 } else if let Some((swin, _, _)) = secondary_windows.get(&tid) {
-                    swin.set_minimized(true);
+                    minimize_window(swin);
                 }
             }
             Event::UserEvent(UserEvent::ShowLauncher) => {

@@ -1178,6 +1178,52 @@ async fn api_wake_device(
     .into_response()
 }
 
+async fn api_reboot_device(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> Response {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(agent) = state.agents.get(&device_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Device is offline" })),
+        )
+            .into_response();
+    };
+    let device_name = agent.name.clone();
+    let sent = agent
+        .tx
+        .try_send(OutgoingWs::Signal(SignalMessage::HostAction {
+            action: "reboot".into(),
+        }))
+        .is_ok();
+    drop(agent);
+    if !sent {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": "Failed to deliver reboot command to agent" })),
+        )
+            .into_response();
+    }
+    let ip = extract_client_ip(&state, &headers, addr);
+    let _ = state.db.append_audit(
+        &auth.username,
+        "device_reboot",
+        Some(&device_id),
+        Some(&ip),
+        &format!("Sent remote force-reboot to {}", device_name),
+    );
+    Json(serde_json::json!({
+        "ok": true,
+        "message": format!("Reboot command sent to {} — it will reconnect automatically after boot", device_name),
+    }))
+    .into_response()
+}
+
 fn send_wol_packet_bytes(mac: &[u8; 6]) -> anyhow::Result<()> {
     let mut packet = [0xFFu8; 102];
     for i in 0..16 {
@@ -2123,6 +2169,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/devices/{device_id}", delete(api_delete_device))
         .route("/api/devices/{device_id}/meta", axum::routing::put(api_update_device_meta))
         .route("/api/devices/{device_id}/wol", post(api_wake_device))
+        .route("/api/devices/{device_id}/reboot", post(api_reboot_device))
         .route(
             "/api/support-links",
             get(api_list_support_links).post(api_create_support_link),

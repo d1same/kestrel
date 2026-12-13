@@ -800,6 +800,19 @@ async fn run_connection_once(
                         send_wol_local(&mac_address);
                     }
 
+                    SignalMessage::HostAction { action } => {
+                        // Strict allowlist for out-of-band Fleet Dashboard commands (never arbitrary shell)
+                        if action == "reboot" && config.access_mode == AccessMode::Permanent {
+                            info!("executing authenticated remote reboot from Fleet Dashboard");
+                            tokio::task::spawn_blocking(|| {
+                                let (ok, msg) = diagnostics::run_maintenance_command("reboot");
+                                if !ok {
+                                    warn!(message = %msg, "remote reboot command failed");
+                                }
+                            });
+                        }
+                    }
+
                     SignalMessage::SessionRequest {
                         session_id,
                         controller_name,
@@ -874,6 +887,15 @@ async fn run_connection_once(
                         let input_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
                         let last_clipboard = Arc::new(Mutex::new(String::new()));
                         let (stop_tx, stop_rx) = watch::channel(false);
+
+                        if granted_caps.view_screen {
+                            // Wake sleeping displays (Windows/macOS/Linux) and reclaim active/disconnected
+                            // Windows RDP sessions back to the physical console GPU BEFORE enumerating monitors!
+                            let _ = tokio::task::spawn_blocking(
+                                capture::prepare_display_for_remote_session,
+                            )
+                            .await;
+                        }
 
                         let monitors = capture::list_monitors();
                         let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::SessionAccept {
@@ -1223,6 +1245,7 @@ fn spawn_video_streamer(
                 let _ = input_wake.1.wait_timeout(guard, Duration::from_millis(120));
                 continue;
             }
+            capture::keep_display_awake_pulse();
 
             // Real-time congestion control: keep max 1-2 video frames in flight (zero bufferbloat!)
             let in_flight = pending_video.load(Ordering::Relaxed);

@@ -198,6 +198,11 @@ export const api = {
       `/api/devices/${encodeURIComponent(deviceId)}/wol`,
       { method: 'POST', body: JSON.stringify({ mac_address }) }
     ),
+  rebootDevice: (deviceId: string) =>
+    req<{ ok: boolean; message: string }>(
+      `/api/devices/${encodeURIComponent(deviceId)}/reboot`,
+      { method: 'POST' }
+    ),
   listSupportLinks: () => req<SupportLinkRecord[]>('/api/support-links'),
   createSupportLink: (label: string, allow_permanent: boolean, expires_in_mins: number) =>
     req<SupportLinkRecord>('/api/support-links', {
