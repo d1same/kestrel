@@ -256,14 +256,27 @@ impl FileManager {
             .filter(|n| !n.is_empty() && n != "." && n != ".." && !is_windows_reserved_name(n))
             .unwrap_or_else(|| "uploaded.bin".into());
 
-        let dir = match Self::resolve_path(dest_dir, confined) {
-            Ok(d) => d,
-            Err(e) => {
-                return E2eePayload::FileTransferAck {
-                    transfer_id,
-                    ok: false,
-                    message: e.to_string(),
-                };
+        let dir = if let Some(batch_id) = dest_dir.strip_prefix("__kestrel_clipboard__/") {
+            match crate::clipboard::clipboard_staging_dir(batch_id) {
+                Some(d) => d,
+                None => {
+                    return E2eePayload::FileTransferAck {
+                        transfer_id,
+                        ok: false,
+                        message: "invalid clipboard staging batch id".into(),
+                    };
+                }
+            }
+        } else {
+            match Self::resolve_path(dest_dir, confined) {
+                Ok(d) => d,
+                Err(e) => {
+                    return E2eePayload::FileTransferAck {
+                        transfer_id,
+                        ok: false,
+                        message: e.to_string(),
+                    };
+                }
             }
         };
 

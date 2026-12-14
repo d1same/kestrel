@@ -258,6 +258,12 @@ export interface FileEntry {
   modified?: number | null;
 }
 
+export interface ClipboardFileEntry {
+  name: string;
+  path: string;
+  size: number;
+}
+
 export interface AuthStatus {
   initialized: boolean;
   authenticated: boolean;
@@ -353,6 +359,9 @@ export type E2eePayload =
     }
   | { kind: 'text_input'; text: string }
   | { kind: 'clipboard_sync'; text: string }
+  | { kind: 'clipboard_image'; png_b64: string; width: number; height: number }
+  | { kind: 'clipboard_files_offer'; batch_id: string; files: ClipboardFileEntry[] }
+  | { kind: 'clipboard_files_stage'; batch_id: string; filenames: string[] }
   | { kind: 'file_list_req'; req_id: string; path: string }
   | { kind: 'file_list_resp'; req_id: string; path: string; entries: FileEntry[]; error?: string | null }
   | { kind: 'file_download_req'; transfer_id: string; path: string }

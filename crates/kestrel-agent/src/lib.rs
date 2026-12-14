@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod capture;
+pub mod clipboard;
 pub mod diagnostics;
 pub mod files;
 pub mod input;
@@ -332,7 +333,7 @@ struct PeerSession {
     stop_tx: watch::Sender<bool>,
     audio_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     privacy: privacy::PrivacyController,
-    last_clipboard: Arc<Mutex<String>>,
+    clipboard_tracker: Arc<Mutex<clipboard::ClipboardTracker>>,
     file_mgr: Arc<Mutex<files::FileManager>>,
     shell_mgr: Arc<Mutex<shell::ShellManager>>,
 }
@@ -960,7 +961,7 @@ async fn run_connection_once(
                         let granted_arc = Arc::new(Mutex::new(granted_caps));
                         let stream_cfg = Arc::new(Mutex::new(StreamSettings::default()));
                         let input_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
-                        let last_clipboard = Arc::new(Mutex::new(String::new()));
+                        let clipboard_tracker = Arc::new(Mutex::new(clipboard::ClipboardTracker::default()));
                         let (stop_tx, stop_rx) = watch::channel(false);
 
                         if granted_caps.view_screen {
@@ -1002,7 +1003,7 @@ async fn run_connection_once(
                                 Arc::clone(&cipher),
                                 Arc::clone(&granted_arc),
                                 Arc::clone(&control.capabilities),
-                                Arc::clone(&last_clipboard),
+                                Arc::clone(&clipboard_tracker),
                                 out_tx.clone(),
                                 stop_rx,
                             );
@@ -1026,7 +1027,7 @@ async fn run_connection_once(
                                 stop_tx,
                                 audio_stop_tx: Arc::new(Mutex::new(None)),
                                 privacy: privacy::PrivacyController::new(),
-                                last_clipboard,
+                                clipboard_tracker,
                                 file_mgr: Arc::new(Mutex::new(files::FileManager::new())),
                                 shell_mgr: Arc::new(Mutex::new(shell::ShellManager::new())),
                             },
@@ -1213,24 +1214,22 @@ fn send_binary_video_frame(
 }
 
 /// Lightweight host-to-client clipboard watcher (runs only during an active session).
-/// Polls every 600ms and sends E2EE `ClipboardSync` when the remote host's clipboard text changes.
+/// Polls every 450ms and sends E2EE `ClipboardSync` (text) or `ClipboardImage` (PNG) when changed.
 fn spawn_clipboard_watcher(
     session_id: String,
     cipher: Arc<Mutex<SessionCipher>>,
     granted_caps: Arc<Mutex<Capabilities>>,
     live_host_caps: Arc<Mutex<Capabilities>>,
-    last_clipboard: Arc<Mutex<String>>,
+    tracker: Arc<Mutex<clipboard::ClipboardTracker>>,
     out_tx: mpsc::UnboundedSender<AgentOutbound>,
     stop_rx: watch::Receiver<bool>,
 ) {
     std::thread::spawn(move || {
         if let Ok(mut cb) = arboard::Clipboard::new() {
-            if let Ok(initial) = cb.get_text() {
-                *last_clipboard.lock().unwrap() = initial;
-            }
+            clipboard::seed_tracker(&mut cb, &tracker);
         }
         while !*stop_rx.borrow() {
-            std::thread::sleep(Duration::from_millis(600));
+            std::thread::sleep(Duration::from_millis(450));
             if *stop_rx.borrow() {
                 break;
             }
@@ -1242,23 +1241,31 @@ fn spawn_clipboard_watcher(
                 continue;
             }
             if let Ok(mut cb) = arboard::Clipboard::new() {
-                if let Ok(text) = cb.get_text() {
-                    if text.is_empty() || text.len() > 256 * 1024 {
-                        continue;
-                    }
-                    let mut last = last_clipboard.lock().unwrap();
-                    if *last != text {
-                        *last = text.clone();
-                        drop(last);
-                        let payload = E2eePayload::ClipboardSync { text };
-                        send_encrypted_payload(
-                            &session_id,
-                            ChannelId::Clipboard,
-                            &payload,
-                            &cipher,
-                            &out_tx,
-                        );
-                    }
+                if let Some(change) =
+                    clipboard::poll_clipboard_change(&mut cb, &tracker, eff.file_transfer)
+                {
+                    let payload = match change {
+                        clipboard::ClipboardChange::Text(text) => E2eePayload::ClipboardSync { text },
+                        clipboard::ClipboardChange::Image {
+                            png_b64,
+                            width,
+                            height,
+                        } => E2eePayload::ClipboardImage {
+                            png_b64,
+                            width,
+                            height,
+                        },
+                        clipboard::ClipboardChange::Files { batch_id, files } => {
+                            E2eePayload::ClipboardFilesOffer { batch_id, files }
+                        }
+                    };
+                    send_encrypted_payload(
+                        &session_id,
+                        ChannelId::Clipboard,
+                        &payload,
+                        &cipher,
+                        &out_tx,
+                    );
                 }
             }
         }
@@ -1828,10 +1835,22 @@ fn handle_e2ee_payload(
             wake_capture(&sess.input_wake);
         }
         E2eePayload::ClipboardSync { text } if caps.clipboard => {
-            *sess.last_clipboard.lock().unwrap() = text.clone();
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set_text(text);
-            }
+            clipboard::write_host_text(text, &sess.clipboard_tracker);
+        }
+        E2eePayload::ClipboardImage { png_b64, .. } if caps.clipboard => {
+            let tracker = Arc::clone(&sess.clipboard_tracker);
+            tokio::task::spawn_blocking(move || {
+                clipboard::write_host_image_png_b64(&png_b64, &tracker);
+            });
+        }
+        E2eePayload::ClipboardFilesStage {
+            batch_id,
+            filenames,
+        } if caps.clipboard && caps.file_transfer => {
+            let tracker = Arc::clone(&sess.clipboard_tracker);
+            tokio::task::spawn_blocking(move || {
+                clipboard::stage_host_files_to_clipboard(&batch_id, &filenames, &tracker);
+            });
         }
         E2eePayload::FileListReq { req_id, path } if caps.file_transfer => {
             let confined = !caps.shell;

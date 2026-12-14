@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard;
 mod updater;
 
 use clap::Parser;
@@ -59,6 +60,7 @@ enum UserEvent {
     UpdateReady,
     UpdateNeedsInstaller,
     RestartApp,
+    NativeClipboard(Option<WindowId>, String),
 }
 
 fn config_path() -> PathBuf {
@@ -325,6 +327,7 @@ const LAUNCHER_HTML: &str = r#"<!doctype html>
 /// without browser tab interception (`F11` fullscreen, `Ctrl+Shift+L` server switcher).
 const DESKTOP_INIT_SCRIPT: &str = r#"
   window.__KESTREL_DESKTOP__ = true;
+  window.__KESTREL_NATIVE_CLIPBOARD__ = true;
   window.__KESTREL_FULLSCREEN__ = false;
   window.addEventListener('keydown', (e) => {
     if (e.key === 'F11') {
@@ -593,6 +596,128 @@ fn toggle_window_fullscreen(win: &Window, wv: &WebView, state: &mut WindowUiStat
     }
 }
 
+enum StageCmd {
+    Chunk {
+        batch_id: String,
+        filename: String,
+        is_first: bool,
+        data_b64: String,
+    },
+    Commit {
+        batch_id: String,
+        filenames: Vec<String>,
+    },
+}
+
+fn handle_clipboard_ipc(
+    body: &str,
+    win_id: WindowId,
+    cb: &Arc<clipboard::DesktopClipboard>,
+    stage_tx: &std::sync::mpsc::Sender<StageCmd>,
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+) -> bool {
+    if body == "clipboard_watch:on" {
+        let cb_bg = Arc::clone(cb);
+        std::thread::spawn(move || cb_bg.set_watching(true));
+        return true;
+    }
+    if body == "clipboard_watch:off" {
+        cb.set_watching(false);
+        return true;
+    }
+    if let Some(rest) = body.strip_prefix("clipboard_read:") {
+        let (req_id_raw, force_raw) = rest.split_once('|').unwrap_or((rest, "0"));
+        let req_id = if req_id_raw.is_empty() {
+            None
+        } else {
+            Some(req_id_raw.chars().take(64).collect())
+        };
+        let force = force_raw == "1";
+        let cb_bg = Arc::clone(cb);
+        let p = proxy.clone();
+        std::thread::spawn(move || {
+            let ev = cb_bg.read_current(req_id, force);
+            if let Ok(json) = serde_json::to_string(&ev) {
+                let _ = p.send_event(UserEvent::NativeClipboard(Some(win_id), json));
+            }
+        });
+        return true;
+    }
+    if let Some(rest) = body.strip_prefix("clipboard_read_file_chunk:") {
+        // Format: <req_id>|<offset>|<len>|<path>
+        let mut parts = rest.splitn(4, '|');
+        if let (Some(req_id), Some(off_s), Some(len_s), Some(path)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            if let (Ok(offset), Ok(len)) = (off_s.parse::<u64>(), len_s.parse::<usize>()) {
+                let req_owned: String = req_id.chars().take(64).collect();
+                let path_owned = path.to_string();
+                let cb_bg = Arc::clone(cb);
+                let p = proxy.clone();
+                std::thread::spawn(move || {
+                    let ev = cb_bg.read_allowed_file_chunk(req_owned, &path_owned, offset, len);
+                    if let Ok(json) = serde_json::to_string(&ev) {
+                        let _ = p.send_event(UserEvent::NativeClipboard(Some(win_id), json));
+                    }
+                });
+            }
+        }
+        return true;
+    }
+    if let Some(rest) = body.strip_prefix("clipboard_stage_chunk:") {
+        // Format: <batch_id>|<is_first:0|1>|<filename>|<data_b64>
+        let mut parts = rest.splitn(4, '|');
+        if let (Some(batch_id), Some(first_s), Some(filename), Some(data_b64)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            let _ = stage_tx.send(StageCmd::Chunk {
+                batch_id: batch_id.to_string(),
+                filename: filename.to_string(),
+                is_first: first_s == "1",
+                data_b64: data_b64.to_string(),
+            });
+        }
+        return true;
+    }
+    if let Some(rest) = body.strip_prefix("clipboard_stage_commit:") {
+        // Format: <batch_id>|<file1>\n<file2>
+        if let Some((batch_id, names_raw)) = rest.split_once('|') {
+            let filenames: Vec<String> = names_raw
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            let _ = stage_tx.send(StageCmd::Commit {
+                batch_id: batch_id.to_string(),
+                filenames,
+            });
+        }
+        return true;
+    }
+    if let Some(text) = body.strip_prefix("clipboard_set_text:") {
+        let owned = text.to_string();
+        let cb_bg = Arc::clone(cb);
+        std::thread::spawn(move || cb_bg.write_text(owned));
+        return true;
+    }
+    if let Some(png_b64) = body.strip_prefix("clipboard_set_image:") {
+        let owned = png_b64.to_string();
+        let cb_bg = Arc::clone(cb);
+        std::thread::spawn(move || cb_bg.write_image_png_b64(&owned));
+        return true;
+    }
+    false
+}
+
+fn dispatch_native_clipboard(wv: &WebView, payload_json: &str) {
+    let script = format!(
+        "window.dispatchEvent(new CustomEvent('kestrel-native-clipboard',{{detail:{}}}));",
+        payload_json
+    );
+    let _ = wv.evaluate_script(&script);
+}
+
 fn main() -> anyhow::Result<()> {
     updater::cleanup_old_binary();
     let cli = Cli::parse();
@@ -674,7 +799,51 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    let desktop_clipboard = Arc::new(clipboard::DesktopClipboard::new());
+    let (stage_tx, stage_rx) = std::sync::mpsc::channel::<StageCmd>();
+
+    // Single ordered worker for staging downloaded remote clipboard files & committing to OS clipboard
+    {
+        let cb_stage = Arc::clone(&desktop_clipboard);
+        std::thread::spawn(move || {
+            while let Ok(cmd) = stage_rx.recv() {
+                match cmd {
+                    StageCmd::Chunk {
+                        batch_id,
+                        filename,
+                        is_first,
+                        data_b64,
+                    } => {
+                        cb_stage.stage_download_chunk(&batch_id, &filename, is_first, &data_b64);
+                    }
+                    StageCmd::Commit {
+                        batch_id,
+                        filenames,
+                    } => {
+                        cb_stage.commit_staged_files(&batch_id, &filenames);
+                    }
+                }
+            }
+        });
+    }
+
+    // Background native OS clipboard watcher (active ONLY while a remote session is open; 0% CPU when idle)
+    {
+        let cb_watch = Arc::clone(&desktop_clipboard);
+        let cb_proxy = proxy.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(450));
+            if let Some(ev) = cb_watch.poll_change() {
+                if let Ok(json) = serde_json::to_string(&ev) {
+                    let _ = cb_proxy.send_event(UserEvent::NativeClipboard(None, json));
+                }
+            }
+        });
+    }
+
     let ipc_proxy = proxy.clone();
+    let ipc_clipboard = Arc::clone(&desktop_clipboard);
+    let ipc_stage_tx = stage_tx.clone();
     let ipc_launcher_active = Arc::clone(&launcher_active);
     let ipc_allowed_origin = Arc::clone(&allowed_origin);
     let nav_launcher_active = Arc::clone(&launcher_active);
@@ -734,6 +903,14 @@ fn main() -> anyhow::Result<()> {
                 let _ = ipc_proxy.send_event(UserEvent::ShowLauncher);
             } else if body == "restart_app" {
                 let _ = ipc_proxy.send_event(UserEvent::RestartApp);
+            } else if handle_clipboard_ipc(
+                body,
+                main_window_id,
+                &ipc_clipboard,
+                &ipc_stage_tx,
+                &ipc_proxy,
+            ) {
+                // Handled by native OS clipboard bridge
             } else if let Some(spec) = body.strip_prefix("spread_monitors:") {
                 let parts: Vec<&str> = spec.splitn(3, '|').collect();
                 if parts.len() == 3 && is_safe_device_id(parts[1]) {
@@ -895,6 +1072,8 @@ fn main() -> anyhow::Result<()> {
                     let sec_nav_allowed = Arc::clone(&spread_allowed_origin);
                     let sec_popup_allowed = Arc::clone(&spread_allowed_origin);
                     let sec_proxy = loop_proxy.clone();
+                    let sec_cb = Arc::clone(&desktop_clipboard);
+                    let sec_stage = stage_tx.clone();
                     let sec_wv = WebViewBuilder::with_web_context(&mut web_context)
                         .with_background_color((9, 9, 11, 255))
                         .with_initialization_script(DESKTOP_INIT_SCRIPT)
@@ -911,6 +1090,8 @@ fn main() -> anyhow::Result<()> {
                                 let _ = sec_proxy.send_event(UserEvent::ToggleFullscreen(Some(sec_id)));
                             } else if r.body() == "minimize_window" {
                                 let _ = sec_proxy.send_event(UserEvent::MinimizeWindow(Some(sec_id)));
+                            } else {
+                                handle_clipboard_ipc(r.body(), sec_id, &sec_cb, &sec_stage, &sec_proxy);
                             }
                         })
                         .with_url(&target_url)
@@ -941,6 +1122,8 @@ fn main() -> anyhow::Result<()> {
                     let sec_nav_allowed = Arc::clone(&spread_allowed_origin);
                     let sec_popup_allowed = Arc::clone(&spread_allowed_origin);
                     let sec_proxy = loop_proxy.clone();
+                    let sec_cb = Arc::clone(&desktop_clipboard);
+                    let sec_stage = stage_tx.clone();
                     if let Ok(wv) = WebViewBuilder::with_web_context(&mut web_context)
                         .with_background_color((9, 9, 11, 255))
                         .with_initialization_script(DESKTOP_INIT_SCRIPT)
@@ -957,6 +1140,8 @@ fn main() -> anyhow::Result<()> {
                                 let _ = sec_proxy.send_event(UserEvent::ToggleFullscreen(Some(sec_id)));
                             } else if r.body() == "minimize_window" {
                                 let _ = sec_proxy.send_event(UserEvent::MinimizeWindow(Some(sec_id)));
+                            } else {
+                                handle_clipboard_ipc(r.body(), sec_id, &sec_cb, &sec_stage, &sec_proxy);
                             }
                         })
                         .with_url(&url)
@@ -992,6 +1177,18 @@ fn main() -> anyhow::Result<()> {
                         document.getElementById('ksl-upd-x').onclick = function(){ b.remove(); };
                     })();"#,
                 );
+            }
+            Event::UserEvent(UserEvent::NativeClipboard(target_id, payload_json)) => {
+                match target_id {
+                    Some(tid) if tid != main_window_id => {
+                        if let Some((_, swv, _)) = secondary_windows.get(&tid) {
+                            dispatch_native_clipboard(swv, &payload_json);
+                        }
+                    }
+                    _ => {
+                        dispatch_native_clipboard(&webview, &payload_json);
+                    }
+                }
             }
             Event::UserEvent(UserEvent::RestartApp) => {
                 if let Ok(exe) = std::env::current_exe() {

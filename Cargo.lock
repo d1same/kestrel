@@ -3142,7 +3142,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-agent"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3175,7 +3175,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-crypto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3193,12 +3193,16 @@ dependencies = [
 
 [[package]]
 name = "kestrel-desktop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
+ "arboard",
+ "base64 0.22.1",
+ "blake3",
  "clap",
  "directories",
  "hex",
+ "image",
  "kestrel-proto",
  "reqwest",
  "rustls",
@@ -3213,14 +3217,14 @@ dependencies = [
 
 [[package]]
 name = "kestrel-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "kestrel-quicksupport"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3235,7 +3239,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "argon2",

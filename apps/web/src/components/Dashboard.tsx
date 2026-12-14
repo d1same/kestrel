@@ -38,6 +38,8 @@ import {
   ArrowUpCircle,
   CheckSquare,
   FolderKanban,
+  Wrench,
+  Loader2,
 } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
 import {
@@ -49,6 +51,7 @@ import { buildAgentWsUrl, buildPublicBaseUrl, copyText } from '../lib/clipboard'
 import {
   AuditLogEntry,
   Capabilities,
+  DevicePatchCacheEntry,
   DeviceSummary,
   FleetPolicies,
   SupportLinkRecord,
@@ -57,7 +60,7 @@ import { SupportLinkModal } from './SupportLinkModal';
 import { RemoteSessionView } from './RemoteSessionView';
 import { SettingsPanel } from './SettingsPanel';
 import { DownloadsPanel } from './DownloadsPanel';
-import { RmmPanel } from './RmmPanel';
+import { RmmBackgroundStatus, RmmPanel } from './RmmPanel';
 
 interface DashboardProps {
   username: string;
@@ -105,6 +108,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [selectedDeviceIds, setSelectedDeviceIds] = useState<string[]>([]);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [updatingAllAgents, setUpdatingAllAgents] = useState(false);
+  const [rmmFocus, setRmmFocus] = useState<{ deviceId: string | null; nonce: number }>({
+    deviceId: null,
+    nonce: 0,
+  });
+  const [rmmPatchMap, setRmmPatchMap] = useState<Record<string, DevicePatchCacheEntry>>({});
+  const [rmmStatus, setRmmStatus] = useState<RmmBackgroundStatus>({
+    runningCount: 0,
+    label: '',
+  });
   const [showSupportModal, setShowSupportModal] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -745,6 +757,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
             >
               <Icon className="w-3.5 h-3.5 shrink-0" />
               <span className={sidebarCollapsed ? 'md:hidden' : ''}>{label}</span>
+              {id === 'rmm' && rmmStatus.runningCount > 0 && (
+                <span
+                  title={rmmStatus.label || 'Background RMM task running'}
+                  className="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/30 text-[10px] font-mono"
+                >
+                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                  {!sidebarCollapsed && rmmStatus.runningCount}
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -893,6 +914,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {nav !== 'rmm' && rmmStatus.runningCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setNav('rmm')}
+                className="px-2.5 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
+                title="Click to view running RMM tasks"
+              >
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span className="hidden sm:inline">{rmmStatus.label || 'RMM task running…'}</span>
+              </button>
+            )}
             <button
               onClick={() => {
                 setQuickJoinCode('');
@@ -1134,46 +1166,152 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             : 'border-[var(--k-border)]/60 opacity-75'
                         }`}
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0" title={d.device_id}>
-                            {selectMode && d.access_mode === 'permanent' && (
-                              <input
-                                type="checkbox"
-                                checked={selectedDeviceIds.includes(d.device_id)}
-                                onChange={(e) => {
-                                  setSelectedDeviceIds((prev) =>
-                                    e.target.checked
-                                      ? [...prev, d.device_id]
-                                      : prev.filter((id) => id !== d.device_id)
-                                  );
-                                }}
-                                aria-label={`Select ${d.name}`}
-                                className="accent-sky-500 shrink-0"
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div
+                              className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden"
+                              title={d.device_id}
+                            >
+                              {selectMode && d.access_mode === 'permanent' && (
+                                <input
+                                  type="checkbox"
+                                  checked={selectedDeviceIds.includes(d.device_id)}
+                                  onChange={(e) => {
+                                    setSelectedDeviceIds((prev) =>
+                                      e.target.checked
+                                        ? [...prev, d.device_id]
+                                        : prev.filter((id) => id !== d.device_id)
+                                    );
+                                  }}
+                                  aria-label={`Select ${d.name}`}
+                                  className="accent-sky-500 shrink-0"
+                                />
+                              )}
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  d.online ? 'bg-emerald-500' : 'bg-zinc-600'
+                                }`}
                               />
-                            )}
-                            <span
-                              className={`w-2 h-2 rounded-full shrink-0 ${
-                                d.online ? 'bg-emerald-500' : 'bg-zinc-600'
-                              }`}
-                            />
-                            <span className="font-semibold text-sm truncate">{d.name}</span>
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--k-bg)] border border-[var(--k-border)] text-[var(--k-text-muted)] capitalize shrink-0">
+                              <span className="font-semibold text-sm truncate">{d.name}</span>
+                            </div>
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                onClick={() => void handleTogglePin(d)}
+                                aria-label={d.pinned ? `Unpin ${d.name}` : `Pin ${d.name}`}
+                                title={d.pinned ? 'Unpin favorite' : 'Pin favorite to top'}
+                                className={`p-1 rounded hover:bg-[var(--k-surface-2)] ${
+                                  d.pinned
+                                    ? 'text-amber-400'
+                                    : 'text-[var(--k-text-subtle)] hover:text-[var(--k-text)]'
+                                }`}
+                              >
+                                <Star className={`w-3.5 h-3.5 ${d.pinned ? 'fill-amber-400' : ''}`} />
+                              </button>
+                              <button
+                                onClick={() =>
+                                  setEditingMeta({
+                                    device: d,
+                                    notes: d.notes || '',
+                                    tagsText: (d.tags || []).join(', '),
+                                    group: d.group || '',
+                                    pinned: Boolean(d.pinned),
+                                    autoCurtain: Boolean(d.auto_curtain),
+                                    autoBlockInput: Boolean(d.auto_block_input),
+                                    autoLockOnDisconnect: Boolean(d.auto_lock_on_disconnect),
+                                  })
+                                }
+                                aria-label={`Edit settings and privacy for ${d.name}`}
+                                title="Group, Notes, Tags & Auto-Privacy"
+                                className="p-1 rounded text-[var(--k-text-subtle)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              {isDeviceOutdated(d) && (
+                                <button
+                                  onClick={() => void handleUpdateSingleAgent(d)}
+                                  aria-label={`Update agent on ${d.name}`}
+                                  title={`Update Host Agent to v${serverVersion} now`}
+                                  className="p-1 rounded text-amber-400 hover:bg-amber-500/15"
+                                >
+                                  <ArrowUpCircle className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              {d.online && d.access_mode === 'permanent' && (
+                                <>
+                                  <button
+                                    onClick={() => {
+                                      setRmmFocus((prev) => ({
+                                        deviceId: d.device_id,
+                                        nonce: prev.nonce + 1,
+                                      }));
+                                      setNav('rmm');
+                                    }}
+                                    aria-label={`Manage patches, services and scripts on ${d.name}`}
+                                    title="Patches, Services & Scripts (RMM)"
+                                    className="p-1 rounded text-[var(--k-text-subtle)] hover:text-sky-400 hover:bg-sky-500/10"
+                                  >
+                                    <Wrench className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    onClick={() => void handleRebootDevice(d)}
+                                    aria-label={`Reboot ${d.name}`}
+                                    title="Force Reboot Computer (works even without opening a remote desktop)"
+                                    className="p-1 rounded text-[var(--k-text-subtle)] hover:text-amber-400 hover:bg-amber-500/10"
+                                  >
+                                    <RotateCw className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                onClick={() => handleRevokeDevice(d)}
+                                aria-label={`Remove ${d.name}`}
+                                title="Remove Device"
+                                className="p-1 rounded text-[var(--k-text-subtle)] hover:text-red-400 hover:bg-red-500/10"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--k-bg)] border border-[var(--k-border)] text-[var(--k-text-muted)] capitalize">
                               {d.os}
                             </span>
                             {d.group && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 border border-sky-500/25 text-sky-400 shrink-0">
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 border border-sky-500/25 text-sky-400">
                                 {d.group}
                               </span>
                             )}
+                            {d.access_mode === 'permanent' &&
+                              rmmPatchMap[d.device_id] &&
+                              (rmmPatchMap[d.device_id].pending_count > 0 ||
+                                rmmPatchMap[d.device_id].reboot_required) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRmmFocus((prev) => ({
+                                      deviceId: d.device_id,
+                                      nonce: prev.nonce + 1,
+                                    }));
+                                    setNav('rmm');
+                                  }}
+                                  title="Open Patches & RMM for this computer"
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 font-medium"
+                                >
+                                  {rmmPatchMap[d.device_id].pending_count > 0
+                                    ? `${rmmPatchMap[d.device_id].pending_count} updates`
+                                    : 'Reboot needed'}
+                                </button>
+                              )}
                             {d.access_mode === 'quick_one_time' && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-500 shrink-0">
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-500">
                                 Temporary
                               </span>
                             )}
                             {(d.auto_curtain || d.auto_block_input || globalPrivacy.autoCurtain) && (
                               <span
                                 title="Auto-Privacy enabled: remote monitors stay blanked on connect"
-                                className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-400 inline-flex items-center gap-0.5 shrink-0"
+                                className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-400 inline-flex items-center gap-0.5"
                               >
                                 <MonitorOff className="w-2.5 h-2.5" />
                                 Private
@@ -1185,74 +1323,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 d.telemetry?.screen_ready === false) && (
                                 <span
                                   title="Enable Kestrel Host Agent in macOS System Settings -> Privacy & Security"
-                                  className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-400 shrink-0"
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-400"
                                 >
                                   {d.telemetry?.screen_ready === false
                                     ? 'Screen Perm'
                                     : 'Input Blocked'}
                                 </span>
                               )}
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              onClick={() => void handleTogglePin(d)}
-                              aria-label={d.pinned ? `Unpin ${d.name}` : `Pin ${d.name}`}
-                              title={d.pinned ? 'Unpin favorite' : 'Pin favorite to top'}
-                              className={`p-1 rounded hover:bg-[var(--k-surface-2)] ${
-                                d.pinned
-                                  ? 'text-amber-400'
-                                  : 'text-[var(--k-text-subtle)] hover:text-[var(--k-text)]'
-                              }`}
-                            >
-                              <Star className={`w-3.5 h-3.5 ${d.pinned ? 'fill-amber-400' : ''}`} />
-                            </button>
-                            <button
-                              onClick={() =>
-                                setEditingMeta({
-                                  device: d,
-                                  notes: d.notes || '',
-                                  tagsText: (d.tags || []).join(', '),
-                                  group: d.group || '',
-                                  pinned: Boolean(d.pinned),
-                                  autoCurtain: Boolean(d.auto_curtain),
-                                  autoBlockInput: Boolean(d.auto_block_input),
-                                  autoLockOnDisconnect: Boolean(d.auto_lock_on_disconnect),
-                                })
-                              }
-                              aria-label={`Edit settings and privacy for ${d.name}`}
-                              title="Group, Notes, Tags & Auto-Privacy"
-                              className="p-1 rounded text-[var(--k-text-subtle)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                            </button>
-                            {isDeviceOutdated(d) && (
-                              <button
-                                onClick={() => void handleUpdateSingleAgent(d)}
-                                aria-label={`Update agent on ${d.name}`}
-                                title={`Update Host Agent to v${serverVersion} now`}
-                                className="p-1 rounded text-amber-400 hover:bg-amber-500/15"
-                              >
-                                <ArrowUpCircle className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                            {d.online && d.access_mode === 'permanent' && (
-                              <button
-                                onClick={() => void handleRebootDevice(d)}
-                                aria-label={`Reboot ${d.name}`}
-                                title="Force Reboot Computer (works even without opening a remote desktop)"
-                                className="p-1 rounded text-[var(--k-text-subtle)] hover:text-amber-400 hover:bg-amber-500/10"
-                              >
-                                <RotateCw className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                            <button
-                              onClick={() => handleRevokeDevice(d)}
-                              aria-label={`Remove ${d.name}`}
-                              title="Remove Device"
-                              className="p-1 rounded text-[var(--k-text-subtle)] hover:text-red-400 hover:bg-red-500/10"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
                           </div>
                         </div>
 
@@ -1326,35 +1403,35 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             <>
                               <button
                                 onClick={() => startConnect(d)}
-                                className="py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs inline-flex items-center justify-center gap-1 transition"
+                                className="py-1.5 px-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-[11px] inline-flex items-center justify-center gap-1 whitespace-nowrap transition"
                               >
-                                <MonitorPlay className="w-3.5 h-3.5" />
+                                <MonitorPlay className="w-3 h-3 shrink-0" />
                                 Connect
                               </button>
                               {policies?.system_inspector_enabled !== false && (
                                 <button
                                   onClick={() => startConnect(d, 'info', true)}
-                                  className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1"
+                                  className="py-1.5 px-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[11px] font-medium flex items-center justify-center gap-1 whitespace-nowrap"
                                   title="Background System Info — Hardware, Serial Number, Disks & Processes (No Screen Stream)"
                                 >
-                                  <Cpu className="w-3.5 h-3.5" />
+                                  <Cpu className="w-3 h-3 shrink-0" />
                                   Info
                                 </button>
                               )}
                               <button
                                 onClick={() => startConnect(d, 'terminal', true)}
-                                className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1"
+                                className="py-1.5 px-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[11px] font-medium flex items-center justify-center gap-1 whitespace-nowrap"
                                 title="Background PowerShell / Bash Terminal (No Screen Stream)"
                               >
-                                <Terminal className="w-3.5 h-3.5" />
+                                <Terminal className="w-3 h-3 shrink-0" />
                                 Shell
                               </button>
                               <button
                                 onClick={() => startConnect(d, 'files', true)}
-                                className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1"
+                                className="py-1.5 px-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[11px] font-medium flex items-center justify-center gap-1 whitespace-nowrap"
                                 title="Background Encrypted File Transfer (No Screen Stream)"
                               >
-                                <FolderOpen className="w-3.5 h-3.5" />
+                                <FolderOpen className="w-3 h-3 shrink-0" />
                                 Files
                               </button>
                             </>
@@ -1399,13 +1476,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </div>
           )}
 
-          {nav === 'rmm' && (
+          {/* Keep RmmPanel persistently mounted so switching tabs/windows or opening remote sessions NEVER stops running scans, patch installs, or scripts */}
+          <div className={nav === 'rmm' ? '' : 'hidden'}>
             <RmmPanel
               devices={devices}
+              focusDeviceId={rmmFocus.deviceId}
+              focusNonce={rmmFocus.nonce}
               onToast={showToast}
               onRebootDevice={(d) => void handleRebootDevice(d)}
+              onConnectDevice={(d) => startConnect(d)}
+              onPatchCacheChange={setRmmPatchMap}
+              onActivityChange={setRmmStatus}
             />
-          )}
+          </div>
 
           {nav === 'quick_support' && (
             <div className="space-y-4">

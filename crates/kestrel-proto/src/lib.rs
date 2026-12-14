@@ -364,9 +364,22 @@ pub enum E2eePayload {
         text: String,
     },
 
-    // --- Clipboard ---
+    // --- Clipboard (Text, PNG Image & OS File Copy/Paste) ---
     ClipboardSync {
         text: String,
+    },
+    ClipboardImage {
+        png_b64: String,
+        width: u32,
+        height: u32,
+    },
+    ClipboardFilesOffer {
+        batch_id: String,
+        files: Vec<ClipboardFileEntry>,
+    },
+    ClipboardFilesStage {
+        batch_id: String,
+        filenames: Vec<String>,
     },
 
     // --- File Browser & Encrypted Chunked Transfer ---
@@ -492,6 +505,13 @@ pub struct FileEntry {
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardFileEntry {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
 }
 
 /// Audit log record stored in SQLite.

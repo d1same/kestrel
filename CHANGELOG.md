@@ -2,6 +2,18 @@
 
 All notable releases of **Kestrel Remote Desktop** are documented here.
 
+## [0.3.1] - 2026-12-14
+
+### Added — Seamless Bidirectional Text, Image & File Clipboard (Desktop Console & Web)
+- **Native OS Text, Image & File Clipboard Bridge in Desktop Console (`kestrel-desktop`)**: Added native `arboard` + PNG + OS file clipboard (`CF_HDROP` on Windows, `NSPasteboard` `NSURL` on macOS, `xclip`/`wl-copy` `text/uri-list` on Linux) IPC across all platforms — zero WebView clipboard permission prompts, works on both HTTPS and plain HTTP LAN/VPN URLs, and supports pop-out monitor windows.
+- **Bidirectional OS File Copy & Paste (`Ctrl+C` ↔ `Ctrl+V` in Explorer / Finder / Linux Files)**: Added `ClipboardFilesOffer` & `ClipboardFilesStage` over chunked E2EE `ChannelId::Files` (up to 20 files / 100 MB per clipboard batch, streaming 160 KB chunks with constant RAM, strict OS-clipboard path allowlist in `kestrel-desktop`, and auto-pruned temp staging directories). Copy files on either PC and press `Ctrl+V` directly inside any folder or app on the other PC!
+- **Full Image Copy & Paste (`E2eePayload::ClipboardImage`)**: Copy screenshots, Snipping Tool captures, browser images, or editor bitmaps in **both directions** (Local ↔ Remote) over AES-256-GCM E2EE with automatic PNG sizing (auto-downscales oversized 4K/5K Retina bitmaps smoothly under the relay cap) and BLAKE3 OS-roundtrip echo-loop prevention.
+- **Race-Free `Ctrl+V` / `Cmd+V` Ordering**: Synchronizes newly copied local text, images, or files to the remote host *before* dispatching the `V` keystroke (sequencing `keydown`/`keyup` cleanly) so pasting works on the very first press, plus browser `ClipboardItem` & `paste`-event support for standard web browsers.
+
+### Improved — Patches & RMM UX + Persistent Background Tasks
+- **Zero-Interruption Tab & Window Switching**: Kept `RmmPanel` persistently mounted with live background-task status pills in the sidebar and header — switching tabs, navigating to Settings/Devices, or opening a remote desktop session never cancels or resets running patch scans, installs, or scripts.
+- **Redesigned RMM Command Center**: Added 4 clickable Fleet Health KPI cards (`Computers Online`, `Pending Updates`, `Up to Date`, `Reboot Pending`), clickable expandable rows with auto-expand on scan, package search + `Select All` / `Security Only`, confirmation before `Install All`, per-computer `RMM` wrench button & pending-update badge on Fleet cards, Services quick-computer pills + `All / Running / Stopped` filters + `Protected` badge on KestrelAgent, and a one-off **Quick Run** command runner with smart `Matching OS Online` targeting and 1-click Copy Output.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added — Production RMM, Patch Management & Fleet Operations

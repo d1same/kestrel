@@ -67,6 +67,21 @@ import {
 } from './MobileOverlayControls';
 import { blake3Hex, fromBase64, toBase64 } from '../lib/crypto';
 import {
+  ClipboardContent,
+  NativeClipboardDetail,
+  clipboardSignature,
+  commitNativeClipboardFiles,
+  copyImagePngBase64,
+  copyText,
+  formatBytes,
+  hasNativeDesktopClipboard,
+  imageBlobToPngBase64,
+  readLocalClipboard,
+  readNativeClipboardFileChunk,
+  setNativeClipboardWatch,
+  stageNativeClipboardChunk,
+} from '../lib/clipboard';
+import {
   isWebCodecsH264Supported,
   LowLatencyAudioPlayer,
   WebCodecsH264Player,
@@ -76,6 +91,7 @@ import {
   BACKSTAGE_CAPABILITIES,
   Capabilities,
   ChannelId,
+  ClipboardFileEntry,
   DeviceSummary,
   E2eePayload,
   FileEntry,
@@ -510,6 +526,20 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   // Refs for bi-directional clipboard & speech-to-text dictation
   const clipboardSyncRef = useRef<boolean>(true);
   const lastSyncedClipboardRef = useRef<string>('');
+  const pasteDispatchChainRef = useRef<Promise<void>>(Promise.resolve());
+  const clipboardFileUploadRef = useRef<Promise<void> | null>(null);
+  const clipDownloadsRef = useRef<
+    Map<
+      string,
+      {
+        batchId: string;
+        expectedCount: number;
+        totalBytes: number;
+        completedNames: string[];
+        seenTransfers: Set<string>;
+      }
+    >
+  >(new Map());
   const speechRecRef = useRef<{ stop: () => void } | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
 
@@ -728,21 +758,73 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     };
     const onWindowFocus = () => {
       if (clipboardSyncRef.current && grantedCaps.clipboard && status === 'connected') {
-        void syncLocalClipboardToRemote();
+        void syncLocalClipboardToRemote(false);
       }
     };
+    const onNativeClipboard = (ev: Event) => {
+      const d = (ev as CustomEvent<NativeClipboardDetail>).detail;
+      if (!d || d.req_id) return;
+      if (!clipboardSyncRef.current || !grantedCaps.clipboard || status !== 'connected') return;
+      if (d.kind === 'text' && d.text) {
+        sendClipboardItemToRemote({ kind: 'text', text: d.text }, false);
+      } else if (d.kind === 'image' && d.png_b64) {
+        sendClipboardItemToRemote(
+          { kind: 'image', png_b64: d.png_b64, width: d.width, height: d.height },
+          false
+        );
+      } else if (d.kind === 'files' && d.files?.length && grantedCaps.file_transfer) {
+        sendClipboardItemToRemote({ kind: 'files', files: d.files }, false);
+      }
+    };
+    const onBrowserPaste = (ev: ClipboardEvent) => {
+      if (!clipboardSyncRef.current || !grantedCaps.clipboard || status !== 'connected') return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        return;
+      }
+      const items = ev.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.type.startsWith('image/')) {
+          const blob = it.getAsFile();
+          if (blob) {
+            void imageBlobToPngBase64(blob).then((converted) => {
+              if (converted) {
+                sendClipboardItemToRemote({ kind: 'image', ...converted }, false);
+              }
+            });
+            return;
+          }
+        }
+      }
+      const text = ev.clipboardData?.getData('text/plain');
+      if (text) {
+        sendClipboardItemToRemote({ kind: 'text', text }, false);
+      }
+    };
+    const watchActive = clipboardSync && grantedCaps.clipboard && status === 'connected';
+    setNativeClipboardWatch(watchActive);
     window.addEventListener('keydown', onGlobalKey);
     document.addEventListener('fullscreenchange', onFsChange);
     window.addEventListener('kestrel-fullscreen-change', onDesktopFsChange);
     window.addEventListener('focus', onWindowFocus);
+    window.addEventListener('kestrel-native-clipboard', onNativeClipboard);
+    window.addEventListener('paste', onBrowserPaste);
     return () => {
+      setNativeClipboardWatch(false);
       window.removeEventListener('keydown', onGlobalKey);
       document.removeEventListener('fullscreenchange', onFsChange);
       window.removeEventListener('kestrel-fullscreen-change', onDesktopFsChange);
       window.removeEventListener('focus', onWindowFocus);
+      window.removeEventListener('kestrel-native-clipboard', onNativeClipboard);
+      window.removeEventListener('paste', onBrowserPaste);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [monitors.length, quality, backgroundOnly, grantedCaps.clipboard, status]);
+  }, [monitors.length, quality, backgroundOnly, grantedCaps.clipboard, status, clipboardSync]);
 
   // Stop speech recognition, MediaRecorder, terminal & mouse throttle timer cleanly on unmount
   useEffect(() => {
@@ -1291,6 +1373,32 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         break;
       }
       case 'file_chunk': {
+        if (payload.transfer_id.startsWith('cbdl_')) {
+          const rest = payload.transfer_id.slice('cbdl_'.length);
+          const sep = rest.lastIndexOf('_');
+          const batchId = sep > 0 ? rest.slice(0, sep) : rest;
+          const batch = clipDownloadsRef.current.get(batchId);
+          if (batch) {
+            const isFirst = !batch.seenTransfers.has(payload.transfer_id);
+            if (isFirst) batch.seenTransfers.add(payload.transfer_id);
+            stageNativeClipboardChunk(batchId, payload.filename, isFirst, payload.data_b64 || '');
+            if (payload.is_last) {
+              if (!batch.completedNames.includes(payload.filename)) {
+                batch.completedNames.push(payload.filename);
+              }
+              if (batch.completedNames.length >= batch.expectedCount) {
+                commitNativeClipboardFiles(batchId, batch.completedNames);
+                clipDownloadsRef.current.delete(batchId);
+                flashFeedback(
+                  batch.completedNames.length === 1
+                    ? `Copied ${batch.completedNames[0]} (${formatBytes(batch.totalBytes)}) — press Ctrl+V locally`
+                    : `Copied ${batch.completedNames.length} remote files (${formatBytes(batch.totalBytes)}) — press Ctrl+V locally`
+                );
+              }
+            }
+          }
+          break;
+        }
         const map = downloadsRef.current;
         let rec = map.get(payload.transfer_id);
         if (!rec) {
@@ -1325,6 +1433,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         break;
       }
       case 'file_transfer_ack': {
+        if (payload.transfer_id.startsWith('cbup_')) {
+          if (!payload.ok) {
+            flashFeedback(`Clipboard file sync error: ${payload.message}`);
+          }
+          break;
+        }
         setFileStatus(payload.ok ? `OK: ${payload.message}` : `Failed: ${payload.message}`);
         if (payload.ok) {
           sessionRef.current?.sendPayload(ChannelId.Files, {
@@ -1341,11 +1455,76 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         break;
       }
       case 'clipboard_sync': {
-        if (clipboardSyncRef.current && payload.text && payload.text !== lastSyncedClipboardRef.current) {
-          lastSyncedClipboardRef.current = payload.text;
-          navigator.clipboard?.writeText(payload.text).catch(() => {
-            flashFeedback('Remote clipboard ready — click canvas to sync');
+        if (clipboardSyncRef.current && payload.text) {
+          const sig = clipboardSignature({ kind: 'text', text: payload.text });
+          if (sig !== lastSyncedClipboardRef.current) {
+            lastSyncedClipboardRef.current = sig;
+            void copyText(payload.text).then((ok) => {
+              if (!ok) {
+                flashFeedback('Remote clipboard ready — click canvas to sync');
+              }
+            });
+          }
+        }
+        break;
+      }
+      case 'clipboard_image': {
+        if (clipboardSyncRef.current && payload.png_b64) {
+          const sig = clipboardSignature({
+            kind: 'image',
+            png_b64: payload.png_b64,
+            width: payload.width,
+            height: payload.height,
           });
+          if (sig !== lastSyncedClipboardRef.current) {
+            lastSyncedClipboardRef.current = sig;
+            void copyImagePngBase64(payload.png_b64).then((ok) => {
+              if (ok) {
+                flashFeedback(
+                  payload.width && payload.height
+                    ? `Copied remote image (${payload.width}×${payload.height})`
+                    : 'Copied remote image to clipboard'
+                );
+              } else {
+                flashFeedback('Remote image received — allow clipboard permission to copy');
+              }
+            });
+          }
+        }
+        break;
+      }
+      case 'clipboard_files_offer': {
+        if (clipboardSyncRef.current && grantedCaps.file_transfer && payload.files?.length) {
+          const sig = clipboardSignature({ kind: 'files', files: payload.files });
+          if (sig !== lastSyncedClipboardRef.current) {
+            lastSyncedClipboardRef.current = sig;
+            const totalBytes = payload.files.reduce((sum, f) => sum + (f.size || 0), 0);
+            if (hasNativeDesktopClipboard() && sessionRef.current) {
+              clipDownloadsRef.current.set(payload.batch_id, {
+                batchId: payload.batch_id,
+                expectedCount: payload.files.length,
+                totalBytes,
+                completedNames: [],
+                seenTransfers: new Set(),
+              });
+              flashFeedback(
+                payload.files.length === 1
+                  ? `Syncing copied file ${payload.files[0].name} (${formatBytes(totalBytes)})…`
+                  : `Syncing ${payload.files.length} copied files (${formatBytes(totalBytes)})…`
+              );
+              payload.files.forEach((f, idx) => {
+                sessionRef.current?.sendPayload(ChannelId.Files, {
+                  kind: 'file_download_req',
+                  transfer_id: `cbdl_${payload.batch_id}_${idx}`,
+                  path: f.path,
+                });
+              });
+            } else {
+              flashFeedback(
+                `Remote copied ${payload.files.length} file(s) — use Desktop Console for Ctrl+V or open Files tab`
+              );
+            }
+          }
         }
         break;
       }
@@ -1578,12 +1757,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     if (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'm') return;
     if (e.ctrlKey && e.shiftKey && ['h', 'l'].includes(e.key.toLowerCase())) return;
     if (e.ctrlKey && e.altKey && ['1', '2', '3', '4'].includes(e.key)) return;
-    // Before sending Ctrl+V / Cmd+V to the remote PC, push any updated local clipboard first
-    if (pressed && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboardSyncRef.current) {
-      void syncLocalClipboardToRemote();
-    }
     e.preventDefault();
-    sessionRef.current?.sendPayload(ChannelId.Input, {
+    const keyPayload: E2eePayload = {
       kind: 'key_event',
       code: e.code,
       key: e.key,
@@ -1592,7 +1767,42 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       alt: e.altKey,
       shift: e.shiftKey,
       meta: e.metaKey,
-    });
+    };
+    // Before sending Ctrl+V / Cmd+V to the remote PC, sync any updated local text OR image
+    // clipboard FIRST and sequence keydown/keyup cleanly so paste works on the very first press!
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      e.key.toLowerCase() === 'v' &&
+      clipboardSyncRef.current &&
+      grantedCaps.clipboard
+    ) {
+      if (pressed) {
+        pasteDispatchChainRef.current = pasteDispatchChainRef.current
+          .then(async () => {
+            const pushed = await syncLocalClipboardToRemote(false);
+            if (clipboardFileUploadRef.current) {
+              // Wait cleanly for copied local file(s) to finish staging onto remote OS clipboard before Ctrl+V!
+              await Promise.race([
+                clipboardFileUploadRef.current,
+                new Promise((r) => window.setTimeout(r, 8000)),
+              ]);
+            }
+            if (pushed) {
+              await new Promise((r) => window.setTimeout(r, 45));
+            }
+            sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
+          })
+          .catch(() => {
+            sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
+          });
+      } else {
+        pasteDispatchChainRef.current = pasteDispatchChainRef.current.finally(() => {
+          sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
+        });
+      }
+      return;
+    }
+    sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
   };
 
   const handleFileUpload = async (fileList: FileList | null, destDirOverride?: string) => {
@@ -1660,16 +1870,143 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
   };
 
-  const syncLocalClipboardToRemote = async (manual = false) => {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text && (manual || text !== lastSyncedClipboardRef.current)) {
-        lastSyncedClipboardRef.current = text;
-        sessionRef.current?.sendPayload(ChannelId.Clipboard, { kind: 'clipboard_sync', text });
-        if (manual) flashFeedback('Clipboard sent to remote PC');
+  const uploadLocalClipboardFilesToRemote = (
+    clipFiles: ClipboardFileEntry[],
+    manual: boolean
+  ): Promise<void> => {
+    const sess = sessionRef.current;
+    if (!sess || clipFiles.length === 0) return Promise.resolve();
+    const totalBytes = clipFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+    const batchId = `lcb_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const task = (async () => {
+      if (manual || totalBytes > 512 * 1024) {
+        flashFeedback(
+          clipFiles.length === 1
+            ? `Syncing ${clipFiles[0].name} (${formatBytes(totalBytes)}) to remote clipboard…`
+            : `Syncing ${clipFiles.length} files (${formatBytes(totalBytes)}) to remote clipboard…`
+        );
       }
+      const stagedNames: string[] = [];
+      const chunkSize = 160 * 1024;
+      for (let i = 0; i < clipFiles.length; i++) {
+        const f = clipFiles[i];
+        const curSess = sessionRef.current;
+        if (!curSess) return;
+        const transferId = `cbup_${batchId}_${i}`;
+        curSess.sendPayload(ChannelId.Files, {
+          kind: 'file_upload_start',
+          transfer_id: transferId,
+          dest_dir: `__kestrel_clipboard__/${batchId}`,
+          filename: f.name,
+          total_size: f.size,
+        });
+
+        let offset = 0;
+        let failed = false;
+        while (true) {
+          const activeSess = sessionRef.current;
+          if (!activeSess) return;
+          while (activeSess.bufferedAmount > 1_500_000 && sessionRef.current === activeSess) {
+            await new Promise((r) => window.setTimeout(r, 25));
+          }
+          const chunk = await readNativeClipboardFileChunk(f.path, offset, chunkSize);
+          if (chunk.error) {
+            failed = true;
+            break;
+          }
+          const b64 = chunk.data_b64 || '';
+          const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+          const rawLen = b64.length > 0 ? Math.floor((b64.length * 3) / 4) - pad : 0;
+          activeSess.sendPayload(ChannelId.Files, {
+            kind: 'file_chunk',
+            transfer_id: transferId,
+            filename: f.name,
+            offset,
+            total_size: f.size,
+            data_b64: chunk.data_b64,
+            blake3_hex: null,
+            is_last: chunk.eof,
+          });
+          offset += rawLen;
+          if (chunk.eof) break;
+        }
+        if (!failed) {
+          stagedNames.push(f.name);
+        }
+      }
+      if (stagedNames.length > 0 && sessionRef.current) {
+        sessionRef.current.sendPayload(ChannelId.Clipboard, {
+          kind: 'clipboard_files_stage',
+          batch_id: batchId,
+          filenames: stagedNames,
+        });
+        flashFeedback(
+          stagedNames.length === 1
+            ? `Ready to Ctrl+V ${stagedNames[0]} on remote PC`
+            : `Ready to Ctrl+V ${stagedNames.length} files on remote PC`
+        );
+      }
+    })();
+
+    const tracked = task.finally(() => {
+      if (clipboardFileUploadRef.current === tracked) {
+        clipboardFileUploadRef.current = null;
+      }
+    });
+    clipboardFileUploadRef.current = tracked;
+    return tracked;
+  };
+
+  const sendClipboardItemToRemote = (item: ClipboardContent, manual = false): boolean => {
+    if (!item || !sessionRef.current) return false;
+    const sig = clipboardSignature(item);
+    if (!manual && sig === lastSyncedClipboardRef.current) {
+      return false;
+    }
+    lastSyncedClipboardRef.current = sig;
+    if (item.kind === 'text') {
+      sessionRef.current.sendPayload(ChannelId.Clipboard, {
+        kind: 'clipboard_sync',
+        text: item.text,
+      });
+      if (manual) flashFeedback('Clipboard text sent to remote PC');
+      return true;
+    }
+    if (item.kind === 'files') {
+      if (!grantedCaps.file_transfer) {
+        if (manual) flashFeedback('File transfer permission is disabled on this host');
+        return false;
+      }
+      void uploadLocalClipboardFilesToRemote(item.files, manual);
+      return true;
+    }
+    sessionRef.current.sendPayload(ChannelId.Clipboard, {
+      kind: 'clipboard_image',
+      png_b64: item.png_b64,
+      width: item.width,
+      height: item.height,
+    });
+    if (manual) {
+      flashFeedback(
+        item.width && item.height
+          ? `Clipboard image (${item.width}×${item.height}) sent to remote PC`
+          : 'Clipboard image sent to remote PC'
+      );
+    }
+    return true;
+  };
+
+  const syncLocalClipboardToRemote = async (manual = false): Promise<boolean> => {
+    try {
+      const item = await readLocalClipboard(true, manual ? 600 : 220);
+      if (item) {
+        return sendClipboardItemToRemote(item, manual);
+      }
+      if (manual) flashFeedback('Local clipboard is empty or unavailable');
+      return false;
     } catch {
       if (manual) flashFeedback('Allow clipboard permission in browser to sync');
+      return false;
     }
   };
 
