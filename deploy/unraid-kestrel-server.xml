@@ -17,4 +17,5 @@
   <Config Name="Public Pangolin HTTPS URL" Target="KESTREL_PUBLIC_URL" Default="https://remote.example.com" Mode="" Type="Variable" Display="always" Required="false">https://remote.example.com</Config>
   <Config Name="Optional Fixed Enroll Token" Target="KESTREL_ENROLL_TOKEN" Default="" Mode="" Type="Variable" Display="advanced" Required="false"></Config>
   <Config Name="Optional Pangolin Badger SSO Header" Target="KESTREL_TRUST_PROXY_USER_HEADER" Default="" Mode="" Type="Variable" Display="advanced" Required="false"></Config>
+  <Config Name="Trusted Reverse Proxy IPs (Pangolin/Traefik)" Target="KESTREL_TRUSTED_PROXIES" Default="" Mode="" Type="Variable" Display="advanced" Required="false"></Config>
 </Container>

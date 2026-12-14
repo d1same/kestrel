@@ -44,7 +44,8 @@ enum UserEvent {
     Navigate(String),
     ToggleFullscreen(Option<WindowId>),
     MinimizeWindow(Option<WindowId>),
-    FinishMinimize(WindowId),
+    PollExitFullscreen(WindowId),
+    ConfirmMinimized(WindowId),
     ShowLauncher,
     SpreadMonitors {
         origin: String,
@@ -328,12 +329,15 @@ const DESKTOP_INIT_SCRIPT: &str = r#"
   window.addEventListener('keydown', (e) => {
     if (e.key === 'F11') {
       e.preventDefault();
+      e.stopImmediatePropagation();
       window.ipc && window.ipc.postMessage('toggle_fullscreen');
     } else if (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'm') {
       e.preventDefault();
+      e.stopImmediatePropagation();
       window.ipc && window.ipc.postMessage('minimize_window');
     } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'l') {
       e.preventDefault();
+      e.stopImmediatePropagation();
       window.ipc && window.ipc.postMessage('show_launcher');
     }
   }, true);
@@ -341,23 +345,72 @@ const DESKTOP_INIT_SCRIPT: &str = r#"
 
 type SavedWindowBounds = Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FsMinimizePhase {
+    #[default]
+    Idle,
+    /// `set_fullscreen(None)` was requested; waiting for async OS transition to settle before minimizing.
+    ExitingFullscreenToMinimize { started_at: Instant },
+    /// Native minimize was requested; waiting for OS to positively confirm minimized/unfocused state.
+    WaitingForMinimized { issued_at: Instant, retried: bool },
+    /// Confirmed minimized from fullscreen — will snap straight back to fullscreen once restored.
+    MinimizedFromFullscreen { confirmed_at: Instant },
+}
+
 #[derive(Default)]
 struct WindowUiState {
     saved_bounds: SavedWindowBounds,
-    reenter_fs_on_restore: bool,
-    minimize_in_flight: bool,
-    minimized_at: Option<Instant>,
+    phase: FsMinimizePhase,
+}
+
+impl WindowUiState {
+    fn reset_minimize_flow(&mut self) {
+        self.phase = FsMinimizePhase::Idle;
+    }
+
+    /// Pure state transition helper (unit-tested) when the window receives a focus/resize signal.
+    /// Returns `true` ONLY when the window should snap back into fullscreen after a confirmed minimize.
+    fn on_window_activity(&mut self, is_minimized: bool, focused: Option<bool>, now: Instant) -> bool {
+        match self.phase {
+            FsMinimizePhase::WaitingForMinimized { .. } => {
+                // Positively confirm minimize: `is_minimized` on Win/Mac/X11, or focus loss on Wayland.
+                if is_minimized || focused == Some(false) {
+                    self.phase = FsMinimizePhase::MinimizedFromFullscreen { confirmed_at: now };
+                }
+                false
+            }
+            FsMinimizePhase::MinimizedFromFullscreen { confirmed_at } => {
+                // Only re-enter fullscreen when OS confirms the window is no longer minimized
+                // and at least 250ms elapsed since minimize confirmation (filters stray animation events).
+                if !is_minimized
+                    && focused != Some(false)
+                    && now.saturating_duration_since(confirmed_at) >= Duration::from_millis(250)
+                {
+                    self.phase = FsMinimizePhase::Idle;
+                    true
+                } else {
+                    false
+                }
+            }
+            FsMinimizePhase::Idle | FsMinimizePhase::ExitingFullscreenToMinimize { .. } => false,
+        }
+    }
 }
 
 fn perform_native_minimize(win: &Window) {
     #[cfg(windows)]
     {
-        // Call Win32 ShowWindow(SW_MINIMIZE) directly, bypassing tao's `apply_diff`
-        // bug where `SW_SHOW` immediately runs after `SW_MINIMIZE` when `VISIBLE` is set.
+        // Post WM_SYSCOMMAND/SC_MINIMIZE directly to the Win32 message queue (plus ShowWindow fallback),
+        // bypassing tao 0.33's `apply_diff` bug where `SW_SHOW` immediately runs after `SW_MINIMIZE`.
         use tao::platform::windows::WindowExtWindows;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, ShowWindow, SC_MINIMIZE, SW_MINIMIZE, WM_SYSCOMMAND,
+        };
         unsafe {
-            ShowWindow(win.hwnd() as _, SW_MINIMIZE);
+            let hwnd = win.hwnd() as _;
+            if PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0) == 0 {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
         }
     }
     #[cfg(not(windows))]
@@ -366,60 +419,146 @@ fn perform_native_minimize(win: &Window) {
     }
 }
 
+fn schedule_delayed_event(
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+    delay: Duration,
+    event: UserEvent,
+) {
+    let p = proxy.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let _ = p.send_event(event);
+    });
+}
+
 fn start_minimize_window(
     win: &Window,
     win_id: WindowId,
     state: &mut WindowUiState,
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
 ) {
+    // Ignore rapid double-clicks while a fullscreen-minimize transition is already in flight
+    if matches!(
+        state.phase,
+        FsMinimizePhase::ExitingFullscreenToMinimize { .. }
+            | FsMinimizePhase::WaitingForMinimized { .. }
+    ) {
+        return;
+    }
+
     if win.fullscreen().is_some() {
         // Cross-platform fix (Windows 11 DWM + macOS Cocoa + Linux GNOME/KWin):
-        // All 3 desktop OSes block or fight minimizing while native/borderless fullscreen is active.
-        // Exit fullscreen briefly so OS window flags/taskbar/dock state reset, then minimize cleanly
-        // and automatically re-enter fullscreen when restored from taskbar/dock!
-        state.reenter_fs_on_restore = true;
-        state.minimize_in_flight = true;
-        state.minimized_at = None;
+        // Exit fullscreen FIRST and wait until tao's async transition settles before invoking
+        // native minimize; only re-enter fullscreen after OS positively confirms minimize -> restore.
+        state.phase = FsMinimizePhase::ExitingFullscreenToMinimize {
+            started_at: Instant::now(),
+        };
         win.set_fullscreen(None);
-        let p = proxy.clone();
-        std::thread::spawn(move || {
-            #[cfg(target_os = "macos")]
-            let delay = Duration::from_millis(380);
-            #[cfg(not(target_os = "macos"))]
-            let delay = Duration::from_millis(60);
-            std::thread::sleep(delay);
-            let _ = p.send_event(UserEvent::FinishMinimize(win_id));
-        });
+        win.set_decorations(true);
+        #[cfg(target_os = "macos")]
+        let delay = Duration::from_millis(750);
+        #[cfg(not(target_os = "macos"))]
+        let delay = Duration::from_millis(140);
+        schedule_delayed_event(proxy, delay, UserEvent::PollExitFullscreen(win_id));
     } else {
-        state.reenter_fs_on_restore = false;
-        state.minimize_in_flight = false;
-        state.minimized_at = None;
+        state.reset_minimize_flow();
         perform_native_minimize(win);
     }
 }
 
-fn maybe_restore_fullscreen_after_minimize(win: &Window, wv: &WebView, state: &mut WindowUiState) {
-    if !state.reenter_fs_on_restore || state.minimize_in_flight {
-        return;
-    }
-    let Some(t) = state.minimized_at else {
+fn handle_poll_exit_fullscreen(
+    win: &Window,
+    win_id: WindowId,
+    state: &mut WindowUiState,
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+    let FsMinimizePhase::ExitingFullscreenToMinimize { started_at } = state.phase else {
         return;
     };
-    if t.elapsed() < Duration::from_millis(300) || win.is_minimized() {
+    if win.fullscreen().is_some() {
+        if started_at.elapsed() < Duration::from_millis(1600) {
+            schedule_delayed_event(
+                proxy,
+                Duration::from_millis(80),
+                UserEvent::PollExitFullscreen(win_id),
+            );
+            return;
+        }
+        // OS refused to exit fullscreen — abort safely rather than bouncing
+        state.reset_minimize_flow();
         return;
     }
-    state.reenter_fs_on_restore = false;
-    state.minimized_at = None;
-    win.set_fullscreen(Some(Fullscreen::Borderless(None)));
-    let _ = wv.evaluate_script(
-        "window.__KESTREL_FULLSCREEN__=true;window.dispatchEvent(new CustomEvent('kestrel-fullscreen-change',{detail:{fullscreen:true}}));",
+
+    state.phase = FsMinimizePhase::WaitingForMinimized {
+        issued_at: Instant::now(),
+        retried: false,
+    };
+    perform_native_minimize(win);
+    schedule_delayed_event(
+        proxy,
+        Duration::from_millis(140),
+        UserEvent::ConfirmMinimized(win_id),
     );
 }
 
+fn handle_confirm_minimized(
+    win: &Window,
+    win_id: WindowId,
+    state: &mut WindowUiState,
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+    let FsMinimizePhase::WaitingForMinimized { issued_at, retried } = state.phase else {
+        return;
+    };
+    if win.is_minimized() {
+        state.phase = FsMinimizePhase::MinimizedFromFullscreen {
+            confirmed_at: Instant::now(),
+        };
+        return;
+    }
+    if !retried {
+        // Retry once with direct ShowWindow(SW_MINIMIZE) in case SC_MINIMIZE raced with DWM
+        state.phase = FsMinimizePhase::WaitingForMinimized {
+            issued_at,
+            retried: true,
+        };
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+            unsafe {
+                ShowWindow(win.hwnd() as _, SW_MINIMIZE);
+            }
+        }
+        #[cfg(not(windows))]
+        win.set_minimized(true);
+        schedule_delayed_event(
+            proxy,
+            Duration::from_millis(220),
+            UserEvent::ConfirmMinimized(win_id),
+        );
+    } else if issued_at.elapsed() >= Duration::from_millis(600) {
+        // Never bounce back into fullscreen if the OS did not confirm minimize
+        state.reset_minimize_flow();
+    }
+}
+
+fn handle_window_activity(
+    win: &Window,
+    wv: &WebView,
+    state: &mut WindowUiState,
+    focused: Option<bool>,
+) {
+    if state.on_window_activity(win.is_minimized(), focused, Instant::now()) {
+        win.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        let _ = wv.evaluate_script(
+            "window.__KESTREL_FULLSCREEN__=true;window.dispatchEvent(new CustomEvent('kestrel-fullscreen-change',{detail:{fullscreen:true}}));",
+        );
+    }
+}
+
 fn toggle_window_fullscreen(win: &Window, wv: &WebView, state: &mut WindowUiState) {
-    state.reenter_fs_on_restore = false;
-    state.minimize_in_flight = false;
-    state.minimized_at = None;
+    state.reset_minimize_flow();
     let currently_fs = win.fullscreen().is_some();
     if !currently_fs {
         if !win.is_maximized() {
@@ -646,17 +785,24 @@ fn main() -> anyhow::Result<()> {
             }
             Event::WindowEvent {
                 window_id,
-                event: WindowEvent::Focused(true) | WindowEvent::Resized(_),
+                event: WindowEvent::Focused(is_focused),
                 ..
             } => {
                 if window_id == main_window_id {
-                    maybe_restore_fullscreen_after_minimize(
-                        &window,
-                        &webview,
-                        &mut main_ui_state,
-                    );
+                    handle_window_activity(&window, &webview, &mut main_ui_state, Some(is_focused));
                 } else if let Some((swin, swv, sstate)) = secondary_windows.get_mut(&window_id) {
-                    maybe_restore_fullscreen_after_minimize(swin, swv, sstate);
+                    handle_window_activity(swin, swv, sstate, Some(is_focused));
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                if window_id == main_window_id {
+                    handle_window_activity(&window, &webview, &mut main_ui_state, None);
+                } else if let Some((swin, swv, sstate)) = secondary_windows.get_mut(&window_id) {
+                    handle_window_activity(swin, swv, sstate, None);
                 }
             }
             Event::UserEvent(UserEvent::Navigate(url)) => {
@@ -678,15 +824,18 @@ fn main() -> anyhow::Result<()> {
                     start_minimize_window(swin, tid, sstate, &loop_proxy);
                 }
             }
-            Event::UserEvent(UserEvent::FinishMinimize(tid)) => {
+            Event::UserEvent(UserEvent::PollExitFullscreen(tid)) => {
                 if tid == main_window_id {
-                    perform_native_minimize(&window);
-                    main_ui_state.minimize_in_flight = false;
-                    main_ui_state.minimized_at = Some(Instant::now());
+                    handle_poll_exit_fullscreen(&window, main_window_id, &mut main_ui_state, &loop_proxy);
                 } else if let Some((swin, _, sstate)) = secondary_windows.get_mut(&tid) {
-                    perform_native_minimize(swin);
-                    sstate.minimize_in_flight = false;
-                    sstate.minimized_at = Some(Instant::now());
+                    handle_poll_exit_fullscreen(swin, tid, sstate, &loop_proxy);
+                }
+            }
+            Event::UserEvent(UserEvent::ConfirmMinimized(tid)) => {
+                if tid == main_window_id {
+                    handle_confirm_minimized(&window, main_window_id, &mut main_ui_state, &loop_proxy);
+                } else if let Some((swin, _, sstate)) = secondary_windows.get_mut(&tid) {
+                    handle_confirm_minimized(swin, tid, sstate, &loop_proxy);
                 }
             }
             Event::UserEvent(UserEvent::ShowLauncher) => {
@@ -963,5 +1112,40 @@ mod tests {
             false,
             Some("https://kestrel.myhome.co.uk")
         ));
+    }
+
+    #[test]
+    fn fullscreen_minimize_state_machine_never_bounces_early() {
+        let t0 = Instant::now();
+        let mut st = WindowUiState {
+            saved_bounds: None,
+            phase: FsMinimizePhase::ExitingFullscreenToMinimize { started_at: t0 },
+        };
+        // Intermediate Resize while exiting fullscreen must NEVER bounce back to fullscreen
+        assert!(!st.on_window_activity(false, None, t0 + Duration::from_millis(50)));
+        assert!(!st.on_window_activity(false, Some(true), t0 + Duration::from_millis(100)));
+
+        // Move to WaitingForMinimized: non-minimized events must not bounce back either
+        st.phase = FsMinimizePhase::WaitingForMinimized {
+            issued_at: t0 + Duration::from_millis(140),
+            retried: false,
+        };
+        assert!(!st.on_window_activity(false, None, t0 + Duration::from_millis(180)));
+
+        // OS confirms minimized -> transitions cleanly to MinimizedFromFullscreen
+        assert!(!st.on_window_activity(true, Some(false), t0 + Duration::from_millis(200)));
+        assert!(matches!(
+            st.phase,
+            FsMinimizePhase::MinimizedFromFullscreen { .. }
+        ));
+
+        // Stray resize within 250ms debounce must not bounce
+        assert!(!st.on_window_activity(false, None, t0 + Duration::from_millis(300)));
+        // Still minimized after 1s must not bounce
+        assert!(!st.on_window_activity(true, None, t0 + Duration::from_millis(1200)));
+
+        // User restores from taskbar/dock after >= 250ms -> snaps straight back into Fullscreen!
+        assert!(st.on_window_activity(false, Some(true), t0 + Duration::from_millis(1500)));
+        assert_eq!(st.phase, FsMinimizePhase::Idle);
     }
 }

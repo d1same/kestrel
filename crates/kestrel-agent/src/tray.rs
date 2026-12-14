@@ -442,8 +442,13 @@ mod win32_tray {
         }
     }
 
+    fn is_system_service_child() -> bool {
+        std::env::args().any(|a| a == "--service-child")
+    }
+
     unsafe fn show_context_menu(hwnd: HWND) {
         let Some(ctx) = TRAY_CTX.get() else { return };
+        let is_system = is_system_service_child();
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
@@ -457,16 +462,21 @@ mod win32_tray {
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
-        let settings_txt = wide("Settings (Server URL && Token)...");
-        AppendMenuW(menu, MF_STRING, ID_MENU_SETTINGS, settings_txt.as_ptr());
+        // Security: when running as LocalSystem (`--service-child`), NEVER expose Settings (plaintext
+        // enrollment token), Open Config Folder (ShellExecuteW as SYSTEM = LPE!), Pause, or Quit
+        // to interactive non-admin desktop users.
+        if !is_system {
+            let settings_txt = wide("Settings (Server URL && Token)...");
+            AppendMenuW(menu, MF_STRING, ID_MENU_SETTINGS, settings_txt.as_ptr());
 
-        let pause_label = if ctx.control.is_paused() {
-            "Resume Remote Access"
-        } else {
-            "Pause Remote Access"
-        };
-        let pause_txt = wide(pause_label);
-        AppendMenuW(menu, MF_STRING, ID_MENU_PAUSE, pause_txt.as_ptr());
+            let pause_label = if ctx.control.is_paused() {
+                "Resume Remote Access"
+            } else {
+                "Pause Remote Access"
+            };
+            let pause_txt = wide(pause_label);
+            AppendMenuW(menu, MF_STRING, ID_MENU_PAUSE, pause_txt.as_ptr());
+        }
 
         let reconn_txt = wide("Reconnect Now");
         AppendMenuW(menu, MF_STRING, ID_MENU_RECONNECT, reconn_txt.as_ptr());
@@ -474,13 +484,15 @@ mod win32_tray {
         let update_txt = wide("Check for Update Now");
         AppendMenuW(menu, MF_STRING, ID_MENU_UPDATE, update_txt.as_ptr());
 
-        let dir_txt = wide("Open Config Folder");
-        AppendMenuW(menu, MF_STRING, ID_MENU_OPEN_DIR, dir_txt.as_ptr());
+        if !is_system {
+            let dir_txt = wide("Open Config Folder");
+            AppendMenuW(menu, MF_STRING, ID_MENU_OPEN_DIR, dir_txt.as_ptr());
 
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
-        let quit_txt = wide("Quit Kestrel Host Agent");
-        AppendMenuW(menu, MF_STRING, ID_MENU_QUIT, quit_txt.as_ptr());
+            let quit_txt = wide("Quit Kestrel Host Agent");
+            AppendMenuW(menu, MF_STRING, ID_MENU_QUIT, quit_txt.as_ptr());
+        }
 
         let mut pt: POINT = std::mem::zeroed();
         GetCursorPos(&mut pt);
@@ -515,8 +527,10 @@ mod win32_tray {
                     show_context_menu(hwnd);
                     return 0;
                 } else if ev == WM_LBUTTONDBLCLK {
-                    let hinst = GetModuleHandleW(null());
-                    open_settings_window(hinst);
+                    if !is_system_service_child() {
+                        let hinst = GetModuleHandleW(null());
+                        open_settings_window(hinst);
+                    }
                     return 0;
                 }
             }
@@ -535,15 +549,19 @@ mod win32_tray {
                 let id = wparam & 0xFFFF;
                 match id {
                     ID_MENU_SETTINGS => {
-                        let hinst = GetModuleHandleW(null());
-                        open_settings_window(hinst);
+                        if !is_system_service_child() {
+                            let hinst = GetModuleHandleW(null());
+                            open_settings_window(hinst);
+                        }
                         return 0;
                     }
                     ID_MENU_PAUSE => {
-                        if let Some(ctx) = TRAY_CTX.get() {
-                            let next = !ctx.control.is_paused();
-                            ctx.control.set_paused(next);
-                            update_tray_tooltip(hwnd);
+                        if !is_system_service_child() {
+                            if let Some(ctx) = TRAY_CTX.get() {
+                                let next = !ctx.control.is_paused();
+                                ctx.control.set_paused(next);
+                                update_tray_tooltip(hwnd);
+                            }
                         }
                         return 0;
                     }
@@ -566,27 +584,31 @@ mod win32_tray {
                         return 0;
                     }
                     ID_MENU_OPEN_DIR => {
-                        if let Some(ctx) = TRAY_CTX.get() {
-                            if let Some(dir) = ctx.config_path.parent() {
-                                let op = wide("open");
-                                let p = wide(&dir.to_string_lossy());
-                                ShellExecuteW(
-                                    null_mut(),
-                                    op.as_ptr(),
-                                    p.as_ptr(),
-                                    null(),
-                                    null(),
-                                    SW_SHOW,
-                                );
+                        if !is_system_service_child() {
+                            if let Some(ctx) = TRAY_CTX.get() {
+                                if let Some(dir) = ctx.config_path.parent() {
+                                    let op = wide("open");
+                                    let p = wide(&dir.to_string_lossy());
+                                    ShellExecuteW(
+                                        null_mut(),
+                                        op.as_ptr(),
+                                        p.as_ptr(),
+                                        null(),
+                                        null(),
+                                        SW_SHOW,
+                                    );
+                                }
                             }
                         }
                         return 0;
                     }
                     ID_MENU_QUIT => {
-                        if let Some(ctx) = TRAY_CTX.get() {
-                            ctx.control.trigger_panic_disconnect();
+                        if !is_system_service_child() {
+                            if let Some(ctx) = TRAY_CTX.get() {
+                                ctx.control.trigger_panic_disconnect();
+                            }
+                            DestroyWindow(hwnd);
                         }
-                        DestroyWindow(hwnd);
                         return 0;
                     }
                     _ => {}

@@ -45,6 +45,10 @@ impl ShellManager {
         rows: u16,
         out_tx: mpsc::UnboundedSender<E2eePayload>,
     ) -> Result<()> {
+        // Prune exited shells first so typing `exit` never permanently consumes MAX_SHELLS slots
+        self.shells
+            .retain(|_, h| !matches!(h.child.try_wait(), Ok(Some(_))));
+
         if self.shells.len() >= MAX_SHELLS && !self.shells.contains_key(&shell_id) {
             anyhow::bail!("maximum concurrent shells ({}) reached", MAX_SHELLS);
         }

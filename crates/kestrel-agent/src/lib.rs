@@ -233,6 +233,27 @@ pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Resul
     #[cfg(not(unix))]
     {
         std::fs::write(&file_path, json_bytes)?;
+        #[cfg(windows)]
+        {
+            // Restrict C:\ProgramData\Kestrel\agent-identity.json to SYSTEM + Administrators only
+            // so standard non-admin local users cannot read the Ed25519 private key.
+            let lower = file_path.to_string_lossy().to_ascii_lowercase();
+            if lower.contains("\\programdata\\kestrel\\") {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("icacls")
+                    .creation_flags(0x0800_0000)
+                    .args([
+                        file_path.to_string_lossy().as_ref(),
+                        "/inheritance:r",
+                        "/grant:r",
+                        "*S-1-5-18:F",
+                        "*S-1-5-32-544:F",
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
     }
     Ok(id)
 }

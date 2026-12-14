@@ -73,7 +73,7 @@ impl PrivacyController {
             let arg = if enabled { "off" } else { "on" };
             let _ = std::process::Command::new("xset")
                 .args(["dpms", "force", arg])
-                .spawn();
+                .status();
             if enabled {
                 "Sent DPMS display blank to Linux host".into()
             } else {

@@ -671,6 +671,7 @@ pub fn spawn_auto_updater(control: AgentControl) {
                 last_failed_sha = None;
             }
 
+            let mut deferred = false;
             let outcome = check_and_apply_update(&control, last_failed_sha.as_deref()).await;
             match outcome {
                 UpdateOutcome::AppliedAndRestarting { new_sha256 } => {
@@ -705,7 +706,8 @@ pub fn spawn_auto_updater(control: AgentControl) {
                     }
                 }
                 UpdateOutcome::DeferredActiveSession => {
-                    info!("Update available; deferring until active remote session ends");
+                    deferred = true;
+                    info!("Update available; deferring until active remote session ends (re-checking in 30s)");
                     if manual_check {
                         {
                             let mut st = control.status.lock().unwrap();
@@ -744,15 +746,29 @@ pub fn spawn_auto_updater(control: AgentControl) {
             }
 
             manual_check = false;
-            tokio::select! {
-                _ = interval.tick() => {}
-                res = trigger_rx.changed() => {
-                    if res.is_ok() {
-                        manual_check = true;
+            if deferred {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    res = trigger_rx.changed() => {
+                        if res.is_ok() {
+                            manual_check = true;
+                        }
+                    }
+                    _ = disconnect_rx.changed() => {
+                        if *disconnect_rx.borrow() { break; }
                     }
                 }
-                _ = disconnect_rx.changed() => {
-                    if *disconnect_rx.borrow() { break; }
+            } else {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    res = trigger_rx.changed() => {
+                        if res.is_ok() {
+                            manual_check = true;
+                        }
+                    }
+                    _ = disconnect_rx.changed() => {
+                        if *disconnect_rx.borrow() { break; }
+                    }
                 }
             }
         }

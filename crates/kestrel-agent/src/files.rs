@@ -122,7 +122,9 @@ impl FileManager {
         match std::fs::read_dir(&target) {
             Ok(rd) => {
                 let mut entries = Vec::new();
-                for item in rd.flatten().take(300) {
+                // Read up to 5000 entries BEFORE sorting so directories with >300 files never
+                // arbitrarily drop folders or alphabetically early items, then cap response at 1000.
+                for item in rd.flatten().take(5000) {
                     if confined {
                         if let Ok(sm) = std::fs::symlink_metadata(item.path()) {
                             if sm.file_type().is_symlink() {
@@ -150,6 +152,7 @@ impl FileManager {
                         .cmp(&a.is_dir)
                         .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 });
+                entries.truncate(1000);
                 E2eePayload::FileListResp {
                     req_id,
                     path: resolved,

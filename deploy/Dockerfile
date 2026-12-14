@@ -35,4 +35,7 @@ ENV KESTREL_BUNDLED_BIN_DIR=/opt/kestrel/bundled-bins
 EXPOSE 8443
 VOLUME ["/data", "/bins"]
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/8443 && printf "GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && grep -q "\"status\":\"ok\"" <&3'
+
 ENTRYPOINT ["/app/kestrel-server"]

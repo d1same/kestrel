@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 pub enum OutgoingWs {
     Signal(SignalMessage),
     Binary(Bytes),
+    Ping(Bytes),
 }
 
 pub type WsSender = mpsc::Sender<OutgoingWs>;
@@ -121,7 +122,24 @@ impl AppState {
                         connection_path: "Offline".into(),
                         capabilities: d.capabilities,
                         last_seen: d.last_seen,
-                        telemetry: None,
+                        telemetry: if d.mac_addresses.is_empty() {
+                            None
+                        } else {
+                            // Preserve saved MAC addresses on offline devices so 1-click Wake & Connect
+                            // works immediately without falling back to window.prompt().
+                            Some(DeviceTelemetry {
+                                cpu_percent: 0.0,
+                                ram_used_mb: 0,
+                                ram_total_mb: 0,
+                                uptime_secs: 0,
+                                monitors: Vec::new(),
+                                mac_addresses: d.mac_addresses,
+                                preview_jpeg_b64: None,
+                                agent_build: None,
+                                input_ready: None,
+                                screen_ready: None,
+                            })
+                        },
                         pairing_code_active: false,
                         notes: meta.notes,
                         tags: meta.tags,

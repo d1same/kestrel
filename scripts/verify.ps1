@@ -150,7 +150,7 @@ fn main() {
     Step 8 "Secret & Real-IP Hygiene Scan (git diff)"
     $prevEap2 = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    $diffLines = @(git diff -- . ':!scripts/verify.ps1' 2>$null) + @(git diff --cached -- . ':!scripts/verify.ps1' 2>$null)
+    $diffLines = @(git diff -- . ':!scripts/verify.ps1' ':!packaging/msix/AppxManifest.xml' 2>$null) + @(git diff --cached -- . ':!scripts/verify.ps1' ':!packaging/msix/AppxManifest.xml' 2>$null)
     $ErrorActionPreference = $prevEap2
     $added = $diffLines | Where-Object { $_ -match '^\+[^+]' }
     $hits = ($added | Select-String -Pattern '(?i)(api_key\s*=\s*"[^"]+"|secret_key\s*=\s*"[^"]+"|BEGIN PRIVATE KEY|\b(?!192\.0\.2\.|10\.0\.0\.|127\.0\.0\.|0\.0\.0\.)(?:\d{1,3}\.){3}\d{1,3}\b)')

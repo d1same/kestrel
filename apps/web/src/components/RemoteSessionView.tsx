@@ -872,6 +872,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           clearReconnectTimers();
           reconnectAttemptRef.current = 0;
           hasConnectedOnceRef.current = true;
+          // Reset shell flag on fresh/reconnected E2EE session so the PTY terminal re-opens automatically
+          shellOpenedRef.current = false;
           setReconnectAttempt(0);
           setReconnectInSec(0);
           setErrorMsg(null);
@@ -1571,8 +1573,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   const handleCanvasKey = (e: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
     if (viewOnly || !grantedCaps.input_control) return;
-    // Do not forward Kestrel's own local hotkeys (Ctrl+Shift+H HUD toggle, Ctrl+Alt+1..4 monitor switch)
-    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'h') return;
+    // Do not forward Kestrel's own local/Console hotkeys to the remote PC
+    if (e.key === 'F11') return;
+    if (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'm') return;
+    if (e.ctrlKey && e.shiftKey && ['h', 'l'].includes(e.key.toLowerCase())) return;
     if (e.ctrlKey && e.altKey && ['1', '2', '3', '4'].includes(e.key)) return;
     // Before sending Ctrl+V / Cmd+V to the remote PC, push any updated local clipboard first
     if (pressed && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboardSyncRef.current) {
@@ -1672,14 +1676,33 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const handlePushClipboard = () => void syncLocalClipboardToRemote(true);
 
   const minimizeDesktopWindow = () => {
+    // Release Control/Alt on the remote PC before minimizing so Ctrl+Alt+M never leaves a stuck modifier
+    if (grantedCaps.input_control && sessionRef.current) {
+      for (const [code, key] of [
+        ['ControlLeft', 'Control'],
+        ['AltLeft', 'Alt'],
+      ] as const) {
+        sessionRef.current.sendPayload(ChannelId.Input, {
+          kind: 'key_event',
+          code,
+          key,
+          pressed: false,
+          ctrl: false,
+          alt: false,
+          shift: false,
+          meta: false,
+        });
+      }
+    }
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
     const win = window as unknown as {
       __KESTREL_DESKTOP__?: boolean;
       ipc?: { postMessage: (msg: string) => void };
     };
     if (win.__KESTREL_DESKTOP__ && win.ipc) {
       win.ipc.postMessage('minimize_window');
-    } else if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
     }
   };
 

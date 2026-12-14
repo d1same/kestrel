@@ -1142,8 +1142,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         </button>
                         <button
                           onClick={async () => {
-                            await api.deleteSupportLink(link.token);
-                            setSupportLinks((prev) => prev.filter((l) => l.token !== link.token));
+                            try {
+                              await api.deleteSupportLink(link.token);
+                              setSupportLinks((prev) => prev.filter((l) => l.token !== link.token));
+                              showToast('Support link removed');
+                            } catch (e) {
+                              showToast(e instanceof Error ? e.message : 'Failed to delete support link');
+                            }
                           }}
                           aria-label="Delete support link"
                           className="p-1.5 rounded-lg bg-red-500/10 border border-red-500/20 text-red-400 hover:bg-red-500/20"
@@ -1437,17 +1442,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     .split(',')
                     .map((t) => t.trim())
                     .filter(Boolean);
-                  await api.updateDeviceMeta(editingMeta.device.device_id, {
-                    notes: editingMeta.notes,
-                    tags,
-                    pinned: editingMeta.pinned,
-                    auto_curtain: editingMeta.autoCurtain,
-                    auto_block_input: editingMeta.autoBlockInput,
-                    auto_lock_on_disconnect: editingMeta.autoLockOnDisconnect,
-                  });
-                  setEditingMeta(null);
-                  await refreshDevices(true);
-                  showToast('Device settings & privacy defaults saved');
+                  try {
+                    await api.updateDeviceMeta(editingMeta.device.device_id, {
+                      notes: editingMeta.notes,
+                      tags,
+                      pinned: editingMeta.pinned,
+                      auto_curtain: editingMeta.autoCurtain,
+                      auto_block_input: editingMeta.autoBlockInput,
+                      auto_lock_on_disconnect: editingMeta.autoLockOnDisconnect,
+                    });
+                    setEditingMeta(null);
+                    await refreshDevices(true);
+                    showToast('Device settings & privacy defaults saved');
+                  } catch (e) {
+                    showToast(e instanceof Error ? e.message : 'Failed to save device settings');
+                  }
                 }}
                 className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
               >

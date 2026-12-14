@@ -174,7 +174,7 @@ const MANAGED_BINS: &[&str] = &[
     "kestrel-quicksupport.exe",
     "Kestrel-Console-Setup.exe",
     "Kestrel-Console-macOS.dmg",
-    "kestrel-agent_0.1.0_amd64.deb",
+    "kestrel-agent_0.2.0_amd64.deb",
     "kestrel-android.apk",
     "kestrel-desktop.exe",
     "kestrel-desktop-macos",
@@ -372,6 +372,14 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    if !is_api {
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            ),
+        );
+    }
     if is_api {
         h.insert(
             header::CACHE_CONTROL,
@@ -450,6 +458,14 @@ async fn api_auth_setup(
     headers: HeaderMap,
     Json(req): Json<AuthCredentials>,
 ) -> Response {
+    let ip = extract_client_ip(&state, &headers, addr);
+    if !state.auth.check_rate_limit(&format!("setup:{}", ip), 10, 300) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "too many setup attempts; retry later" })),
+        )
+            .into_response();
+    }
     if state.db.has_admin().unwrap_or(true) {
         return (
             StatusCode::CONFLICT,
@@ -1320,9 +1336,18 @@ fn is_support_link_usable(link: &crate::db::SupportLinkRecord) -> bool {
 
 async fn api_public_support_info(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
+    let ip = extract_client_ip(&state, &headers, addr);
+    if !state.auth.check_rate_limit(&format!("pub_support:{}", ip), 60, 300) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "too many requests; retry shortly" })),
+        )
+            .into_response();
+    }
     let Ok(Some(link)) = state.db.get_support_link(&token) else {
         return (
             StatusCode::NOT_FOUND,
@@ -1414,8 +1439,11 @@ fn write_bin_meta(db: &Database, filename: &str, source: &str, sha256: &str) {
 }
 
 fn atomic_write_bin(dest_dir: &std::path::Path, filename: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     std::fs::create_dir_all(dest_dir)?;
-    let tmp = dest_dir.join(format!(".{}.{}.tmp", filename, std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest_dir.join(format!(".{}.{}.{}.tmp", filename, std::process::id(), seq));
     let dest = dest_dir.join(filename);
     std::fs::write(&tmp, bytes)?;
     if std::fs::rename(&tmp, &dest).is_err() {
@@ -1548,7 +1576,7 @@ async fn api_list_downloads(
             "agent-linux-deb",
             "Kestrel Host Agent — Linux Package (.deb)",
             "Debian / Ubuntu x64",
-            "kestrel-agent_0.1.0_amd64.deb",
+            "kestrel-agent_0.2.0_amd64.deb",
             "Installs kestrel-agent + systemd background auto-start service on Linux desktops or servers you want to reach anytime.",
         ),
         (
@@ -1755,7 +1783,7 @@ async fn api_download_helper(
         "Kestrel-HostAgent-Setup.exe",
         "Kestrel-Console-macOS.dmg",
         "Kestrel-macOS.dmg",
-        "kestrel-agent_0.1.0_amd64.deb",
+        "kestrel-agent_0.2.0_amd64.deb",
         "kestrel-desktop.exe",
         "kestrel-desktop-macos",
         "kestrel-desktop-linux",
@@ -1778,27 +1806,49 @@ async fn api_download_helper(
             other => other,
         };
         let candidate = state.bin_dir.join(actual_name);
-        let bytes_res = match tokio::fs::read(&candidate).await {
-            Ok(b) if b.len() >= 1024 => Ok(b),
-            _ => tokio::fs::read(state.bundled_bin_dir.join(actual_name)).await,
+        let chosen_path = match tokio::fs::metadata(&candidate).await {
+            Ok(m) if m.is_file() && m.len() >= 1024 => Some((candidate, m.len())),
+            _ => {
+                let bundled = state.bundled_bin_dir.join(actual_name);
+                match tokio::fs::metadata(&bundled).await {
+                    Ok(m) if m.is_file() && m.len() >= 1024 => Some((bundled, m.len())),
+                    _ => None,
+                }
+            }
         };
-        if let Ok(bytes) = bytes_res {
-            let content_type = if actual_name.ends_with(".apk") {
-                "application/vnd.android.package-archive"
-            } else {
-                "application/octet-stream"
-            };
-            // Serve clean standard filenames (no Base64 suffixes in .exe names, which trigger AV heuristics).
-            let disp = format!("attachment; filename=\"{}\"", actual_name);
-            return (
-                StatusCode::OK,
-                [
-                    ("content-type", content_type),
-                    ("content-disposition", disp.as_str()),
-                ],
-                bytes,
-            )
-                .into_response();
+        if let Some((path, file_len)) = chosen_path {
+            if let Ok(file) = tokio::fs::File::open(&path).await {
+                use tokio::io::AsyncReadExt;
+                let content_type = if actual_name.ends_with(".apk") {
+                    "application/vnd.android.package-archive"
+                } else {
+                    "application/octet-stream"
+                };
+                // Stream file in 64KB chunks instead of buffering 64MB installers into RAM per download
+                let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    match f.read(&mut buf).await {
+                        Ok(0) => Ok(None),
+                        Ok(n) => {
+                            buf.truncate(n);
+                            Ok(Some((axum::body::Bytes::from(buf), f)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                });
+                let disp = format!("attachment; filename=\"{}\"", actual_name);
+                let len_str = file_len.to_string();
+                return (
+                    StatusCode::OK,
+                    [
+                        ("content-type", content_type),
+                        ("content-disposition", disp.as_str()),
+                        ("content-length", len_str.as_str()),
+                    ],
+                    axum::body::Body::from_stream(stream),
+                )
+                    .into_response();
+            }
         }
         return (
             StatusCode::NOT_FOUND,
@@ -2307,8 +2357,8 @@ fn render_macos_install_script(
             "  <key>CFBundleName</key><string>Kestrel Host Agent</string>\n",
             "  <key>CFBundleDisplayName</key><string>Kestrel Host Agent</string>\n",
             "  <key>CFBundleIdentifier</key><string>io.kestrel.agent</string>\n",
-            "  <key>CFBundleVersion</key><string>0.1.0</string>\n",
-            "  <key>CFBundleShortVersionString</key><string>0.1.0</string>\n",
+            "  <key>CFBundleVersion</key><string>0.2.0</string>\n",
+            "  <key>CFBundleShortVersionString</key><string>0.2.0</string>\n",
             "  <key>CFBundleExecutable</key><string>kestrel-agent</string>\n",
             "  <key>CFBundlePackageType</key><string>APPL</string>\n",
             "  <key>LSUIElement</key><true/>\n",

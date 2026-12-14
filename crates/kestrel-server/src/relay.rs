@@ -84,6 +84,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         Err(_) => continue,
                     },
                     OutgoingWs::Binary(bin) => ws_tx.feed(Message::Binary(bin)).await,
+                    OutgoingWs::Ping(payload) => ws_tx.feed(Message::Ping(payload)).await,
                 };
                 if res.is_err() {
                     write_failed = true;
@@ -97,9 +98,34 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
     });
 
     let mut registered_device_id: Option<String> = None;
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(30));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_activity = std::time::Instant::now();
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    loop {
+        let maybe_frame = tokio::select! {
+            _ = keepalive.tick() => {
+                if last_activity.elapsed() > std::time::Duration::from_secs(90) {
+                    tracing::warn!(
+                        device_id = ?registered_device_id,
+                        conn_id,
+                        "evicting unresponsive/half-open agent WebSocket after 90s idle"
+                    );
+                    break;
+                }
+                if tx.try_send(OutgoingWs::Ping(axum::body::Bytes::from_static(b"ksl"))).is_err() {
+                    break;
+                }
+                continue;
+            }
+            frame = ws_rx.next() => frame,
+        };
+        let Some(Ok(frame)) = maybe_frame else {
+            break;
+        };
+        last_activity = std::time::Instant::now();
         match frame {
+            Message::Pong(_) | Message::Ping(_) => continue,
             // Zero-copy fast-path: relay opaque binary E2EE frames ONLY from authenticated, session-owning agents.
             Message::Binary(bytes) => {
                 let Some(ref my_dev_id) = registered_device_id else {
@@ -381,7 +407,6 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                     _ => {}
                 }
             }
-            _ => continue,
         }
     }
 
@@ -459,6 +484,7 @@ pub async fn handle_client_ws(
                         Err(_) => continue,
                     },
                     OutgoingWs::Binary(bin) => ws_tx.feed(Message::Binary(bin)).await,
+                    OutgoingWs::Ping(payload) => ws_tx.feed(Message::Ping(payload)).await,
                 };
                 if res.is_err() {
                     write_failed = true;
@@ -519,6 +545,7 @@ pub async fn handle_client_ws(
         };
 
         match frame {
+            Message::Ping(_) | Message::Pong(_) => continue,
             Message::Binary(bytes) => {
                 let outcome = extract_binary_session_id(&bytes).map(|sid| {
                     if !owned_sessions.contains(sid) {
@@ -664,10 +691,10 @@ pub async fn handle_client_ws(
                             &format!("session_id={} (blind E2EE)", session_id),
                         );
 
-                        let _ = tokio::time::timeout(
+                        let send_res = tokio::time::timeout(
                             std::time::Duration::from_secs(3),
                             agent_tx.send(OutgoingWs::Signal(SignalMessage::SessionRequest {
-                                session_id,
+                                session_id: session_id.clone(),
                                 target_device_id,
                                 controller_name: if controller_name.is_empty() {
                                     username.clone()
@@ -680,6 +707,14 @@ pub async fn handle_client_ws(
                             })),
                         )
                         .await;
+                        if !matches!(send_res, Ok(Ok(()))) {
+                            state.sessions.remove(&session_id);
+                            owned_sessions.remove(&session_id);
+                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                session_id,
+                                reason: "host agent did not respond to session request".into(),
+                            }));
+                        }
                     }
 
                     SignalMessage::RelayCiphertext { ref session_id, .. } => {
@@ -742,7 +777,6 @@ pub async fn handle_client_ws(
                     _ => {}
                 }
             }
-            _ => continue,
         }
     }
 

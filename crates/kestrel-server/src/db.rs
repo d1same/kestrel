@@ -518,6 +518,16 @@ impl Database {
                 details,
             ],
         )?;
+        // Cap audit log retention at 10,000 most recent rows (pruned every 100 inserts) so 24/7
+        // production servers never grow SQLite unbounded.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static AUDIT_WRITES: AtomicU64 = AtomicU64::new(0);
+        if AUDIT_WRITES.fetch_add(1, Ordering::Relaxed).is_multiple_of(100) {
+            let _ = conn.execute(
+                "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 10000)",
+                [],
+            );
+        }
         Ok(())
     }
 

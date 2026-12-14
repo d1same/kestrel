@@ -163,8 +163,6 @@ mod imp {
     const WTS_CONSOLE_DISCONNECT: u32 = 2;
     const WTS_REMOTE_CONNECT: u32 = 3;
     const WTS_REMOTE_DISCONNECT: u32 = 4;
-    const WTS_SESSION_LOGON: u32 = 5;
-    const WTS_SESSION_UNLOCK: u32 = 8;
 
     static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
     static SESSION_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -416,14 +414,15 @@ mod imp {
             }
             SERVICE_CONTROL_SESSIONCHANGE => {
                 SESSION_CHANGED.store(true, Ordering::SeqCst);
+                // Only respawn on actual console/RDP display-driver transitions — NEVER on
+                // WTS_SESSION_LOGON / WTS_SESSION_UNLOCK, which would kill an active remote session
+                // right when the operator unlocks the Windows lock screen!
                 if matches!(
                     event_type,
                     WTS_CONSOLE_CONNECT
                         | WTS_CONSOLE_DISCONNECT
                         | WTS_REMOTE_CONNECT
                         | WTS_REMOTE_DISCONNECT
-                        | WTS_SESSION_LOGON
-                        | WTS_SESSION_UNLOCK
                 ) {
                     FORCE_RESPAWN.store(true, Ordering::SeqCst);
                 }

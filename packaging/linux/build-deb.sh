@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${KESTREL_VERSION:-0.1.0}"
+VERSION="${KESTREL_VERSION:-0.2.0}"
 ARCH="${DEB_ARCH:-amd64}"
 OUT_DIR="${1:-dist-installers}"
 STAGE="$(mktemp -d)"
@@ -20,6 +20,8 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: ${ARCH}
+Depends: libc6, libxcb1, libx11-6, libxrandr2, libxtst6
+Recommends: libpipewire-0.3-0, x11-xserver-utils
 Maintainer: Kestrel Open Source <https://github.com/d1same/kestrel>
 Description: Ultra-lightweight zero-port E2EE Kestrel remote host agent
  Connects outbound over HTTPS/WSS through Pangolin or VPN with zero open router ports.

@@ -294,12 +294,56 @@ fn run_special_action(enigo: &mut Enigo, action: SpecialActionKind) {
                     .spawn();
             }
         }
-        SpecialActionKind::TaskManager | SpecialActionKind::CtrlAltDel => {
+        SpecialActionKind::TaskManager => {
             let _ = enigo.key(Key::Control, Direction::Press);
             let _ = enigo.key(Key::Shift, Direction::Press);
             let _ = enigo.key(Key::Escape, Direction::Click);
             let _ = enigo.key(Key::Shift, Direction::Release);
             let _ = enigo.key(Key::Control, Direction::Release);
+        }
+        SpecialActionKind::CtrlAltDel => {
+            #[cfg(target_os = "windows")]
+            {
+                // Invoke Windows Secure Attention Sequence via sas.dll SendSAS(FALSE) — works
+                // natively on the Winlogon Login/Lock Screen when running as LocalSystem boot service.
+                let sas_ok = unsafe {
+                    use windows_sys::Win32::Foundation::FreeLibrary;
+                    use windows_sys::Win32::System::LibraryLoader::{
+                        GetProcAddress, LoadLibraryW,
+                    };
+                    let dll: Vec<u16> = "sas.dll\0".encode_utf16().collect();
+                    let hmod = LoadLibraryW(dll.as_ptr());
+                    if !hmod.is_null() {
+                        let proc = GetProcAddress(hmod, c"SendSAS".as_ptr().cast());
+                        let invoked = if let Some(f) = proc {
+                            let send_sas: extern "system" fn(i32) = std::mem::transmute(f);
+                            send_sas(0); // FALSE = calling as service/SYSTEM
+                            true
+                        } else {
+                            false
+                        };
+                        FreeLibrary(hmod);
+                        invoked
+                    } else {
+                        false
+                    }
+                };
+                if !sas_ok {
+                    let _ = enigo.key(Key::Control, Direction::Press);
+                    let _ = enigo.key(Key::Shift, Direction::Press);
+                    let _ = enigo.key(Key::Escape, Direction::Click);
+                    let _ = enigo.key(Key::Shift, Direction::Release);
+                    let _ = enigo.key(Key::Control, Direction::Release);
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = enigo.key(Key::Control, Direction::Press);
+                let _ = enigo.key(Key::Shift, Direction::Press);
+                let _ = enigo.key(Key::Escape, Direction::Click);
+                let _ = enigo.key(Key::Shift, Direction::Release);
+                let _ = enigo.key(Key::Control, Direction::Release);
+            }
         }
     }
 }
