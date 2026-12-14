@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use kestrel_proto::{
@@ -397,7 +398,7 @@ try {
     #[cfg(target_os = "macos")]
     {
         let mut updates = Vec::new();
-        let mut notes = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
 
         // 1. macOS softwareupdate
         let mut su = Command::new("softwareupdate");
