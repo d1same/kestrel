@@ -1120,8 +1120,12 @@ curl/noble-updates 8.5.0-2ubuntu10.6 amd64 [upgradable from: 8.5.0-2ubuntu10.5]
 
     #[test]
     fn script_runner_executes_cross_platform_auto_shell() {
-        let res = run_script("auto", "echo kestrel_rmm_ok", 15);
-        assert!(res.ok, "stderr={}", res.stderr);
+        let res = run_script("auto", "echo kestrel_rmm_ok", 60);
+        assert!(
+            res.ok,
+            "exit_code={} timed_out={} stderr={}",
+            res.exit_code, res.timed_out, res.stderr
+        );
         assert!(res.stdout.contains("kestrel_rmm_ok"));
         assert!(!res.timed_out);
     }

@@ -1,26 +1,115 @@
-# Kestrel — Zero-Port, E2EE Private Remote Desktop
+# Kestrel
 
-Ultra-lightweight, self-hosted remote desktop platform built in **Rust + React/TypeScript PWA + Native Windows & Android Apps**, designed to run on **Unraid**, Docker, or any home server behind **Pangolin**, **Tailscale / WireGuard VPN**, or local LAN with **0 open home router ports**.
+**Lightweight, self-hosted, zero-open-port remote desktop & RMM built in Rust.**
 
-## Highlights
-- **0 Open Home Ports (Pangolin OR VPN):** Outbound-only WebSockets over `:443` via Pangolin/Traefik, OR 100% private over Tailscale / Headscale / WireGuard / ZeroTier VPN with no VPS needed.
-- **Relay-Blind End-to-End Encryption:** Pinned `Ed25519` host identities + ephemeral `X25519` ECDH + `HKDF-SHA256` + directional `AES-256-GCM` with replay protection & channel AAD.
-- **Built for Remote Photo & Video Editing:** Raw binary E2EE framing (~35% less overhead), hardware-accelerated **60 FPS H.264** (`NVENC` / `VideoToolbox` / `QSV` / `AMF` / `VAAPI`) decoded directly in browser GPU **WebCodecs**, **Auto 4:4:4 Lossless PNG Sharpen Pass** when motion stops, uncapped native 4K/5K/ultrawide `1:1` pixel inspection, **Pop-Out Second Monitor** windows, and synced **48kHz stereo audio**.
-- **Public-Computer Hardened Auth:** Argon2id vault auth + RFC 6238 **TOTP 2FA** + **QR-Code Phone-Approved RAM-Only Ephemeral Login** (with camera QR scanner) + Active Session revocation.
-- **Native Apps for Every Platform:**
-  - **Windows Desktop Controller (`kestrel-desktop.exe`)** — ~4 MB Rust/WebView2 app with OS shortcut capture (no browser stealing `Ctrl+W`/`Ctrl+N`) + Microsoft Store MSIX packaging (`packaging/msix/`).
-  - **Android App (`apps/android/`)** — ~1.5 MB native Kotlin shell (`kestrel-android.apk`) + installable full-screen Chrome PWA with Virtual Trackpad & Quick-Key Bar.
-  - **Friends & Family Quick Support (`kestrel-quicksupport.exe`)** — zero-install single-file helper with 6-digit code, Quick One-Time vs opt-in Permanent Access, live consent toggles, encrypted chat, and instant red Panic Revoke.
-- **Complete Toolkit:** BLAKE3-verified File Vault, headless interactive PTY Shell (`xterm.js`), Privacy Curtain, Clipboard Sync, Wake-on-LAN relay, WebM Session Recording, CSV Audit Logs, Dark/Light themes, and extensible Plugin channels (`0x80+`).
+Control your Windows, macOS, and Linux computers from anywhere — with **no router port forwarding**, **relay-blind end-to-end encryption**, and a **~20 MB RAM** server footprint on Docker or Unraid.
 
-## Deployment Guides
-- **Unraid + Pangolin (0 open router ports):** [deploy/pangolin-unraid-setup.md](deploy/pangolin-unraid-setup.md)
-- **Tailscale / WireGuard / LAN (No Pangolin needed):** [deploy/vpn-setup.md](deploy/vpn-setup.md)
-- **Microsoft Store MSIX Packaging:** [packaging/msix/build-msix.ps1](packaging/msix/build-msix.ps1)
+---
 
-## Quick Start (Local Dev)
+## Why Kestrel?
+
+- **Zero Open Router Ports:** Works behind **Pangolin / Traefik**, **Tailscale / WireGuard / ZeroTier VPN**, or on your local LAN over standard outbound HTTPS/WSS.
+- **Relay-Blind End-to-End Encryption:** Every session uses pinned `Ed25519` host identities, ephemeral `X25519` key exchange, `HKDF-SHA256`, and directional `AES-256-GCM`. Even the relay server cannot see your screen, keystrokes, files, or clipboard.
+- **Fast & Crisp Streaming:** Hardware-accelerated **60 FPS H.264** (`NVENC` / `VideoToolbox` / `QSV` / `AMF` / `VAAPI`) via WebCodecs, 64×64 dirty-tile delta encoding, **Auto 4:4:4 Lossless PNG sharpen** on idle, native 4K/ultrawide scaling, multi-monitor pop-out / spread, and 48 kHz stereo audio.
+- **True Bidirectional Clipboard (Text, Images & Files):** Copy and paste **text**, **screenshots/images**, and **files** (`Ctrl+C` ↔ `Ctrl+V` up to 100 MB) seamlessly between your local PC and remote machines using the native Desktop Console.
+- **Pre-Login 24/7 Boot Agents:** Runs as a native boot service on **Windows** (LocalSystem SCM + Login Screen / UAC / RDP takeover), **macOS** (LoginWindow + Aqua LaunchAgent), and **Linux** (`systemd` + X11/Wayland).
+- **Privacy & Security Built In:** Argon2id vault auth, RFC 6238 **TOTP 2FA**, 90-day remembered sessions + trusted-device 2FA, **Always-Private Curtain Mode** (blanks physical remote monitors + blocks local input + locks on exit), and **Wake-on-LAN & Auto-Connect**.
+- **Built-In Fleet RMM & Patch Management:** Scan and install OS/app updates (`winget` / Windows Update / `softwareupdate` / Homebrew / `apt` / `dnf`), start/stop/restart OS services, run saved or one-off PowerShell/Bash scripts across device groups, 1-click **Update All Agents**, and **Discord / Slack / ntfy** webhook alerts.
+- **Friends & Family Quick Support:** Generate time-limited private `/help/<token>` invite links with a zero-install helper, 6-digit pairing code, live permission toggles, and a one-click red Panic Disconnect button.
+- **Desktop & Mobile Apps:** Lightweight native Desktop Console (Windows, macOS, Linux) and Android APK with foldable-phone continuity and resizable trackpad deck.
+
+---
+
+## Quick Start (3 Steps)
+
+### 1. Start the Server (Docker / Unraid)
+
+```bash
+docker run -d \
+  --name kestrel-server \
+  --restart unless-stopped \
+  -p 8443:8443 \
+  -e KESTREL_PUBLIC_URL=https://remote.example.com \
+  -v ./kestrel-data:/data \
+  -v ./kestrel-bins:/bins \
+  ghcr.io/d1same/kestrel:latest
+```
+
+Or with Docker Compose (`deploy/docker-compose.yml`):
+
+```bash
+cp .env.example .env
+# Edit KESTREL_PUBLIC_URL in .env, then start:
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+> **Unraid Users:** Import [`deploy/unraid-kestrel-server.xml`](deploy/unraid-kestrel-server.xml) or follow the step-by-step **[Unraid + Pangolin Guide](deploy/pangolin-unraid-setup.md)** or **[Tailscale / WireGuard VPN Guide](deploy/vpn-setup.md)**.
+
+### 2. Create Your Admin Vault
+
+1. Open `http://<your-server-ip>:8443` (or your HTTPS domain).
+2. Create your admin username and password.
+3. *(Recommended)* Enable **Two-Factor Authentication (TOTP)** under **Settings**.
+
+### 3. Install on Your Computers
+
+Open the **Installers** tab inside your Kestrel dashboard — every installer is pre-configured for your server automatically:
+
+| Edition | Best For | Platforms |
+|---|---|---|
+| **1. Kestrel Full** | Your own daily PCs (Viewer Console + 24/7 Host Agent) | Windows `.exe`, macOS `.sh`, Linux `.sh` |
+| **2. Host Agent Only** | Computers & servers you want to connect **to** 24/7 | Windows `.exe`, macOS `.sh`, Linux `.sh` / `.deb` |
+| **3. Quick Support** | Friends & family one-time help (no install needed) | Private `/help/<token>` invite link |
+
+Android users can install **`kestrel-android.apk`** from **Installers → Advanced** or add the web dashboard to their home screen as a PWA.
+
+---
+
+## Configuration (Environment Variables)
+
+| Variable | Default | Description |
+|---|---|---|
+| `KESTREL_BIND` | `0.0.0.0:8443` | Address and port the server listens on |
+| `KESTREL_PUBLIC_URL` | *(auto from Host)* | Public URL used in installers & invite links (e.g. `https://remote.example.com`) |
+| `KESTREL_DATA_DIR` | `/data` | Persistent directory for SQLite database & audit logs |
+| `KESTREL_BIN_DIR` | `/bins` | Directory storing platform installers & auto-update binaries |
+| `KESTREL_ENROLL_TOKEN` | *(auto-generated)* | Optional fixed agent enrollment token (can also be rotated in **Settings**) |
+| `KESTREL_TRUSTED_PROXIES` | *(empty)* | Comma-separated reverse-proxy IPs (e.g. Pangolin/Traefik bridge IP) so audit logs & rate limits record real client IPs |
+| `KESTREL_TRUST_PROXY_USER_HEADER` | *(empty)* | Optional trusted SSO username header (only honored from `KESTREL_TRUSTED_PROXIES`) |
+
+---
+
+## Documentation
+
+- **[Unraid + Pangolin Setup (0 Open Ports)](deploy/pangolin-unraid-setup.md)**
+- **[Tailscale / WireGuard / LAN Setup](deploy/vpn-setup.md)**
+- **[Feature Map](FEATURES.md)**
+- **[Changelog](CHANGELOG.md)**
+- **[Security Architecture & Policy](SECURITY.md)**
+
+---
+
+## Building & Verifying from Source
+
+Requires **Rust (stable)** and **Node.js 20+**:
+
+```bash
+# Build web UI
+cd apps/web && npm ci && npm run build && cd ..
+
+# Run all Rust tests & Clippy checks
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+On Windows, run the full 8-step pre-ship verification suite:
 
 ```powershell
-# Run full automated verification (Rust tests + strict TS/Vite build + live E2EE smoke test)
 powershell -ExecutionPolicy Bypass -File scripts\verify.ps1
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).

@@ -1,4 +1,4 @@
-# Running Kestrel Without Pangolin (Tailscale / WireGuard / ZeroTier VPN)
+# Running Kestrel Without Pangolin (Tailscale / WireGuard / LAN)
 
 You do **not** need Pangolin or a VPS to run Kestrel with **0 open home router ports**. Any mesh VPN works out of the box while keeping full relay-blind End-to-End Encryption (`X25519 + Ed25519 + AES-256-GCM`).
 
@@ -6,22 +6,22 @@ You do **not** need Pangolin or a VPS to run Kestrel with **0 open home router p
 
 ## Option 1 — Tailscale / Headscale (Easiest Private Mesh)
 
-1. Run `kestrel-server` on your Unraid / home server (`port 8443` or `8449`).
-2. Enable Tailscale on your home server and set:
+1. Run `kestrel-server` on your Unraid or home server on port `8443`.
+2. Enable Tailscale on your server and set:
    ```env
-   KESTREL_PUBLIC_URL=https://<your-unraid-host>.<your-tailnet>.ts.net:8449
+   KESTREL_PUBLIC_URL=https://<your-server>.<your-tailnet>.ts.net:8443
    ```
-   *(Or use plain Tailscale IP `http://100.64.x.y:8449` — Kestrel's E2EE cryptography works even without HTTPS because it encrypts end-to-end inside the application layer!)*
-3. Connect from your Windows Desktop app (`kestrel-desktop.exe`), Android app (`kestrel-android.apk`), or browser whenever Tailscale is connected.
-4. *(Optional for Friends & Family)*: Use **Tailscale Funnel** on port `8449` temporarily when you want to send a Quick-Support `/help/:token` link to a friend outside your Tailnet!
+   *(Or use plain HTTP over your Tailscale IP — Kestrel's application-layer E2EE encrypts every session end-to-end even over plain HTTP, and the native Desktop Console supports full text/image/file clipboard over both HTTP and HTTPS.)*
+3. Open the **Installers** tab in your Kestrel dashboard to download pre-configured installers for Windows, macOS, Linux, and Android.
+4. *(Optional for Friends & Family)*: Enable **Tailscale Funnel** on port `8443` when you want to send a temporary Quick-Support `/help/<token>` invite link outside your Tailnet.
 
 ## Option 2 — Self-Hosted WireGuard / NetBird / ZeroTier
 
-1. Bind `kestrel-server` to your WireGuard server IP (or `0.0.0.0:8449`).
-2. Set `KESTREL_PUBLIC_URL=http://<wireguard-server-ip>:8449`.
-3. Enroll your Windows, macOS, and Linux agents using the generated `ws://<wireguard-server-ip>:8449/ws/agent` command from **Settings**.
+1. Bind `kestrel-server` to your VPN interface or `0.0.0.0:8443`.
+2. Set `KESTREL_PUBLIC_URL=http://<vpn-server-ip>:8443`.
+3. Download installers from the **Installers** tab or copy the enrollment command from **Settings**.
 
-## Option 3 — Local Studio LAN Only (Fastest 60 FPS Photo/Video Editing)
+## Option 3 — Local LAN Only (Ultra-Low-Latency Studio Mode)
 
-- Leave `KESTREL_PUBLIC_URL` unset (or set to your LAN IP, e.g. `http://192.0.2.10:8449`).
-- Sub-5ms latency over Gigabit/10GbE LAN with **Studio 4:4:4 Lossless** & **60 FPS Video Edit** presets!
+- Set `KESTREL_PUBLIC_URL=http://192.0.2.10:8443` *(replace with your server's LAN IP)*.
+- Sub-5ms latency over Gigabit/10GbE LAN with **60 FPS HW H.264** and **Auto 4:4:4 Lossless** sharpen.

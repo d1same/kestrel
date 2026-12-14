@@ -15,3 +15,11 @@
 .env
 .env.local
 *.log
+*.tsbuildinfo
+*.pfx
+*.p12
+*.jks
+*.pem
+*.key
+.DS_Store
+Thumbs.db

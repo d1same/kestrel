@@ -1,8 +1,10 @@
 services:
   kestrel-server:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
+    image: ghcr.io/d1same/kestrel:latest
+    # Uncomment below to build locally from source instead of pulling GHCR:
+    # build:
+    #   context: ..
+    #   dockerfile: deploy/Dockerfile
     container_name: kestrel-server
     restart: unless-stopped
     # On Unraid + Pangolin: do NOT port-forward 8443 on your router!
@@ -15,17 +17,17 @@ services:
       - KESTREL_DATA_DIR=/data
       - KESTREL_WEB_DIR=/app/web
       - KESTREL_BIN_DIR=/bins
-      # Set this to your Pangolin HTTPS domain (e.g. https://remote.example.com)
+      # Set this to your public HTTPS domain (e.g. https://remote.example.com) or LAN/VPN URL
       - KESTREL_PUBLIC_URL=${KESTREL_PUBLIC_URL:-http://192.0.2.10:8443}
       # Optional: set a fixed enrollment token, or leave blank to auto-generate in SQLite
       - KESTREL_ENROLL_TOKEN=${KESTREL_ENROLL_TOKEN:-}
-      # Optional: trust Pangolin Badger SSO header (only enable when strictly behind Traefik/Newt)
+      # Optional: trust reverse-proxy SSO header (only honored from KESTREL_TRUSTED_PROXIES)
       - KESTREL_TRUST_PROXY_USER_HEADER=${KESTREL_TRUST_PROXY_USER_HEADER:-}
-      # Comma-separated reverse-proxy IPs (e.g. Traefik/Newt bridge IP) so rate limits & audit logs use real client IPs
+      # Comma-separated reverse-proxy IPs (e.g. Pangolin/Traefik bridge IP) for accurate client IPs
       - KESTREL_TRUSTED_PROXIES=${KESTREL_TRUSTED_PROXIES:-}
     volumes:
       - ./data:/data
       - ./bins:/bins
-    # Optional: use `network_mode: host` on Unraid if you want kestrel-server
-    # to broadcast Wake-on-LAN magic packets directly onto your home LAN!
+    # Optional: use `network_mode: host` on Linux/Unraid if you want kestrel-server
+    # to broadcast Wake-on-LAN magic packets directly onto your local LAN.
     mem_limit: 128m
