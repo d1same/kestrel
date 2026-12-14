@@ -40,12 +40,18 @@ import {
   FolderKanban,
   Wrench,
   Loader2,
+  LayoutGrid,
+  List,
+  ChevronRight,
 } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
 import {
+  getManualLocalDeviceId,
   GlobalPrivacyDefaults,
+  isLocalComputer,
   loadGlobalPrivacyDefaults,
   saveGlobalPrivacyDefaults,
+  setManualLocalDeviceId,
 } from '../lib/devicePrefs';
 import { buildAgentWsUrl, buildPublicBaseUrl, copyText } from '../lib/clipboard';
 import {
@@ -126,6 +132,22 @@ export const Dashboard: React.FC<DashboardProps> = ({
       return false;
     }
   });
+  const [devicesView, setDevicesView] = useState<'grid' | 'list'>(() => {
+    try {
+      return localStorage.getItem('kestrel_devices_view') === 'list' ? 'list' : 'grid';
+    } catch {
+      return 'grid';
+    }
+  });
+
+  const setAndSaveDevicesView = (next: 'grid' | 'list') => {
+    setDevicesView(next);
+    try {
+      localStorage.setItem('kestrel_devices_view', next);
+    } catch {
+      // ignore
+    }
+  };
 
   const toggleSidebar = () => {
     setSidebarCollapsed((prev) => {
@@ -156,7 +178,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
     autoCurtain: boolean;
     autoBlockInput: boolean;
     autoLockOnDisconnect: boolean;
+    markAsThisPc: boolean;
   } | null>(null);
+  const [manualLocalDeviceId, setManualLocalDeviceIdState] = useState<string | null>(() =>
+    getManualLocalDeviceId()
+  );
+  const isThisPc = (d: DeviceSummary) => isLocalComputer(d, manualLocalDeviceId);
   const [globalPrivacy, setGlobalPrivacy] = useState<GlobalPrivacyDefaults>(() =>
     loadGlobalPrivacyDefaults()
   );
@@ -199,6 +226,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
       if (target) {
         popoutConsumedRef.current = true;
         resumeConsumedRef.current = true;
+        if (isThisPc(target)) {
+          showToast(
+            `Blocked screen connection to ${target.name} — you are currently on this computer.`
+          );
+          return;
+        }
         setActiveSession({ device: target, initialMonitor: Number.isNaN(popMon) ? 0 : popMon });
       }
     }
@@ -229,6 +262,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
       const target = devices.find((d) => d.device_id === saved.deviceId && d.online);
       resumeConsumedRef.current = true;
       if (target && !target.pairing_code_active) {
+        if (!saved.backgroundOnly && isThisPc(target)) {
+          sessionStorage.removeItem('kestrel_active_session_v1');
+          return;
+        }
         setActiveSession({
           device: target,
           initialTab: saved.initialTab,
@@ -442,6 +479,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
   ) => {
     if (!device.online) {
       showToast(`${device.name} is offline. Use Wake-on-LAN if it is on your LAN.`);
+      return;
+    }
+    if (!backgroundOnly && isThisPc(device)) {
+      showToast(
+        `Blocked: ${device.name} is this computer (prevents mirror loops & self-lockout). Use Info, Shell, Files, or RMM instead.`
+      );
       return;
     }
     if (device.pairing_code_active) {
@@ -658,69 +701,84 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
   };
 
+  const navGroups = [
+    {
+      title: 'Fleet',
+      items: [
+        { id: 'devices' as const, label: 'Devices', icon: Monitor },
+        { id: 'rmm' as const, label: 'Patches & RMM', icon: PackageCheck },
+      ],
+    },
+    {
+      title: 'Access',
+      items: [
+        { id: 'quick_support' as const, label: 'Quick Support', icon: LifeBuoy },
+        { id: 'downloads' as const, label: 'Installers', icon: Download },
+      ],
+    },
+    {
+      title: 'System',
+      items: [
+        { id: 'audit' as const, label: 'Activity', icon: ScrollText },
+        { id: 'plugins' as const, label: 'Permissions', icon: SlidersHorizontal },
+        { id: 'settings' as const, label: 'Settings', icon: Settings },
+      ],
+    },
+  ];
+
+  const handleSignOut = async () => {
+    try {
+      sessionStorage.removeItem('kestrel_active_session_v1');
+    } catch {
+      // ignore
+    }
+    await api.logout().catch(() => {});
+    setAuthToken(null, true);
+    onLogout();
+  };
+
   return (
     <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text)] flex flex-col md:flex-row">
-      {/* Slim Collapsible Left Sidebar */}
+      {/* Grounded Workspace Sidebar */}
       <aside
         className={`w-full ${
-          sidebarCollapsed ? 'md:w-16' : 'md:w-56'
-        } bg-[var(--k-surface)] border-b md:border-b-0 md:border-r border-[var(--k-border)] flex flex-col shrink-0 transition-[width] duration-200`}
+          sidebarCollapsed ? 'md:w-[58px]' : 'md:w-[228px]'
+        } bg-[var(--k-rail)] border-b md:border-b-0 md:border-r border-[var(--k-border)] md:sticky md:top-0 md:h-screen flex flex-col shrink-0 transition-[width] duration-200`}
       >
         <div
-          className={`px-3.5 py-3.5 flex items-center ${
-            sidebarCollapsed ? 'md:flex-col md:justify-center md:gap-2 md:px-2' : 'justify-between'
-          } border-b border-[var(--k-border)]`}
+          className={`h-[52px] px-3.5 flex items-center ${
+            sidebarCollapsed ? 'md:justify-center md:px-2' : 'justify-between'
+          } border-b border-[var(--k-border)] shrink-0`}
         >
-          <div className="flex items-center gap-2 min-w-0">
-            <img src="/icon-192.png" alt="Kestrel" className="w-7 h-7 rounded-md shrink-0" />
-            <span
-              className={`font-semibold text-sm tracking-tight truncate ${
-                sidebarCollapsed ? 'md:hidden' : ''
-              }`}
-            >
-              Kestrel
-            </span>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img src="/icon-192.png" alt="Kestrel" className="w-6 h-6 rounded shrink-0" />
+            <div className={`flex items-baseline gap-1.5 min-w-0 ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+              <span className="font-semibold text-[14px] tracking-tight truncate">Kestrel</span>
+              <span className="text-[10px] font-mono text-[var(--k-text-subtle)]">{serverVersion}</span>
+            </div>
           </div>
-          <div className="flex items-center gap-1">
-            <span
-              className={`text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)] ${
-                sidebarCollapsed ? 'md:hidden' : ''
-              }`}
-            >
-              v{serverVersion}
-            </span>
+          <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={toggleSidebar}
               aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
               title={sidebarCollapsed ? 'Expand sidebar (Ctrl+B)' : 'Collapse sidebar (Ctrl+B)'}
-              className="hidden md:inline-flex p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)] transition"
+              className={`hidden md:inline-flex p-1.5 rounded-md k-btn-ghost ${
+                sidebarCollapsed ? 'md:hidden' : ''
+              }`}
             >
-              {sidebarCollapsed ? (
-                <PanelLeftOpen className="w-3.5 h-3.5" />
-              ) : (
-                <PanelLeftClose className="w-3.5 h-3.5" />
-              )}
+              <PanelLeftClose className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={onToggleTheme}
               aria-label="Toggle dark or light theme"
               title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-              className="md:hidden p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
+              className="md:hidden p-1.5 rounded-md k-btn-ghost"
             >
               {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             </button>
             <button
-              onClick={async () => {
-                try {
-                  sessionStorage.removeItem('kestrel_active_session_v1');
-                } catch {
-                  // ignore
-                }
-                await api.logout().catch(() => {});
-                setAuthToken(null, true);
-                onLogout();
-              }}
+              onClick={() => void handleSignOut()}
               aria-label="Sign out"
               title="Lock & Sign Out"
               className="md:hidden p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-red-400 hover:bg-red-500/10"
@@ -730,81 +788,89 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
         </div>
 
-        <nav className="p-2 flex md:flex-col gap-0.5 overflow-x-auto md:overflow-visible flex-1">
-          {(
-            [
-              { id: 'devices', label: 'Devices', icon: Monitor },
-              { id: 'rmm', label: 'Patches & RMM', icon: PackageCheck },
-              { id: 'quick_support', label: 'Quick Support', icon: LifeBuoy },
-              { id: 'downloads', label: 'Installers', icon: Download },
-              { id: 'audit', label: 'Activity', icon: ScrollText },
-              { id: 'plugins', label: 'Permissions', icon: SlidersHorizontal },
-              { id: 'settings', label: 'Settings', icon: Settings },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
+        {sidebarCollapsed && (
+          <div className="hidden md:flex justify-center pt-2 pb-1">
             <button
-              key={id}
-              onClick={() => setNav(id)}
-              title={sidebarCollapsed ? label : undefined}
-              aria-label={label}
-              className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap transition ${
-                sidebarCollapsed ? 'md:justify-center md:px-0' : ''
-              } ${
-                nav === id
-                  ? 'bg-[var(--k-surface-2)] text-[var(--k-text)] border border-[var(--k-border)]'
-                  : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]/60 border border-transparent'
-              }`}
+              type="button"
+              onClick={toggleSidebar}
+              aria-label="Expand sidebar"
+              title="Expand sidebar (Ctrl+B)"
+              className="p-1.5 rounded-md k-btn-ghost"
             >
-              <Icon className="w-3.5 h-3.5 shrink-0" />
-              <span className={sidebarCollapsed ? 'md:hidden' : ''}>{label}</span>
-              {id === 'rmm' && rmmStatus.runningCount > 0 && (
-                <span
-                  title={rmmStatus.label || 'Background RMM task running'}
-                  className="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/30 text-[10px] font-mono"
-                >
-                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                  {!sidebarCollapsed && rmmStatus.runningCount}
-                </span>
-              )}
+              <PanelLeftOpen className="w-3.5 h-3.5" />
             </button>
+          </div>
+        )}
+
+        <nav className="p-2 flex md:flex-col gap-1 md:gap-4 overflow-x-auto md:overflow-visible flex-1">
+          {navGroups.map((group) => (
+            <div key={group.title} className="flex md:flex-col gap-0.5 shrink-0 md:shrink">
+              {!sidebarCollapsed && (
+                <div className="hidden md:block px-2.5 pb-1 text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--k-text-subtle)]">
+                  {group.title}
+                </div>
+              )}
+              {group.items.map(({ id, label, icon: Icon }) => {
+                const active = nav === id;
+                return (
+                  <button
+                    key={id}
+                    onClick={() => setNav(id)}
+                    title={sidebarCollapsed ? label : undefined}
+                    aria-label={label}
+                    className={`relative flex items-center gap-2.5 px-2.5 py-[7px] rounded-md text-[13px] whitespace-nowrap transition-colors ${
+                      sidebarCollapsed ? 'md:justify-center md:px-0 md:w-9 md:mx-auto' : ''
+                    } ${
+                      active
+                        ? 'bg-[var(--k-surface-2)] text-[var(--k-text)] font-medium'
+                        : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]/55'
+                    }`}
+                  >
+                    {active && (
+                      <span className="hidden md:block absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-[var(--k-accent)]" />
+                    )}
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${
+                        active ? 'text-[var(--k-accent)]' : 'text-[var(--k-text-subtle)]'
+                      }`}
+                    />
+                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>{label}</span>
+                    {id === 'rmm' && rmmStatus.runningCount > 0 && (
+                      <span
+                        title={rmmStatus.label || 'Background RMM task running'}
+                        className="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--k-accent-soft)] text-[var(--k-accent)] text-[10px] font-mono"
+                      >
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        {!sidebarCollapsed && rmmStatus.runningCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           ))}
         </nav>
 
-        {/* Footer: Connectivity + Theme + User */}
-        <div className="p-2.5 border-t border-[var(--k-border)] space-y-2 hidden md:block">
+        {/* Quiet Footer: Connectivity + User */}
+        <div className="border-t border-[var(--k-border)] hidden md:block">
           {sidebarCollapsed ? (
-            <div className="flex flex-col items-center gap-2">
+            <div className="py-2.5 flex flex-col items-center gap-2">
               <div
-                className="w-8 h-8 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex items-center justify-center"
+                className="w-7 h-7 rounded-md flex items-center justify-center"
                 title={`${pangolinDetected ? 'Tunnel Ready' : 'LAN / VPN Ready'} • ${tunnelHost} • 0 Ports`}
               >
                 <span className="w-2 h-2 rounded-full bg-emerald-500" />
-              </div>
-              <div
-                className="w-7 h-7 rounded-md bg-[var(--k-surface-2)] border border-[var(--k-border)] flex items-center justify-center text-[11px] font-semibold uppercase"
-                title={ephemeral ? `${username} (RAM-Only)` : username}
-              >
-                {username.slice(0, 1)}
               </div>
               <button
                 onClick={onToggleTheme}
                 aria-label="Toggle dark or light theme"
                 title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-                className="p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
+                className="p-1.5 rounded-md k-btn-ghost"
               >
                 {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
               </button>
               <button
-                onClick={async () => {
-                  try {
-                    sessionStorage.removeItem('kestrel_active_session_v1');
-                  } catch {
-                    // ignore
-                  }
-                  await api.logout().catch(() => {});
-                  setAuthToken(null, true);
-                  onLogout();
-                }}
+                onClick={() => void handleSignOut()}
                 aria-label="Sign out"
                 title="Lock & Sign Out"
                 className="p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-red-400 hover:bg-red-500/10"
@@ -813,25 +879,28 @@ export const Dashboard: React.FC<DashboardProps> = ({
               </button>
             </div>
           ) : (
-            <>
-              <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)]">
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-500">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  {pangolinDetected ? 'Tunnel Ready' : 'LAN / VPN Ready'}
+            <div className="px-3.5 py-3 space-y-3">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--k-text-muted)]">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                  <span>{pangolinDetected ? 'Tunnel Connected' : 'LAN / VPN Ready'}</span>
                 </div>
-                <div className="text-[10px] font-mono text-[var(--k-text-muted)] truncate mt-0.5" title={tunnelHost}>
-                  {tunnelHost} • 0 Ports
+                <div
+                  className="text-[11px] font-mono text-[var(--k-text-subtle)] truncate pl-3"
+                  title={tunnelHost}
+                >
+                  {tunnelHost}
                 </div>
               </div>
 
-              <div className="flex items-center justify-between px-1.5 py-1 text-xs">
+              <div className="flex items-center justify-between pt-2.5 border-t border-[var(--k-border-subtle)] text-xs">
                 <div className="flex items-center gap-2 min-w-0">
-                  <div className="w-6 h-6 rounded-md bg-[var(--k-surface-2)] border border-[var(--k-border)] flex items-center justify-center text-[11px] font-semibold uppercase">
+                  <div className="w-6 h-6 rounded-full bg-[var(--k-surface-2)] border border-[var(--k-border-strong)] flex items-center justify-center text-[11px] font-semibold uppercase text-[var(--k-text)] shrink-0">
                     {username.slice(0, 1)}
                   </div>
                   <div className="truncate">
                     <div className="font-medium text-xs truncate">{username}</div>
-                    {ephemeral && <div className="text-[10px] text-amber-500">RAM-Only</div>}
+                    {ephemeral && <div className="text-[10px] text-amber-400">RAM-Only</div>}
                   </div>
                 </div>
                 <div className="flex items-center gap-0.5">
@@ -839,21 +908,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     onClick={onToggleTheme}
                     aria-label="Toggle dark or light theme"
                     title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-                    className="p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
+                    className="p-1.5 rounded-md k-btn-ghost"
                   >
                     {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
                   </button>
                   <button
-                    onClick={async () => {
-                      try {
-                        sessionStorage.removeItem('kestrel_active_session_v1');
-                      } catch {
-                        // ignore
-                      }
-                      await api.logout().catch(() => {});
-                      setAuthToken(null, true);
-                      onLogout();
-                    }}
+                    onClick={() => void handleSignOut()}
                     aria-label="Sign out"
                     title="Lock & Sign Out"
                     className="p-1.5 rounded-md text-[var(--k-text-muted)] hover:text-red-400 hover:bg-red-500/10"
@@ -862,51 +922,59 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </button>
                 </div>
               </div>
-            </>
+            </div>
           )}
         </div>
       </aside>
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="px-4 md:px-6 py-3 border-b border-[var(--k-border)] bg-[var(--k-bg)]/95 backdrop-blur sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+        <header className="h-[52px] px-4 md:px-6 border-b border-[var(--k-border)] bg-[var(--k-bg)]/90 backdrop-blur-md sticky top-0 z-20 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 flex-1 min-w-0">
             <div className="relative flex-1 max-w-xs">
-              <Search className="w-3.5 h-3.5 text-[var(--k-text-subtle)] absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-[var(--k-text-subtle)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 ref={searchInputRef}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && search.trim()) {
-                    const firstOnline = filteredDevices.find((d) => d.online);
+                    const firstOnline = filteredDevices.find((d) => d.online && !isThisPc(d));
                     if (firstOnline) {
                       e.preventDefault();
                       startConnect(firstOnline);
                     }
                   }
                 }}
-                placeholder="Search devices (Enter to connect)..."
-                className="w-full pl-8 pr-14 py-1.5 rounded-lg bg-[var(--k-surface)] border border-[var(--k-border)] text-xs text-[var(--k-text)] placeholder:text-[var(--k-text-subtle)] focus:outline-none focus:border-[var(--k-text-muted)]"
+                placeholder="Search computers…"
+                className="w-full pl-8 pr-12 py-1.5 rounded-md k-input text-xs"
               />
-              <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-mono text-[var(--k-text-subtle)] px-1.5 py-0.5 rounded bg-[var(--k-bg)] border border-[var(--k-border)]">
-                Ctrl+K
-              </span>
+              <kbd className="hidden sm:inline-block absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-mono text-[var(--k-text-subtle)] pointer-events-none">
+                Ctrl K
+              </kbd>
             </div>
 
             {nav === 'devices' && (
-              <div className="hidden lg:flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--k-surface)] border border-[var(--k-border)] text-xs">
-                {(['all', 'windows', 'macos', 'linux', 'online'] as const).map((f) => (
+              <div className="hidden lg:flex items-center gap-0.5 text-xs border-l border-[var(--k-border)] pl-3">
+                {(
+                  [
+                    ['all', 'All'],
+                    ['windows', 'Windows'],
+                    ['macos', 'macOS'],
+                    ['linux', 'Linux'],
+                    ['online', 'Online'],
+                  ] as const
+                ).map(([f, label]) => (
                   <button
                     key={f}
                     onClick={() => setOsFilter(f)}
-                    className={`px-2.5 py-1 rounded-md capitalize transition ${
+                    className={`px-2.5 py-1 rounded-md transition-colors ${
                       osFilter === f
                         ? 'bg-[var(--k-surface-2)] text-[var(--k-text)] font-medium'
                         : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
                     }`}
                   >
-                    {f === 'macos' ? 'macOS' : f}
+                    {label}
                   </button>
                 ))}
               </div>
@@ -918,11 +986,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setNav('rmm')}
-                className="px-2.5 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
+                className="px-2.5 py-1.5 rounded-md bg-[var(--k-accent-soft)] hover:bg-[var(--k-accent-soft)] border border-[var(--k-accent-border)] text-[var(--k-accent)] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
                 title="Click to view running RMM tasks"
               >
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                <span className="hidden sm:inline">{rmmStatus.label || 'RMM task running…'}</span>
+                <span className="hidden sm:inline">{rmmStatus.label || 'RMM running…'}</span>
               </button>
             )}
             <button
@@ -930,50 +998,51 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 setQuickJoinCode('');
                 setQuickJoinOpen(true);
               }}
-              className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
+              className="px-2.5 py-1.5 rounded-md k-btn-ghost text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
               title="Join a Quick Support session with a 6-digit code"
             >
               <KeyRound className="w-3.5 h-3.5" />
-              Join Code
+              <span className="hidden sm:inline">Join Code</span>
             </button>
 
             <button
               onClick={() => setShowSupportModal(true)}
-              className="px-3 py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
+              className="px-3 py-1.5 rounded-md k-btn-secondary font-medium text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
-              <Plus className="w-3.5 h-3.5" />
+              <Plus className="w-3.5 h-3.5 text-[var(--k-accent)]" />
               Support Link
             </button>
           </div>
         </header>
 
         {toast && (
-          <div className="mx-4 md:mx-6 mt-3 px-3.5 py-2 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs text-[var(--k-text)] flex items-center justify-between">
+          <div className="fixed bottom-4 right-4 z-40 px-3.5 py-2.5 rounded-lg k-modal text-xs text-[var(--k-text)] flex items-center gap-2 max-w-sm">
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--k-accent)] shrink-0" />
             <span>{toast}</span>
           </div>
         )}
 
-        <main className="p-4 md:p-6 flex-1">
+        <main className="p-4 md:p-6 flex-1 max-w-[1440px] w-full mx-auto">
           {nav === 'devices' && (
-            <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <h1 className="text-base font-semibold">Fleet Devices</h1>
-                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-[var(--k-surface)] border border-[var(--k-border)] text-[var(--k-text-muted)] tabular-nums">
-                    {onlineCount} online
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-baseline gap-2.5">
+                  <h1 className="text-[17px] font-semibold tracking-tight">Devices</h1>
+                  <span className="text-xs font-mono text-[var(--k-text-muted)] tabular-nums">
+                    {onlineCount} / {devices.length} online
                   </span>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => {
                       setSelectMode((v) => !v);
                       setSelectedDeviceIds([]);
                     }}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition ${
                       selectMode
-                        ? 'bg-sky-500/15 border-sky-500/40 text-sky-400'
-                        : 'bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
+                        ? 'bg-[var(--k-accent-soft)] border border-[var(--k-accent-border)] text-[var(--k-accent)]'
+                        : 'k-btn-ghost'
                     }`}
                     title="Select multiple devices for bulk patch scans, updates, or reboots"
                   >
@@ -983,41 +1052,78 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <button
                     type="button"
                     onClick={toggleGlobalAlwaysPrivate}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition ${
                       globalPrivacy.autoCurtain
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-400'
-                        : 'bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border-[var(--k-border)] text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
+                        ? 'bg-amber-500/12 border border-amber-500/35 text-amber-400'
+                        : 'k-btn-ghost'
                     }`}
                     title="When ON, every connection automatically blanks remote monitors, blocks local mouse/keyboard, and locks on disconnect"
                   >
                     <ShieldCheck className="w-3.5 h-3.5" />
-                    Always Private: {globalPrivacy.autoCurtain ? 'ON' : 'OFF'}
+                    Privacy {globalPrivacy.autoCurtain ? 'On' : 'Off'}
                   </button>
+
+                  <div className="h-4 w-px bg-[var(--k-border)] mx-0.5 hidden sm:block" />
+
+                  <div
+                    className="inline-flex items-center p-0.5 rounded-md bg-[var(--k-surface)] border border-[var(--k-border)]"
+                    role="group"
+                    aria-label="Device layout view"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setAndSaveDevicesView('grid')}
+                      aria-label="Grid view"
+                      title="Grid view"
+                      className={`p-1 rounded transition-colors ${
+                        devicesView === 'grid'
+                          ? 'bg-[var(--k-surface-2)] text-[var(--k-text)]'
+                          : 'text-[var(--k-text-subtle)] hover:text-[var(--k-text)]'
+                      }`}
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAndSaveDevicesView('list')}
+                      aria-label="List view"
+                      title="List view"
+                      className={`p-1 rounded transition-colors ${
+                        devicesView === 'list'
+                          ? 'bg-[var(--k-surface-2)] text-[var(--k-text)]'
+                          : 'text-[var(--k-text-subtle)] hover:text-[var(--k-text)]'
+                      }`}
+                    >
+                      <List className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
                   <button
                     onClick={() => refreshDevices(true)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+                    aria-label="Refresh devices"
+                    title="Refresh devices"
+                    className="p-1.5 rounded-md k-btn-ghost"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-                    Refresh
                   </button>
                 </div>
               </div>
 
               {/* Outdated Fleet Agents Banner (1-Click Update All) */}
               {outdatedOnlineDevices.length > 0 && (
-                <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="px-4 py-2.5 rounded-lg bg-amber-500/8 border border-amber-500/25 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2 text-amber-300">
                     <ArrowUpCircle className="w-4 h-4 shrink-0" />
                     <span>
                       <strong>{outdatedOnlineDevices.length}</strong> online agent
-                      {outdatedOnlineDevices.length === 1 ? '' : 's'} running an older build than server{' '}
-                      <span className="font-mono">v{serverVersion}</span>.
+                      {outdatedOnlineDevices.length === 1 ? '' : 's'} behind server{' '}
+                      <span className="font-mono">v{serverVersion}</span>
                     </span>
                   </div>
                   <button
                     onClick={() => void handleUpdateAllAgents()}
                     disabled={updatingAllAgents}
-                    className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                    className="px-3 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
                   >
                     <ArrowUpCircle className="w-3.5 h-3.5" />
                     {updatingAllAgents
@@ -1027,18 +1133,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 </div>
               )}
 
-              {/* Device Group Filter Chips */}
+              {/* Device Group Filter Strip */}
               {deviceGroups.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                  <span className="text-[11px] text-[var(--k-text-muted)] inline-flex items-center gap-1 mr-1">
-                    <FolderKanban className="w-3.5 h-3.5" /> Groups:
+                  <span className="text-[11px] text-[var(--k-text-subtle)] inline-flex items-center gap-1 mr-1">
+                    <FolderKanban className="w-3.5 h-3.5" /> Groups
                   </span>
                   <button
                     onClick={() => setGroupFilter('all')}
-                    className={`px-2.5 py-1 rounded-md border text-xs transition ${
+                    className={`px-2.5 py-1 rounded-md text-xs transition ${
                       groupFilter === 'all'
-                        ? 'bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] border-transparent font-medium'
-                        : 'bg-[var(--k-surface)] border-[var(--k-border)] text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
+                        ? 'bg-[var(--k-surface-2)] text-[var(--k-text)] font-medium border border-[var(--k-border-strong)]'
+                        : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface)]'
                     }`}
                   >
                     All
@@ -1047,10 +1153,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     <button
                       key={g}
                       onClick={() => setGroupFilter(g)}
-                      className={`px-2.5 py-1 rounded-md border text-xs transition ${
+                      className={`px-2.5 py-1 rounded-md text-xs transition ${
                         groupFilter === g
-                          ? 'bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] border-transparent font-medium'
-                          : 'bg-[var(--k-surface)] border-[var(--k-border)] text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
+                          ? 'bg-[var(--k-surface-2)] text-[var(--k-text)] font-medium border border-[var(--k-border-strong)]'
+                          : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface)]'
                       }`}
                     >
                       {g}
@@ -1061,10 +1167,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
               {/* Multi-Select Bulk Action Bar */}
               {selectMode && (
-                <div className="px-3.5 py-2.5 rounded-xl bg-sky-500/10 border border-sky-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2.5">
-                    <span className="font-semibold text-sky-300">
-                      {selectedDeviceIds.length} device(s) selected
+                <div className="px-4 py-2.5 rounded-lg bg-[var(--k-surface)] border border-[var(--k-accent-border)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-3">
+                    <span className="font-semibold text-[var(--k-text)]">
+                      {selectedDeviceIds.length} selected
                     </span>
                     <button
                       onClick={() =>
@@ -1074,7 +1180,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             .map((d) => d.device_id)
                         )
                       }
-                      className="text-[11px] underline text-sky-300 hover:text-sky-200"
+                      className="text-[11px] text-[var(--k-accent)] hover:underline"
                     >
                       Select all online
                     </button>
@@ -1091,21 +1197,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     <button
                       disabled={selectedDeviceIds.length === 0 || bulkBusy}
                       onClick={() => void handleBulkAction('scan_patches')}
-                      className="px-2.5 py-1 rounded-md bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] disabled:opacity-40 text-xs font-medium"
+                      className="px-2.5 py-1 rounded-md k-btn-secondary disabled:opacity-40 text-xs font-medium"
                     >
                       Scan Patches
                     </button>
                     <button
                       disabled={selectedDeviceIds.length === 0 || bulkBusy}
                       onClick={() => void handleBulkAction('update')}
-                      className="px-2.5 py-1 rounded-md bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] disabled:opacity-40 text-xs font-medium"
+                      className="px-2.5 py-1 rounded-md k-btn-secondary disabled:opacity-40 text-xs font-medium"
                     >
                       Update Agents
                     </button>
                     <button
                       disabled={selectedDeviceIds.length === 0 || bulkBusy}
                       onClick={() => void handleBulkAction('reboot')}
-                      className="px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 disabled:opacity-40 text-xs font-medium"
+                      className="px-2.5 py-1 rounded-md bg-amber-500/12 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 disabled:opacity-40 text-xs font-medium"
                     >
                       Reboot Selected
                     </button>
@@ -1114,21 +1220,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
               )}
 
               {filteredDevices.length === 0 ? (
-                <div className="p-8 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] text-center space-y-4">
-                  <Monitor className="w-8 h-8 text-[var(--k-text-muted)] mx-auto" />
-                  <div>
-                    <h2 className="text-sm font-semibold">No Devices Yet</h2>
-                    <p className="text-xs text-[var(--k-text-muted)] mt-1">
-                      Install Kestrel Host Agent on any computer you want to access remotely.
+                <div className="py-12 px-6 rounded-lg k-panel text-center space-y-4">
+                  <Monitor className="w-7 h-7 text-[var(--k-text-subtle)] mx-auto" />
+                  <div className="space-y-1">
+                    <h2 className="text-sm font-semibold">No computers enrolled</h2>
+                    <p className="text-xs text-[var(--k-text-muted)] max-w-sm mx-auto">
+                      Install Kestrel on a Windows, macOS, or Linux machine to see it here.
                     </p>
                   </div>
                   <div className="flex items-center justify-center gap-2">
                     <button
                       onClick={() => setNav('downloads')}
-                      className="px-4 py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs inline-flex items-center gap-1.5"
+                      className="px-3.5 py-1.5 rounded-md k-btn-primary font-medium text-xs inline-flex items-center gap-1.5"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      Download Host Agent
+                      Get Installers
                     </button>
                     <button
                       onClick={async () => {
@@ -1138,7 +1244,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           setTimeout(() => setCopiedCmd(false), 2000);
                         }
                       }}
-                      className="px-3 py-2 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1.5"
+                      className="px-3 py-1.5 rounded-md k-btn-secondary text-xs font-medium inline-flex items-center gap-1.5"
                     >
                       {copiedCmd ? (
                         <Check className="w-3.5 h-3.5 text-emerald-500" />
@@ -1149,29 +1255,322 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     </button>
                   </div>
                 </div>
+              ) : devicesView === 'list' ? (
+                /* Crisp High-Density Fleet Table View */
+                <div className="rounded-lg k-panel overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-[var(--k-border)] bg-[var(--k-rail)]/60 text-[11px] uppercase tracking-wider text-[var(--k-text-subtle)]">
+                      <tr>
+                        <th className="px-4 py-2.5 font-medium">Computer</th>
+                        <th className="px-4 py-2.5 font-medium">Status &amp; Build</th>
+                        <th className="px-4 py-2.5 font-medium">Resources</th>
+                        <th className="px-4 py-2.5 font-medium text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--k-border-subtle)]">
+                      {filteredDevices.map((d) => {
+                        const cpu = d.telemetry?.cpu_percent ?? 0;
+                        const ramPct =
+                          d.telemetry && d.telemetry.ram_total_mb > 0
+                            ? Math.round((d.telemetry.ram_used_mb / d.telemetry.ram_total_mb) * 100)
+                            : 0;
+                        const patchInfo = d.access_mode === 'permanent' ? rmmPatchMap[d.device_id] : undefined;
+                        const localSelf = isThisPc(d);
+                        return (
+                          <tr
+                            key={d.device_id}
+                            className={`group transition-colors hover:bg-[var(--k-surface-2)]/55 ${
+                              !d.online ? 'opacity-65' : ''
+                            }`}
+                          >
+                            <td className="px-4 py-3">
+                              <div className="flex items-center gap-2.5">
+                                {selectMode && d.access_mode === 'permanent' && (
+                                  <input
+                                    type="checkbox"
+                                    checked={selectedDeviceIds.includes(d.device_id)}
+                                    onChange={(e) => {
+                                      setSelectedDeviceIds((prev) =>
+                                        e.target.checked
+                                          ? [...prev, d.device_id]
+                                          : prev.filter((id) => id !== d.device_id)
+                                      );
+                                    }}
+                                    aria-label={`Select ${d.name}`}
+                                    className="accent-[var(--k-accent)] shrink-0"
+                                  />
+                                )}
+                                <div className="relative w-7 h-7 rounded-md bg-[var(--k-surface-2)] flex items-center justify-center shrink-0 text-[var(--k-text-muted)]">
+                                  {d.os === 'linux' ? (
+                                    <Server className="w-3.5 h-3.5" />
+                                  ) : d.os === 'macos' ? (
+                                    <Laptop className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Monitor className="w-3.5 h-3.5" />
+                                  )}
+                                  <span
+                                    className={`w-2 h-2 rounded-full absolute -top-0.5 -right-0.5 ring-2 ring-[var(--k-surface)] ${
+                                      d.online ? 'bg-emerald-500' : 'bg-[var(--k-text-subtle)]'
+                                    }`}
+                                  />
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-semibold text-[13px] truncate" title={d.device_id}>
+                                      {d.name}
+                                    </span>
+                                    {localSelf && (
+                                      <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--k-accent-soft)] text-[var(--k-accent)] shrink-0">
+                                        This PC
+                                      </span>
+                                    )}
+                                    {d.pinned && <Star className="w-3 h-3 text-amber-400 fill-amber-400 shrink-0" />}
+                                    {d.group && (
+                                      <span className="text-[11px] text-[var(--k-text-muted)]">
+                                        / {d.group}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[11px] text-[var(--k-text-subtle)] capitalize flex items-center gap-2">
+                                    <span>{d.os === 'macos' ? 'macOS' : d.os}</span>
+                                    {d.access_mode === 'quick_one_time' && (
+                                      <span className="text-amber-400">Temporary</span>
+                                    )}
+                                    {(d.auto_curtain || d.auto_block_input || globalPrivacy.autoCurtain) && (
+                                      <span className="text-amber-400 inline-flex items-center gap-0.5">
+                                        <MonitorOff className="w-2.5 h-2.5" /> Private
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            </td>
+
+                            <td className="px-4 py-3 whitespace-nowrap">
+                              <div className="font-mono text-[11px] text-[var(--k-text-muted)] tabular-nums">
+                                {d.online ? (d.latency_ms != null ? `${d.latency_ms} ms` : 'Online') : 'Offline'}
+                                {d.telemetry?.agent_build ? ` · v${d.telemetry.agent_build}` : ''}
+                              </div>
+                              {patchInfo && (patchInfo.pending_count > 0 || patchInfo.reboot_required) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRmmFocus((prev) => ({
+                                      deviceId: d.device_id,
+                                      nonce: prev.nonce + 1,
+                                    }));
+                                    setNav('rmm');
+                                  }}
+                                  className="mt-0.5 text-[11px] text-amber-400 hover:underline inline-flex items-center gap-0.5 font-medium"
+                                >
+                                  {patchInfo.pending_count > 0
+                                    ? `${patchInfo.pending_count} updates`
+                                    : 'Reboot required'}
+                                  <ChevronRight className="w-3 h-3" />
+                                </button>
+                              )}
+                            </td>
+
+                            <td className="px-4 py-3 w-48">
+                              {d.online ? (
+                                <div className="space-y-1.5 font-mono text-[10px] tabular-nums">
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-[var(--k-text-subtle)] w-7">CPU</span>
+                                    <div className="flex-1 h-1 rounded-full bg-[var(--k-surface-3)] overflow-hidden">
+                                      <div
+                                        className={`h-full rounded-full ${
+                                          cpu >= 85
+                                            ? 'bg-red-500'
+                                            : cpu >= 65
+                                            ? 'bg-amber-400'
+                                            : 'bg-[var(--k-text-muted)]/75'
+                                        }`}
+                                        style={{ width: `${Math.min(100, Math.max(2, cpu))}%` }}
+                                      />
+                                    </div>
+                                    <span className="text-[var(--k-text-muted)] w-8 text-right">
+                                      {cpu.toFixed(0)}%
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-[var(--k-text-subtle)] w-7">RAM</span>
+                                    <div className="flex-1 h-1 rounded-full bg-[var(--k-surface-3)] overflow-hidden">
+                                      <div
+                                        className={`h-full rounded-full ${
+                                          ramPct >= 85
+                                            ? 'bg-red-500'
+                                            : ramPct >= 70
+                                            ? 'bg-amber-400'
+                                            : 'bg-[var(--k-text-muted)]/75'
+                                        }`}
+                                        style={{ width: `${Math.min(100, Math.max(2, ramPct))}%` }}
+                                      />
+                                    </div>
+                                    <span className="text-[var(--k-text-muted)] w-8 text-right">
+                                      {ramPct}%
+                                    </span>
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-[11px] text-[var(--k-text-subtle)]">—</span>
+                              )}
+                            </td>
+
+                            <td className="px-4 py-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-1">
+                                {d.online ? (
+                                  <>
+                                    {localSelf ? (
+                                      <button
+                                        type="button"
+                                        disabled
+                                        title="You are currently on this computer — remote desktop is disabled to prevent mirror loops and self-lockout"
+                                        className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-subtle)] text-xs font-medium inline-flex items-center gap-1 cursor-not-allowed"
+                                      >
+                                        <MonitorOff className="w-3 h-3" />
+                                        This PC
+                                      </button>
+                                    ) : (
+                                      <button
+                                        onClick={() => startConnect(d)}
+                                        className="px-2.5 py-1 rounded-md k-btn-primary text-xs font-medium inline-flex items-center gap-1"
+                                      >
+                                        <MonitorPlay className="w-3 h-3" />
+                                        Connect
+                                      </button>
+                                    )}
+                                    <button
+                                      onClick={() => startConnect(d, 'terminal', true)}
+                                      title="Background Shell"
+                                      className="p-1.5 rounded-md k-btn-ghost"
+                                    >
+                                      <Terminal className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      onClick={() => startConnect(d, 'files', true)}
+                                      title="Background File Transfer"
+                                      className="p-1.5 rounded-md k-btn-ghost"
+                                    >
+                                      <FolderOpen className="w-3.5 h-3.5" />
+                                    </button>
+                                    {policies?.system_inspector_enabled !== false && (
+                                      <button
+                                        onClick={() => startConnect(d, 'info', true)}
+                                        title="System Info"
+                                        className="p-1.5 rounded-md k-btn-ghost"
+                                      >
+                                        <Cpu className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                    {d.access_mode === 'permanent' && (
+                                      <button
+                                        onClick={() => {
+                                          setRmmFocus((prev) => ({
+                                            deviceId: d.device_id,
+                                            nonce: prev.nonce + 1,
+                                          }));
+                                          setNav('rmm');
+                                        }}
+                                        aria-label={`Manage patches, services and scripts on ${d.name}`}
+                                        title="Patches, Services & Scripts (RMM)"
+                                        className="p-1.5 rounded-md k-btn-ghost"
+                                      >
+                                        <Wrench className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </>
+                                ) : (
+                                  <button
+                                    onClick={() => void handleWol(d, true)}
+                                    className="px-2.5 py-1 rounded-md k-btn-secondary text-xs font-medium inline-flex items-center gap-1"
+                                  >
+                                    <Power className="w-3 h-3" />
+                                    Wake
+                                  </button>
+                                )}
+                                <button
+                                  onClick={() =>
+                                    setEditingMeta({
+                                      device: d,
+                                      notes: d.notes || '',
+                                      tagsText: (d.tags || []).join(', '),
+                                      group: d.group || '',
+                                      pinned: Boolean(d.pinned),
+                                      autoCurtain: Boolean(d.auto_curtain),
+                                      autoBlockInput: Boolean(d.auto_block_input),
+                                      autoLockOnDisconnect: Boolean(d.auto_lock_on_disconnect),
+                                      markAsThisPc: manualLocalDeviceId === d.device_id,
+                                    })
+                                  }
+                                  title="Device Settings & Privacy"
+                                  className="p-1.5 rounded-md k-btn-ghost"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  onClick={() => handleRevokeDevice(d)}
+                                  title="Remove Device"
+                                  className="p-1.5 rounded-md text-[var(--k-text-subtle)] hover:text-red-400 hover:bg-red-500/10"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                /* Zero-Void Hardware Instrument Card Grid */
+                <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-3.5">
                   {filteredDevices.map((d) => {
                     const cpu = d.telemetry?.cpu_percent ?? 0;
                     const ramPct =
                       d.telemetry && d.telemetry.ram_total_mb > 0
                         ? Math.round((d.telemetry.ram_used_mb / d.telemetry.ram_total_mb) * 100)
                         : 0;
+                    const patchInfo = d.access_mode === 'permanent' ? rmmPatchMap[d.device_id] : undefined;
+                    const localSelf = isThisPc(d);
+                    const hasAlerts =
+                      Boolean(d.group) ||
+                      Boolean(
+                        patchInfo && (patchInfo.pending_count > 0 || patchInfo.reboot_required)
+                      ) ||
+                      d.access_mode === 'quick_one_time' ||
+                      Boolean(d.auto_curtain || d.auto_block_input || globalPrivacy.autoCurtain) ||
+                      Boolean(
+                        d.online &&
+                          d.os === 'macos' &&
+                          (d.telemetry?.input_ready === false || d.telemetry?.screen_ready === false)
+                      ) ||
+                      Boolean(d.pairing_code_active);
+
                     return (
                       <div
                         key={d.device_id}
-                        className={`rounded-xl bg-[var(--k-surface)] border p-4 flex flex-col gap-3 transition ${
+                        className={`group rounded-lg k-panel overflow-hidden flex flex-col transition-colors ${
                           d.online
-                            ? 'border-[var(--k-border)] hover:border-[var(--k-text-muted)]'
-                            : 'border-[var(--k-border)]/60 opacity-75'
+                            ? 'hover:border-[var(--k-border-strong)]'
+                            : 'opacity-70'
                         }`}
                       >
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <div
-                              className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden"
-                              title={d.device_id}
-                            >
+                        {/* Only render live preview if an actual JPEG frame exists — never an empty black void */}
+                        {d.telemetry?.preview_jpeg_b64 && (
+                          <div className="h-36 bg-[var(--k-bg)] border-b border-[var(--k-border)] overflow-hidden relative">
+                            <img
+                              src={`data:image/jpeg;base64,${d.telemetry.preview_jpeg_b64}`}
+                              alt={`${d.name} preview`}
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                        )}
+
+                        <div className="p-4 flex-1 flex flex-col gap-3">
+                          {/* Machine Identity & Quiet Utility Icons */}
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0 flex-1" title={d.device_id}>
                               {selectMode && d.access_mode === 'permanent' && (
                                 <input
                                   type="checkbox"
@@ -1184,17 +1583,61 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                     );
                                   }}
                                   aria-label={`Select ${d.name}`}
-                                  className="accent-sky-500 shrink-0"
+                                  className="accent-[var(--k-accent)] shrink-0"
                                 />
                               )}
-                              <span
-                                className={`w-2 h-2 rounded-full shrink-0 ${
-                                  d.online ? 'bg-emerald-500' : 'bg-zinc-600'
-                                }`}
-                              />
-                              <span className="font-semibold text-sm truncate">{d.name}</span>
+                              <div className="relative w-8 h-8 rounded-md bg-[var(--k-surface-2)] flex items-center justify-center shrink-0 text-[var(--k-text-muted)]">
+                                {d.os === 'linux' ? (
+                                  <Server className="w-4 h-4" />
+                                ) : d.os === 'macos' ? (
+                                  <Laptop className="w-4 h-4" />
+                                ) : (
+                                  <Monitor className="w-4 h-4" />
+                                )}
+                                <span
+                                  className={`w-2 h-2 rounded-full absolute -top-0.5 -right-0.5 ring-2 ring-[var(--k-surface)] ${
+                                    d.online ? 'bg-emerald-500' : 'bg-[var(--k-text-subtle)]'
+                                  }`}
+                                />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-semibold text-[14px] leading-tight truncate">
+                                    {d.name}
+                                  </span>
+                                  {localSelf && (
+                                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--k-accent-soft)] text-[var(--k-accent)] shrink-0">
+                                      This PC
+                                    </span>
+                                  )}
+                                </div>
+                                <div
+                                  className="text-[11px] font-mono text-[var(--k-text-muted)] tabular-nums truncate mt-0.5"
+                                  title={d.telemetry?.agent_build ? `Agent v${d.telemetry.agent_build}` : undefined}
+                                >
+                                  <span className="font-sans">
+                                    {d.os === 'macos'
+                                      ? 'macOS'
+                                      : d.os === 'windows'
+                                      ? 'Windows'
+                                      : d.os === 'linux'
+                                      ? 'Linux'
+                                      : d.os}
+                                  </span>
+                                  {' · '}
+                                  {d.online
+                                    ? d.latency_ms != null
+                                      ? `${d.latency_ms} ms`
+                                      : 'Online'
+                                    : 'Offline'}
+                                  {d.telemetry?.agent_build
+                                    ? ` · v${d.telemetry.agent_build.split('-')[0]}`
+                                    : ''}
+                                </div>
+                              </div>
                             </div>
-                            <div className="flex items-center gap-0.5 shrink-0">
+
+                            <div className="flex items-center gap-0.5 shrink-0 opacity-75 group-hover:opacity-100 transition-opacity">
                               <button
                                 onClick={() => void handleTogglePin(d)}
                                 aria-label={d.pinned ? `Unpin ${d.name}` : `Pin ${d.name}`}
@@ -1218,11 +1661,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                     autoCurtain: Boolean(d.auto_curtain),
                                     autoBlockInput: Boolean(d.auto_block_input),
                                     autoLockOnDisconnect: Boolean(d.auto_lock_on_disconnect),
+                                    markAsThisPc: manualLocalDeviceId === d.device_id,
                                   })
                                 }
                                 aria-label={`Edit settings and privacy for ${d.name}`}
                                 title="Group, Notes, Tags & Auto-Privacy"
-                                className="p-1 rounded text-[var(--k-text-subtle)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
+                                className="p-1 rounded k-btn-ghost"
                               >
                                 <Pencil className="w-3.5 h-3.5" />
                               </button>
@@ -1248,14 +1692,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                     }}
                                     aria-label={`Manage patches, services and scripts on ${d.name}`}
                                     title="Patches, Services & Scripts (RMM)"
-                                    className="p-1 rounded text-[var(--k-text-subtle)] hover:text-sky-400 hover:bg-sky-500/10"
+                                    className="p-1 rounded k-btn-ghost"
                                   >
                                     <Wrench className="w-3.5 h-3.5" />
                                   </button>
                                   <button
                                     onClick={() => void handleRebootDevice(d)}
                                     aria-label={`Reboot ${d.name}`}
-                                    title="Force Reboot Computer (works even without opening a remote desktop)"
+                                    title="Force Reboot Computer"
                                     className="p-1 rounded text-[var(--k-text-subtle)] hover:text-amber-400 hover:bg-amber-500/10"
                                   >
                                     <RotateCw className="w-3.5 h-3.5" />
@@ -1273,200 +1717,219 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             </div>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--k-bg)] border border-[var(--k-border)] text-[var(--k-text-muted)] capitalize">
-                              {d.os}
-                            </span>
-                            {d.group && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 border border-sky-500/25 text-sky-400">
-                                {d.group}
-                              </span>
-                            )}
-                            {d.access_mode === 'permanent' &&
-                              rmmPatchMap[d.device_id] &&
-                              (rmmPatchMap[d.device_id].pending_count > 0 ||
-                                rmmPatchMap[d.device_id].reboot_required) && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setRmmFocus((prev) => ({
-                                      deviceId: d.device_id,
-                                      nonce: prev.nonce + 1,
-                                    }));
-                                    setNav('rmm');
-                                  }}
-                                  title="Open Patches & RMM for this computer"
-                                  className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 font-medium"
-                                >
-                                  {rmmPatchMap[d.device_id].pending_count > 0
-                                    ? `${rmmPatchMap[d.device_id].pending_count} updates`
-                                    : 'Reboot needed'}
-                                </button>
-                              )}
-                            {d.access_mode === 'quick_one_time' && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-500">
-                                Temporary
-                              </span>
-                            )}
-                            {(d.auto_curtain || d.auto_block_input || globalPrivacy.autoCurtain) && (
-                              <span
-                                title="Auto-Privacy enabled: remote monitors stay blanked on connect"
-                                className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-400 inline-flex items-center gap-0.5"
-                              >
-                                <MonitorOff className="w-2.5 h-2.5" />
-                                Private
-                              </span>
-                            )}
-                            {d.online &&
-                              d.os === 'macos' &&
-                              (d.telemetry?.input_ready === false ||
-                                d.telemetry?.screen_ready === false) && (
-                                <span
-                                  title="Enable Kestrel Host Agent in macOS System Settings -> Privacy & Security"
-                                  className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-400"
-                                >
-                                  {d.telemetry?.screen_ready === false
-                                    ? 'Screen Perm'
-                                    : 'Input Blocked'}
+                          {/* Contextual Status Strip (only shown when non-empty) */}
+                          {hasAlerts && (
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
+                              {d.group && (
+                                <span className="text-[var(--k-text-muted)] inline-flex items-center gap-1">
+                                  <FolderKanban className="w-3 h-3 text-[var(--k-text-subtle)]" />
+                                  {d.group}
                                 </span>
                               )}
-                          </div>
-                        </div>
-
-                        <div className="h-36 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] overflow-hidden flex items-center justify-center relative">
-                          {d.telemetry?.preview_jpeg_b64 ? (
-                            <img
-                              src={`data:image/jpeg;base64,${d.telemetry.preview_jpeg_b64}`}
-                              alt={`${d.name} preview`}
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <div className="flex flex-col items-center gap-1 text-[var(--k-text-subtle)] text-xs">
-                              {d.os === 'linux' ? (
-                                <Server className="w-6 h-6" />
-                              ) : d.os === 'macos' ? (
-                                <Laptop className="w-6 h-6" />
-                              ) : (
-                                <Monitor className="w-6 h-6" />
-                              )}
-                              <span>{d.online ? 'Ready to connect' : 'Offline'}</span>
-                            </div>
-                          )}
-                          {d.pairing_code_active && (
-                            <span className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded bg-amber-500 text-zinc-950 font-semibold">
-                              6-Digit Code
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center justify-between text-[11px] font-mono text-[var(--k-text-muted)] tabular-nums gap-2">
-                          <span className="truncate">
-                            {d.online ? (d.latency_ms != null ? `${d.latency_ms} ms` : 'Online') : 'Offline'}
-                            {d.telemetry?.agent_build ? ` • v${d.telemetry.agent_build}` : ''}
-                          </span>
-                          <span className="shrink-0">
-                            CPU <strong className="text-[var(--k-text)]">{cpu.toFixed(0)}%</strong> • RAM{' '}
-                            <strong className="text-[var(--k-text)]">{ramPct}%</strong>
-                          </span>
-                        </div>
-
-                        {(d.notes || (d.tags && d.tags.length > 0)) && (
-                          <div className="space-y-1">
-                            {d.tags && d.tags.length > 0 && (
-                              <div className="flex flex-wrap gap-1">
-                                {d.tags.map((t) => (
-                                  <span
-                                    key={t}
-                                    className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)]"
+                              {patchInfo &&
+                                (patchInfo.pending_count > 0 || patchInfo.reboot_required) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRmmFocus((prev) => ({
+                                        deviceId: d.device_id,
+                                        nonce: prev.nonce + 1,
+                                      }));
+                                      setNav('rmm');
+                                    }}
+                                    title="Open Patches & RMM for this computer"
+                                    className="text-amber-400 hover:underline font-medium inline-flex items-center gap-0.5"
                                   >
-                                    {t}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                            {d.notes && (
-                              <p className="text-[11px] text-[var(--k-text-muted)] line-clamp-2">
-                                {d.notes}
-                              </p>
-                            )}
-                          </div>
-                        )}
-
-                        <div
-                          className={`grid ${
-                            d.online && policies?.system_inspector_enabled === false
-                              ? 'grid-cols-3'
-                              : 'grid-cols-4'
-                          } gap-1.5 pt-0.5`}
-                        >
-                          {d.online ? (
-                            <>
-                              <button
-                                onClick={() => startConnect(d)}
-                                className="py-1.5 px-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-[11px] inline-flex items-center justify-center gap-1 whitespace-nowrap transition"
-                              >
-                                <MonitorPlay className="w-3 h-3 shrink-0" />
-                                Connect
-                              </button>
-                              {policies?.system_inspector_enabled !== false && (
-                                <button
-                                  onClick={() => startConnect(d, 'info', true)}
-                                  className="py-1.5 px-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[11px] font-medium flex items-center justify-center gap-1 whitespace-nowrap"
-                                  title="Background System Info — Hardware, Serial Number, Disks & Processes (No Screen Stream)"
-                                >
-                                  <Cpu className="w-3 h-3 shrink-0" />
-                                  Info
-                                </button>
+                                    {patchInfo.pending_count > 0
+                                      ? `${patchInfo.pending_count} updates`
+                                      : 'Reboot needed'}
+                                    <ChevronRight className="w-3 h-3" />
+                                  </button>
+                                )}
+                              {d.access_mode === 'quick_one_time' && (
+                                <span className="text-amber-400 font-medium">Temporary</span>
                               )}
-                              <button
-                                onClick={() => startConnect(d, 'terminal', true)}
-                                className="py-1.5 px-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[11px] font-medium flex items-center justify-center gap-1 whitespace-nowrap"
-                                title="Background PowerShell / Bash Terminal (No Screen Stream)"
-                              >
-                                <Terminal className="w-3 h-3 shrink-0" />
-                                Shell
-                              </button>
-                              <button
-                                onClick={() => startConnect(d, 'files', true)}
-                                className="py-1.5 px-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[11px] font-medium flex items-center justify-center gap-1 whitespace-nowrap"
-                                title="Background Encrypted File Transfer (No Screen Stream)"
-                              >
-                                <FolderOpen className="w-3 h-3 shrink-0" />
-                                Files
-                              </button>
-                            </>
-                          ) : wakingDevice?.deviceId === d.device_id ? (
-                            <div className="col-span-4 flex items-center gap-1.5">
-                              <div className="flex-1 py-1.5 px-2.5 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 text-xs font-medium flex items-center justify-center gap-1.5">
-                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                Waking &amp; auto-connecting…
+                              {d.pairing_code_active && (
+                                <span className="text-amber-400 font-medium">6-Digit Code</span>
+                              )}
+                              {(d.auto_curtain || d.auto_block_input || globalPrivacy.autoCurtain) && (
+                                <span
+                                  title="Auto-Privacy enabled: remote monitors stay blanked on connect"
+                                  className="text-amber-400 inline-flex items-center gap-1"
+                                >
+                                  <MonitorOff className="w-3 h-3" />
+                                  Private
+                                </span>
+                              )}
+                              {d.online &&
+                                d.os === 'macos' &&
+                                (d.telemetry?.input_ready === false ||
+                                  d.telemetry?.screen_ready === false) && (
+                                  <span
+                                    title="Enable Kestrel Host Agent in macOS System Settings -> Privacy & Security"
+                                    className="text-amber-400 font-medium"
+                                  >
+                                    {d.telemetry?.screen_ready === false
+                                      ? 'Screen Permission Required'
+                                      : 'Input Permission Required'}
+                                  </span>
+                                )}
+                            </div>
+                          )}
+
+                          {/* Hardware Telemetry Bars */}
+                          {d.online ? (
+                            <div className="grid grid-cols-2 gap-3 pt-0.5">
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                                  <span className="text-[var(--k-text-subtle)]">CPU</span>
+                                  <span className="text-[var(--k-text)]">{cpu.toFixed(0)}%</span>
+                                </div>
+                                <div className="h-1 rounded-full bg-[var(--k-surface-3)] overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full transition-all duration-300 ${
+                                      cpu >= 85
+                                        ? 'bg-red-500'
+                                        : cpu >= 65
+                                        ? 'bg-amber-400'
+                                        : 'bg-[var(--k-text-muted)]/80'
+                                    }`}
+                                    style={{ width: `${Math.min(100, Math.max(2, cpu))}%` }}
+                                  />
+                                </div>
                               </div>
-                              <button
-                                onClick={() => setWakingDevice(null)}
-                                className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
-                              >
-                                Cancel
-                              </button>
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                                  <span className="text-[var(--k-text-subtle)]">RAM</span>
+                                  <span className="text-[var(--k-text)]">{ramPct}%</span>
+                                </div>
+                                <div className="h-1 rounded-full bg-[var(--k-surface-3)] overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full transition-all duration-300 ${
+                                      ramPct >= 85
+                                        ? 'bg-red-500'
+                                        : ramPct >= 70
+                                        ? 'bg-amber-400'
+                                        : 'bg-[var(--k-text-muted)]/80'
+                                    }`}
+                                    style={{ width: `${Math.min(100, Math.max(2, ramPct))}%` }}
+                                  />
+                                </div>
+                              </div>
                             </div>
                           ) : (
-                            <>
-                              <button
-                                onClick={() => void handleWol(d, true)}
-                                className="col-span-3 py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] text-xs font-medium flex items-center justify-center gap-1.5 transition"
-                                title="Send Wake-on-LAN and automatically connect as soon as this PC comes online"
-                              >
-                                <Power className="w-3.5 h-3.5" />
-                                Wake &amp; Connect
-                              </button>
-                              <button
-                                onClick={() => void handleWol(d, false)}
-                                className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center"
-                                title="Send Wake-on-LAN packet only"
-                              >
-                                Wake
-                              </button>
-                            </>
+                            <div className="text-[11px] text-[var(--k-text-subtle)] pt-0.5">
+                              Host offline — Wake-on-LAN ready
+                            </div>
                           )}
+
+                          {(d.notes || (d.tags && d.tags.length > 0)) && (
+                            <div className="space-y-1">
+                              {d.tags && d.tags.length > 0 && (
+                                <div className="flex flex-wrap gap-1">
+                                  {d.tags.map((t) => (
+                                    <span
+                                      key={t}
+                                      className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] text-[var(--k-text-muted)]"
+                                    >
+                                      #{t}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              {d.notes && (
+                                <p className="text-[11px] text-[var(--k-text-muted)] line-clamp-2">
+                                  {d.notes}
+                                </p>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Clean Primary + Ghost Action Footer */}
+                          <div className="pt-2.5 mt-auto border-t border-[var(--k-border-subtle)] flex items-center justify-between gap-2">
+                            {d.online ? (
+                              <>
+                                {localSelf ? (
+                                  <button
+                                    type="button"
+                                    disabled
+                                    title="You are currently on this computer — remote desktop is disabled to prevent mirror loops and self-lockout"
+                                    className="px-3 py-1.5 rounded-md bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-subtle)] font-medium text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-not-allowed"
+                                  >
+                                    <MonitorOff className="w-3.5 h-3.5 shrink-0" />
+                                    This PC
+                                  </button>
+                                ) : (
+                                  <button
+                                    onClick={() => startConnect(d)}
+                                    className="px-3.5 py-1.5 rounded-md k-btn-primary font-medium text-xs inline-flex items-center gap-1.5 whitespace-nowrap"
+                                  >
+                                    <MonitorPlay className="w-3.5 h-3.5 shrink-0" />
+                                    Connect
+                                  </button>
+                                )}
+                                <div className="flex items-center gap-0.5">
+                                  {policies?.system_inspector_enabled !== false && (
+                                    <button
+                                      onClick={() => startConnect(d, 'info', true)}
+                                      className="px-2 py-1.5 rounded-md k-btn-ghost text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap"
+                                      title="Background System Info — Hardware, Serial Number, Disks & Processes"
+                                    >
+                                      <Cpu className="w-3.5 h-3.5 shrink-0" />
+                                      <span className="hidden sm:inline">Info</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    onClick={() => startConnect(d, 'terminal', true)}
+                                    className="px-2 py-1.5 rounded-md k-btn-ghost text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap"
+                                    title="Background PowerShell / Bash Terminal"
+                                  >
+                                    <Terminal className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="hidden sm:inline">Shell</span>
+                                  </button>
+                                  <button
+                                    onClick={() => startConnect(d, 'files', true)}
+                                    className="px-2 py-1.5 rounded-md k-btn-ghost text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap"
+                                    title="Background Encrypted File Transfer"
+                                  >
+                                    <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="hidden sm:inline">Files</span>
+                                  </button>
+                                </div>
+                              </>
+                            ) : wakingDevice?.deviceId === d.device_id ? (
+                              <div className="flex-1 flex items-center justify-between gap-2">
+                                <div className="text-xs font-medium text-[var(--k-accent)] inline-flex items-center gap-1.5">
+                                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                  Waking &amp; auto-connecting…
+                                </div>
+                                <button
+                                  onClick={() => setWakingDevice(null)}
+                                  className="px-2.5 py-1 rounded-md k-btn-ghost text-xs"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <button
+                                  onClick={() => void handleWol(d, true)}
+                                  className="px-3.5 py-1.5 rounded-md k-btn-secondary text-xs font-medium inline-flex items-center gap-1.5"
+                                  title="Send Wake-on-LAN and automatically connect as soon as this PC comes online"
+                                >
+                                  <Power className="w-3.5 h-3.5 text-[var(--k-accent)]" />
+                                  Wake &amp; Connect
+                                </button>
+                                <button
+                                  onClick={() => void handleWol(d, false)}
+                                  className="px-2.5 py-1.5 rounded-md k-btn-ghost text-xs font-medium"
+                                  title="Send Wake-on-LAN packet only"
+                                >
+                                  Wake
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </div>
                       </div>
                     );
@@ -1491,38 +1954,47 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
 
           {nav === 'quick_support' && (
-            <div className="space-y-4">
-              <div>
-                <h1 className="text-base font-semibold">Friends & Family Quick Support</h1>
-                <p className="text-xs text-[var(--k-text-muted)]">
-                  Private time-limited invite links serving a zero-install helper. Use <strong>Create Support Link</strong> above to generate a new invite.
-                </p>
+            <div className="space-y-4 max-w-4xl">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h1 className="text-[17px] font-semibold tracking-tight">Quick Support</h1>
+                  <p className="text-xs text-[var(--k-text-muted)] mt-0.5">
+                    Time-limited invite links for one-time zero-install sessions.
+                  </p>
+                </div>
+                <button
+                  onClick={() => setShowSupportModal(true)}
+                  className="px-3 py-1.5 rounded-md k-btn-primary text-xs font-medium inline-flex items-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  New Invite Link
+                </button>
               </div>
 
-              <div className="space-y-2.5">
+              <div className="rounded-lg k-panel divide-y divide-[var(--k-border-subtle)] overflow-hidden">
                 {supportLinks.map((link) => {
                   const full = `${publicBase}/help/${link.token}`;
                   return (
                     <div
                       key={link.token}
-                      className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] flex flex-wrap items-center justify-between gap-3"
+                      className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-[var(--k-surface-2)]/40 transition-colors"
                     >
                       <div className="min-w-0">
-                        <div className="font-semibold text-sm">{link.label}</div>
-                        <div className="text-xs font-mono text-[var(--k-text-muted)] truncate mt-0.5">
+                        <div className="font-medium text-[13px]">{link.label}</div>
+                        <div className="text-[11px] font-mono text-[var(--k-text-muted)] truncate mt-0.5">
                           {full}
                         </div>
-                        <div className="text-[11px] text-[var(--k-text-subtle)] mt-1">
-                          Expires {new Date(link.expires_at).toLocaleString()} • Used {link.used_count}× •{' '}
-                          {link.allow_permanent ? 'Quick + Permanent Allowed' : 'One-Time Only'}
+                        <div className="text-[11px] text-[var(--k-text-subtle)] mt-1 tabular-nums">
+                          Expires {new Date(link.expires_at).toLocaleString()} · Used {link.used_count}× ·{' '}
+                          {link.allow_permanent ? 'Quick + Permanent' : 'One-Time'}
                         </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           onClick={async () => {
                             if (await copyText(full)) showToast('Support link copied');
                           }}
-                          className="px-3 py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium whitespace-nowrap"
+                          className="px-2.5 py-1.5 rounded-md k-btn-secondary text-xs font-medium whitespace-nowrap"
                         >
                           Copy URL
                         </button>
@@ -1537,7 +2009,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             }
                           }}
                           aria-label="Delete support link"
-                          className="p-1.5 rounded-lg bg-red-500/10 border border-red-500/20 text-red-400 hover:bg-red-500/20"
+                          className="p-1.5 rounded-md text-[var(--k-text-subtle)] hover:text-red-400 hover:bg-red-500/10"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -1546,8 +2018,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   );
                 })}
                 {supportLinks.length === 0 && (
-                  <div className="p-8 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] text-center text-xs text-[var(--k-text-muted)]">
-                    No active support invites. Click <strong>Create Support Link</strong> in the top bar to share one.
+                  <div className="p-10 text-center text-xs text-[var(--k-text-muted)]">
+                    No active support invites. Click <strong>New Invite Link</strong> to share a temporary link.
                   </div>
                 )}
               </div>
@@ -1566,21 +2038,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h1 className="text-base font-semibold">Security Audit Logs</h1>
-                  <p className="text-xs text-[var(--k-text-muted)]">
-                    Append-only timeline of vault logins, QR approvals, E2EE sessions, and device events.
+                  <h1 className="text-[17px] font-semibold tracking-tight">Activity Log</h1>
+                  <p className="text-xs text-[var(--k-text-muted)] mt-0.5">
+                    Chronological audit trail of logins, remote sessions, and fleet actions.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
                   <input
                     value={auditQuery}
                     onChange={(e) => setAuditQuery(e.target.value)}
-                    placeholder="Filter actor, event, IP..."
-                    className="px-3 py-1.5 rounded-lg bg-[var(--k-surface)] border border-[var(--k-border)] text-xs focus:outline-none focus:border-[var(--k-text-muted)]"
+                    placeholder="Filter actor, event, IP…"
+                    className="px-3 py-1.5 rounded-md k-input text-xs w-52"
                   />
                   <button
                     onClick={() => api.listAuditLogs().then(setAuditLogs).catch(() => {})}
-                    className="p-1.5 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)]"
+                    className="p-1.5 rounded-md k-btn-ghost"
                     title="Refresh Logs"
                     aria-label="Refresh Logs"
                   >
@@ -1588,16 +2060,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </button>
                   <button
                     onClick={exportAuditCsv}
-                    className="px-3 py-1.5 rounded-lg bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium whitespace-nowrap"
+                    className="px-3 py-1.5 rounded-md k-btn-secondary text-xs font-medium whitespace-nowrap"
                   >
                     Export CSV
                   </button>
                 </div>
               </div>
 
-              <div className="rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] overflow-x-auto">
+              <div className="rounded-lg k-panel overflow-x-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="bg-[var(--k-surface-2)] border-b border-[var(--k-border)] text-[var(--k-text-muted)]">
+                  <thead className="bg-[var(--k-rail)]/60 border-b border-[var(--k-border)] text-[11px] uppercase tracking-wider text-[var(--k-text-subtle)]">
                     <tr>
                       <th className="px-4 py-2.5 font-medium">Timestamp</th>
                       <th className="px-4 py-2.5 font-medium">Actor</th>
@@ -1606,22 +2078,22 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       <th className="px-4 py-2.5 font-medium">Details</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[var(--k-border)]">
+                  <tbody className="divide-y divide-[var(--k-border-subtle)]">
                     {filteredAuditLogs.map((log) => (
-                      <tr key={log.id} className="hover:bg-[var(--k-surface-2)]/40">
-                        <td className="px-4 py-2 font-mono text-[11px] text-[var(--k-text-muted)] whitespace-nowrap tabular-nums">
+                      <tr key={log.id} className="hover:bg-[var(--k-surface-2)]/40 transition-colors">
+                        <td className="px-4 py-2.5 font-mono text-[11px] text-[var(--k-text-muted)] whitespace-nowrap tabular-nums">
                           {new Date(log.timestamp).toLocaleString()}
                         </td>
-                        <td className="px-4 py-2 font-medium">{log.actor}</td>
-                        <td className="px-4 py-2">
-                          <span className="px-2 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] font-mono text-[11px]">
+                        <td className="px-4 py-2.5 font-medium">{log.actor}</td>
+                        <td className="px-4 py-2.5">
+                          <span className="font-mono text-[11px] text-[var(--k-text)]">
                             {log.event_type}
                           </span>
                         </td>
-                        <td className="px-4 py-2 font-mono text-[11px] text-[var(--k-text-muted)]">
+                        <td className="px-4 py-2.5 font-mono text-[11px] text-[var(--k-text-muted)]">
                           {log.remote_ip || '—'}
                         </td>
-                        <td className="px-4 py-2 text-[var(--k-text-muted)]">{log.details}</td>
+                        <td className="px-4 py-2.5 text-[var(--k-text-muted)]">{log.details}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -1631,147 +2103,173 @@ export const Dashboard: React.FC<DashboardProps> = ({
           )}
 
           {nav === 'plugins' && (
-            <div className="space-y-4 max-w-5xl">
+            <div className="space-y-6 max-w-3xl">
               <div>
-                <h1 className="text-base font-semibold">Default Permissions</h1>
-                <p className="text-xs text-[var(--k-text-muted)]">
-                  Choose which features are allowed by default when connecting to your computers.
+                <h1 className="text-[17px] font-semibold tracking-tight">Permissions</h1>
+                <p className="text-xs text-[var(--k-text-muted)] mt-0.5">
+                  Default capabilities and security rules enforced across remote sessions.
                 </p>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                {(
-                  [
-                    {
-                      key: 'view_screen',
-                      icon: Monitor,
-                      name: 'Screen Viewing',
-                      desc: 'High-speed H.264 video and crisp 4:4:4 photo/video editing frames.',
-                    },
-                    {
-                      key: 'input_control',
-                      icon: MousePointerClick,
-                      name: 'Mouse & Keyboard',
-                      desc: 'Remote pointer, keyboard, voice dictation, and mobile trackpad.',
-                    },
-                    {
-                      key: 'clipboard',
-                      icon: Clipboard,
-                      name: 'Two-Way Clipboard',
-                      desc: 'Copy and paste seamlessly between your device and the remote PC.',
-                    },
-                    {
-                      key: 'file_transfer',
-                      icon: FolderOpen,
-                      name: 'File Transfer',
-                      desc: 'Encrypted upload and download with integrity checks.',
-                    },
-                    {
-                      key: 'shell',
-                      icon: Terminal,
-                      name: 'Background Shell',
-                      desc: 'PowerShell / Bash terminal without opening the remote screen.',
-                    },
-                    {
-                      key: 'audio',
-                      icon: Volume2,
-                      name: 'System Audio',
-                      desc: 'Stream remote stereo audio during video editing or playback.',
-                    },
-                    {
-                      key: 'privacy_curtain',
-                      icon: MonitorOff,
-                      name: 'Screen Blank & Input Lock',
-                      desc: 'Black out physical monitors and disable remote mouse/keyboard.',
-                    },
-                    {
-                      key: 'annotation',
-                      icon: MessageSquare,
-                      name: 'Chat & Laser Pointer',
-                      desc: 'Encrypted chat and on-screen pointer during support sessions.',
-                    },
-                  ] as const
-                ).map((item) => {
-                  const enabled = policies ? policies.default_capabilities[item.key] : true;
-                  const CapIcon = item.icon;
-                  return (
-                    <div
-                      key={item.key}
-                      className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] flex flex-col justify-between gap-3"
-                    >
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="w-8 h-8 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] flex items-center justify-center">
-                            <CapIcon className="w-4 h-4 text-[var(--k-text)]" />
-                          </div>
-                          <button
-                            onClick={() => togglePolicyCap(item.key)}
-                            className={`px-2.5 py-0.5 rounded-md text-[11px] font-medium border transition ${
-                              enabled
-                                ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/25'
-                                : 'bg-[var(--k-bg)] text-[var(--k-text-subtle)] border-[var(--k-border)]'
-                            }`}
-                          >
-                            {enabled ? 'Enabled' : 'Disabled'}
-                          </button>
-                        </div>
-                        <div className="font-semibold text-sm">{item.name}</div>
-                        <p className="text-xs text-[var(--k-text-muted)] leading-snug">{item.desc}</p>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
 
-              {/* Fleet Security Policies (enforced live on server & console) */}
+              {/* Unified Capability Switch List (zero card-soup) */}
+              <section className="space-y-2">
+                <h2 className="text-[11px] font-medium uppercase tracking-[0.08em] text-[var(--k-text-subtle)]">
+                  Default Session Capabilities
+                </h2>
+                <div className="rounded-lg k-panel divide-y divide-[var(--k-border-subtle)] overflow-hidden">
+                  {(
+                    [
+                      {
+                        key: 'view_screen',
+                        icon: Monitor,
+                        name: 'Screen Viewing',
+                        desc: 'H.264 video stream and 4:4:4 crisp desktop mode.',
+                      },
+                      {
+                        key: 'input_control',
+                        icon: MousePointerClick,
+                        name: 'Mouse & Keyboard',
+                        desc: 'Remote pointer, keyboard input, and mobile trackpad.',
+                      },
+                      {
+                        key: 'clipboard',
+                        icon: Clipboard,
+                        name: 'Two-Way Clipboard',
+                        desc: 'Sync text, images, and copied files across sessions.',
+                      },
+                      {
+                        key: 'file_transfer',
+                        icon: FolderOpen,
+                        name: 'File Transfer',
+                        desc: 'End-to-end encrypted upload and download.',
+                      },
+                      {
+                        key: 'shell',
+                        icon: Terminal,
+                        name: 'Background Shell',
+                        desc: 'PowerShell or Bash terminal without opening a screen.',
+                      },
+                      {
+                        key: 'audio',
+                        icon: Volume2,
+                        name: 'System Audio',
+                        desc: 'Stream remote stereo audio to your console.',
+                      },
+                      {
+                        key: 'privacy_curtain',
+                        icon: MonitorOff,
+                        name: 'Screen Blank & Input Lock',
+                        desc: 'Blank physical monitors and block local input.',
+                      },
+                      {
+                        key: 'annotation',
+                        icon: MessageSquare,
+                        name: 'Chat & Laser Pointer',
+                        desc: 'Encrypted chat and on-screen pointer during sessions.',
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const enabled = policies ? policies.default_capabilities[item.key] : true;
+                    const CapIcon = item.icon;
+                    return (
+                      <div
+                        key={item.key}
+                        className="px-4 py-3 flex items-center justify-between gap-4 hover:bg-[var(--k-surface-2)]/35 transition-colors"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <CapIcon className="w-4 h-4 text-[var(--k-text-muted)] shrink-0" />
+                          <div className="min-w-0">
+                            <div className="text-[13px] font-medium">{item.name}</div>
+                            <div className="text-xs text-[var(--k-text-muted)] truncate">
+                              {item.desc}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          aria-label={item.name}
+                          onClick={() => togglePolicyCap(item.key)}
+                          data-checked={enabled ? 'true' : 'false'}
+                          className="k-switch"
+                        >
+                          <span className="k-switch-thumb" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {/* Fleet Security Policies */}
               {policies && (
-                <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3">
-                  <div className="text-sm font-semibold">Fleet Security &amp; Session Policies</div>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-                    <label className="p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex items-center justify-between gap-2 cursor-pointer">
-                      <span>
-                        <strong className="block">Require 6-Digit Quick Support Code</strong>
-                        <span className="text-[11px] text-[var(--k-text-muted)]">
-                          Enforced on relay &amp; host for temporary guests.
-                        </span>
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={policies.require_6digit_for_quick_support}
-                        onChange={(e) =>
+                <section className="space-y-2">
+                  <h2 className="text-[11px] font-medium uppercase tracking-[0.08em] text-[var(--k-text-subtle)]">
+                    Security &amp; Session Policies
+                  </h2>
+                  <div className="rounded-lg k-panel divide-y divide-[var(--k-border-subtle)] overflow-hidden">
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <div>
+                        <div className="text-[13px] font-medium">Require 6-Digit Quick Support Code</div>
+                        <div className="text-xs text-[var(--k-text-muted)]">
+                          Enforced on relay and host for temporary guests.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={policies.require_6digit_for_quick_support}
+                        aria-label="Require 6-Digit Quick Support Code"
+                        onClick={() =>
                           void savePolicyPatch({
-                            require_6digit_for_quick_support: e.target.checked,
+                            require_6digit_for_quick_support: !policies.require_6digit_for_quick_support,
                           })
                         }
-                      />
-                    </label>
-                    <label className="p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex items-center justify-between gap-2 cursor-pointer">
-                      <span>
-                        <strong className="block">System Hardware Inspector</strong>
-                        <span className="text-[11px] text-[var(--k-text-muted)]">
-                          Enable hardware, serial, disk &amp; process inventory.
-                        </span>
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={policies.system_inspector_enabled}
-                        onChange={(e) =>
-                          void savePolicyPatch({ system_inspector_enabled: e.target.checked })
+                        data-checked={policies.require_6digit_for_quick_support ? 'true' : 'false'}
+                        className="k-switch"
+                      >
+                        <span className="k-switch-thumb" />
+                      </button>
+                    </div>
+
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <div>
+                        <div className="text-[13px] font-medium">System Hardware Inspector</div>
+                        <div className="text-xs text-[var(--k-text-muted)]">
+                          Allow hardware, serial, disk, and process inspection.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={policies.system_inspector_enabled}
+                        aria-label="System Hardware Inspector"
+                        onClick={() =>
+                          void savePolicyPatch({
+                            system_inspector_enabled: !policies.system_inspector_enabled,
+                          })
                         }
-                      />
-                    </label>
-                    <div className="p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex items-center justify-between gap-2">
-                      <span>
-                        <strong className="block">Console Idle Auto-Lock</strong>
-                        <span className="text-[11px] text-[var(--k-text-muted)]">
-                          Auto-sign out inactive dashboard sessions.
-                        </span>
-                      </span>
+                        data-checked={policies.system_inspector_enabled ? 'true' : 'false'}
+                        className="k-switch"
+                      >
+                        <span className="k-switch-thumb" />
+                      </button>
+                    </div>
+
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <div>
+                        <div className="text-[13px] font-medium">Console Idle Auto-Lock</div>
+                        <div className="text-xs text-[var(--k-text-muted)]">
+                          Automatically sign out inactive dashboard sessions.
+                        </div>
+                      </div>
                       <select
                         value={policies.idle_lock_minutes}
                         onChange={(e) =>
                           void savePolicyPatch({ idle_lock_minutes: Number(e.target.value) })
                         }
-                        className="px-2 py-1 rounded bg-[var(--k-surface)] border border-[var(--k-border)] text-xs"
+                        className="px-2.5 py-1 rounded-md k-input text-xs"
                       >
                         <option value={0}>Off</option>
                         <option value={5}>5 min</option>
@@ -1781,7 +2279,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       </select>
                     </div>
                   </div>
-                </div>
+                </section>
               )}
             </div>
           )}
@@ -1800,99 +2298,123 @@ export const Dashboard: React.FC<DashboardProps> = ({
       </div>
 
       {editingMeta && (
-        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setEditingMeta(null);
+          }}
+        >
           <div
             role="dialog"
             aria-modal="true"
-            className="w-full max-w-md bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-5 space-y-3.5"
+            className="w-full max-w-md k-modal rounded-xl p-5 space-y-4"
           >
-            <h2 className="text-sm font-semibold">Settings &amp; Privacy — {editingMeta.device.name}</h2>
             <div>
-              <label className="block text-xs text-[var(--k-text-muted)] mb-1">
-                Device Group (for filtering &amp; bulk actions)
-              </label>
-              <input
-                type="text"
-                value={editingMeta.group}
-                onChange={(e) => setEditingMeta({ ...editingMeta, group: e.target.value })}
-                placeholder="e.g. Home PCs, Work, Servers, Macs"
-                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
-              />
+              <h2 className="text-sm font-semibold">{editingMeta.device.name}</h2>
+              <p className="text-xs text-[var(--k-text-muted)]">Device metadata &amp; privacy defaults</p>
             </div>
-            <div>
-              <label className="block text-xs text-[var(--k-text-muted)] mb-1">
-                Tags (comma-separated)
-              </label>
-              <input
-                type="text"
-                value={editingMeta.tagsText}
-                onChange={(e) => setEditingMeta({ ...editingMeta, tagsText: e.target.value })}
-                placeholder="Home, Work, Studio, Linux"
-                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-[var(--k-text-muted)] mb-1">Support Notes</label>
-              <textarea
-                rows={2}
-                value={editingMeta.notes}
-                onChange={(e) => setEditingMeta({ ...editingMeta, notes: e.target.value })}
-                placeholder="e.g. Purchase date, GPU model, warranty or BitLocker hint..."
-                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs resize-none"
-              />
-            </div>
-            <div className="p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] space-y-2">
-              <div className="text-xs font-semibold flex items-center gap-1.5 text-amber-400">
-                <MonitorOff className="w-3.5 h-3.5" />
-                Auto-Privacy Defaults (synced to server)
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-[var(--k-text-muted)] mb-1">
+                  Group
+                </label>
+                <input
+                  type="text"
+                  value={editingMeta.group}
+                  onChange={(e) => setEditingMeta({ ...editingMeta, group: e.target.value })}
+                  placeholder="e.g. Home PCs, Work, Servers"
+                  className="w-full px-3 py-1.5 rounded-md k-input text-xs"
+                />
               </div>
-              <label className="flex items-start gap-2 text-xs cursor-pointer">
+              <div>
+                <label className="block text-xs font-medium text-[var(--k-text-muted)] mb-1">
+                  Tags (comma-separated)
+                </label>
+                <input
+                  type="text"
+                  value={editingMeta.tagsText}
+                  onChange={(e) => setEditingMeta({ ...editingMeta, tagsText: e.target.value })}
+                  placeholder="Home, Studio, Linux"
+                  className="w-full px-3 py-1.5 rounded-md k-input text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[var(--k-text-muted)] mb-1">Notes</label>
+                <textarea
+                  rows={2}
+                  value={editingMeta.notes}
+                  onChange={(e) => setEditingMeta({ ...editingMeta, notes: e.target.value })}
+                  placeholder="Hardware notes, GPU model, or location…"
+                  className="w-full px-3 py-1.5 rounded-md k-input text-xs resize-none"
+                />
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-[var(--k-border)] space-y-2.5">
+              <div className="text-[11px] font-medium uppercase tracking-[0.06em] text-[var(--k-text-subtle)]">
+                Auto-Privacy Defaults
+              </div>
+              <label className="flex items-start gap-2.5 text-xs cursor-pointer">
                 <input
                   type="checkbox"
                   checked={editingMeta.autoCurtain}
                   onChange={(e) =>
                     setEditingMeta({ ...editingMeta, autoCurtain: e.target.checked })
                   }
-                  className="mt-0.5 accent-amber-500"
+                  className="mt-0.5 accent-[var(--k-accent)]"
                 />
                 <span>
-                  <strong className="text-[var(--k-text)]">Always blank remote screens on connect</strong>
-                  <span className="block text-[11px] text-[var(--k-text-muted)]">
-                    Keeps physical monitors dark while you work remotely (fail-safe restores on disconnect).
+                  <span className="font-medium text-[var(--k-text)] block">Blank remote screens on connect</span>
+                  <span className="text-[11px] text-[var(--k-text-muted)]">
+                    Restores automatically when you disconnect.
                   </span>
                 </span>
               </label>
-              <label className="flex items-start gap-2 text-xs cursor-pointer">
+              <label className="flex items-center gap-2.5 text-xs cursor-pointer">
                 <input
                   type="checkbox"
                   checked={editingMeta.autoBlockInput}
                   onChange={(e) =>
                     setEditingMeta({ ...editingMeta, autoBlockInput: e.target.checked })
                   }
-                  className="mt-0.5 accent-amber-500"
+                  className="accent-[var(--k-accent)]"
                 />
-                <span>
-                  <strong className="text-[var(--k-text)]">Always block local mouse &amp; keyboard</strong>
-                </span>
+                <span className="font-medium text-[var(--k-text)]">Block local mouse &amp; keyboard</span>
               </label>
-              <label className="flex items-start gap-2 text-xs cursor-pointer">
+              <label className="flex items-center gap-2.5 text-xs cursor-pointer">
                 <input
                   type="checkbox"
                   checked={editingMeta.autoLockOnDisconnect}
                   onChange={(e) =>
                     setEditingMeta({ ...editingMeta, autoLockOnDisconnect: e.target.checked })
                   }
-                  className="mt-0.5 accent-amber-500"
+                  className="accent-[var(--k-accent)]"
+                />
+                <span className="font-medium text-[var(--k-text)]">Lock remote PC on disconnect</span>
+              </label>
+              <label className="flex items-start gap-2.5 text-xs cursor-pointer pt-1.5 border-t border-[var(--k-border-subtle)]">
+                <input
+                  type="checkbox"
+                  checked={editingMeta.markAsThisPc}
+                  onChange={(e) =>
+                    setEditingMeta({ ...editingMeta, markAsThisPc: e.target.checked })
+                  }
+                  className="mt-0.5 accent-[var(--k-accent)]"
                 />
                 <span>
-                  <strong className="text-[var(--k-text)]">Always lock remote PC on disconnect</strong>
+                  <span className="font-medium text-[var(--k-text)] block">
+                    Mark as this computer (browser safeguard)
+                  </span>
+                  <span className="text-[11px] text-[var(--k-text-muted)]">
+                    Blocks accidental screen self-connection on this browser. (Automatic in Kestrel Desktop Console.)
+                  </span>
                 </span>
               </label>
             </div>
-            <div className="flex gap-2">
+            <div className="flex justify-end gap-2 pt-1">
               <button
                 onClick={() => setEditingMeta(null)}
-                className="flex-1 py-2 rounded-lg bg-[var(--k-surface-2)] text-xs font-medium"
+                className="px-3.5 py-1.5 rounded-md k-btn-secondary text-xs font-medium"
               >
                 Cancel
               </button>
@@ -1903,6 +2425,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     .map((t) => t.trim())
                     .filter(Boolean);
                   try {
+                    if (editingMeta.markAsThisPc) {
+                      setManualLocalDeviceId(editingMeta.device.device_id);
+                      setManualLocalDeviceIdState(editingMeta.device.device_id);
+                    } else if (manualLocalDeviceId === editingMeta.device.device_id) {
+                      setManualLocalDeviceId(null);
+                      setManualLocalDeviceIdState(null);
+                    }
                     await api.updateDeviceMeta(editingMeta.device.device_id, {
                       notes: editingMeta.notes,
                       tags,
@@ -1914,14 +2443,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     });
                     setEditingMeta(null);
                     await refreshDevices(true);
-                    showToast('Device settings & privacy defaults saved');
+                    showToast('Device settings saved');
                   } catch (e) {
                     showToast(e instanceof Error ? e.message : 'Failed to save device settings');
                   }
                 }}
-                className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
+                className="px-4 py-1.5 rounded-md k-btn-primary text-xs font-medium"
               >
-                Save
+                Save Changes
               </button>
             </div>
           </div>
@@ -1934,7 +2463,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           waitingGuests.find((g) => g.device_id === quickJoinDeviceId) || waitingGuests[0] || null;
         return (
         <div
-          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4"
           onClick={(e) => {
             if (e.target === e.currentTarget) setQuickJoinOpen(false);
           }}
@@ -1952,17 +2481,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
               setQuickJoinOpen(false);
               setActiveSession({ device: selectedGuest, pairingCode: clean });
             }}
-            className="w-full max-w-sm bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-5 space-y-4"
+            className="w-full max-w-sm k-modal rounded-xl p-5 space-y-4"
           >
-            <h2 className="text-sm font-semibold">Join Quick Support by 6-Digit Code</h2>
-            <p className="text-xs text-[var(--k-text-muted)]">
-              Enter the 6-digit code shown on your friend&apos;s Kestrel Quick Support window.
-            </p>
+            <div>
+              <h2 className="text-sm font-semibold">Join by 6-Digit Code</h2>
+              <p className="text-xs text-[var(--k-text-muted)] mt-0.5">
+                Enter the code shown in the Kestrel Quick Support window.
+              </p>
+            </div>
             {waitingGuests.length > 1 && (
               <select
                 value={selectedGuest?.device_id || ''}
                 onChange={(e) => setQuickJoinDeviceId(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs text-[var(--k-text)]"
+                className="w-full px-3 py-2 rounded-md k-input text-xs"
               >
                 {waitingGuests.map((g) => (
                   <option key={g.device_id} value={g.device_id}>
@@ -1979,21 +2510,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
               placeholder="849 217"
               autoFocus
               required
-              className="w-full px-4 py-2.5 text-center text-xl font-mono tracking-widest rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] focus:outline-none focus:border-[var(--k-text-muted)]"
+              className="w-full px-4 py-2.5 text-center text-xl font-mono tracking-widest rounded-md k-input"
             />
             <div className="flex gap-2">
               <button
                 type="button"
                 onClick={() => setQuickJoinOpen(false)}
-                className="flex-1 py-2 rounded-lg bg-[var(--k-surface-2)] text-xs font-medium"
+                className="flex-1 py-2 rounded-md k-btn-secondary text-xs font-medium"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
+                className="flex-1 py-2 rounded-md k-btn-primary text-xs font-medium"
               >
-                Connect E2EE
+                Connect
               </button>
             </div>
           </form>
@@ -2011,7 +2542,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
       {pairingPrompt && (
         <div
-          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4"
           onClick={(e) => {
             if (e.target === e.currentTarget) setPairingPrompt(null);
           }}
@@ -2029,14 +2560,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
               });
               setPairingPrompt(null);
             }}
-            className="w-full max-w-sm bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-5 space-y-4"
+            className="w-full max-w-sm k-modal rounded-xl p-5 space-y-4"
           >
-            <h2 className="text-sm font-semibold">
-              Enter 6-Digit Code for {pairingPrompt.device.name}
-            </h2>
-            <p className="text-xs text-[var(--k-text-muted)]">
-              Ask your friend for the one-time 6-digit code displayed in their Kestrel Quick Support window.
-            </p>
+            <div>
+              <h2 className="text-sm font-semibold">
+                Pairing Code — {pairingPrompt.device.name}
+              </h2>
+              <p className="text-xs text-[var(--k-text-muted)] mt-0.5">
+                Enter the one-time 6-digit code displayed on the remote machine.
+              </p>
+            </div>
             <input
               type="text"
               inputMode="numeric"
@@ -2045,21 +2578,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
               placeholder="849 217"
               autoFocus
               required
-              className="w-full px-4 py-2.5 text-center text-xl font-mono tracking-widest rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] focus:outline-none focus:border-[var(--k-text-muted)]"
+              className="w-full px-4 py-2.5 text-center text-xl font-mono tracking-widest rounded-md k-input"
             />
             <div className="flex gap-2">
               <button
                 type="button"
                 onClick={() => setPairingPrompt(null)}
-                className="flex-1 py-2 rounded-lg bg-[var(--k-surface-2)] text-xs font-medium"
+                className="flex-1 py-2 rounded-md k-btn-secondary text-xs font-medium"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="flex-1 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
+                className="flex-1 py-2 rounded-md k-btn-primary text-xs font-medium"
               >
-                Connect E2EE
+                Connect
               </button>
             </div>
           </form>
@@ -2078,11 +2611,24 @@ export const Dashboard: React.FC<DashboardProps> = ({
           backgroundOnly={activeSession.backgroundOnly}
           defaultCapabilities={policies?.default_capabilities}
           onSwitchToDesktop={() =>
-            setActiveSession((prev) =>
-              prev ? { ...prev, backgroundOnly: false } : null
-            )
+            setActiveSession((prev) => {
+              if (!prev) return null;
+              if (isThisPc(prev.device)) {
+                showToast(
+                  `Blocked: ${prev.device.name} is this computer — remote desktop is disabled to prevent mirror loops.`
+                );
+                return prev;
+              }
+              return { ...prev, backgroundOnly: false };
+            })
           }
           onSwitchDevice={(nextDevice) => {
+            if (isThisPc(nextDevice)) {
+              showToast(
+                `Blocked: ${nextDevice.name} is this computer — cannot switch remote desktop to itself.`
+              );
+              return;
+            }
             if (nextDevice.pairing_code_active) {
               setActiveSession(null);
               setPairingInput('');

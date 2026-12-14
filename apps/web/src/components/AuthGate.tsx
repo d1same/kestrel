@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Lock, Eye, EyeOff, ShieldCheck, CheckCircle2 } from 'lucide-react';
+import { Lock, Eye, EyeOff } from 'lucide-react';
 import {
   api,
   ApiError,
@@ -74,34 +74,41 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text)] flex items-center justify-center p-4">
-      <div className="w-full max-w-[400px] bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-6 shadow-sm">
-        <div className="flex items-center gap-2.5 mb-5 pb-4 border-b border-[var(--k-border)]">
-          <img src="/icon-192.png" alt="Kestrel" className="w-8 h-8 rounded-lg" />
+    <div
+      className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text)] flex items-center justify-center p-4"
+      style={{
+        backgroundImage:
+          'radial-gradient(700px circle at 50% -10%, var(--k-accent-soft), transparent 60%)',
+      }}
+    >
+      <div className="w-full max-w-[380px] k-modal rounded-xl p-6">
+        <div className="flex items-center gap-3 mb-6">
+          <img src="/icon-192.png" alt="Kestrel" className="w-8 h-8 rounded-md shrink-0" />
           <div>
-            <h1 className="text-base font-semibold tracking-tight leading-tight">Kestrel</h1>
-            <p className="text-xs text-[var(--k-text-muted)]">Private Remote Access</p>
+            <h1 className="text-[15px] font-semibold tracking-tight leading-tight">Kestrel</h1>
+            <p className="text-xs text-[var(--k-text-muted)]">
+              {initialized ? 'Sign in to your fleet console' : 'Create administrator account'}
+            </p>
           </div>
         </div>
 
         {!initialized && (
-          <div className="mb-4 p-3 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs text-[var(--k-text-muted)]">
-            <strong className="block text-[var(--k-text)] mb-0.5">Create Admin Account</strong>
-            Set up your username and password to secure this Kestrel server.
+          <div className="mb-4 px-3 py-2.5 rounded-md bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs text-[var(--k-text-muted)] leading-relaxed">
+            Set up your initial username and password to secure this Kestrel server.
           </div>
         )}
 
         {error && (
-          <div className="mb-4 p-2.5 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-400">
+          <div className="mb-4 px-3 py-2 rounded-md bg-red-500/10 border border-red-500/25 text-xs text-red-400">
             {error}
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-3.5">
+        <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label
               htmlFor="kestrel-username"
-              className="block text-xs font-medium text-[var(--k-text-muted)] mb-1"
+              className="block text-xs font-medium text-[var(--k-text-muted)] mb-1.5"
             >
               Username
             </label>
@@ -113,16 +120,16 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               onChange={(e) => setUsername(e.target.value)}
               required
               autoFocus
-              placeholder="Enter username"
+              placeholder="admin"
               autoComplete="username"
-              className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-sm text-[var(--k-text)] placeholder:text-[var(--k-text-subtle)] focus:outline-none focus:border-[var(--k-text-muted)]"
+              className="w-full px-3 py-2 rounded-md k-input text-sm"
             />
           </div>
 
           <div>
             <label
               htmlFor="kestrel-password"
-              className="block text-xs font-medium text-[var(--k-text-muted)] mb-1"
+              className="block text-xs font-medium text-[var(--k-text-muted)] mb-1.5"
             >
               Password
             </label>
@@ -137,7 +144,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 minLength={8}
                 placeholder="Minimum 8 characters"
                 autoComplete={initialized ? 'current-password' : 'new-password'}
-                className="w-full px-3 py-2 pr-9 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-sm text-[var(--k-text)] focus:outline-none focus:border-[var(--k-text-muted)]"
+                className="w-full px-3 py-2 pr-9 rounded-md k-input text-sm"
               />
               <button
                 type="button"
@@ -154,7 +161,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             <div>
               <label
                 htmlFor="kestrel-totp"
-                className="block text-xs font-medium text-[var(--k-text-muted)] mb-1"
+                className="block text-xs font-medium text-[var(--k-text-muted)] mb-1.5"
               >
                 Authenticator 2FA Code
               </label>
@@ -166,16 +173,16 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 autoComplete="one-time-code"
                 value={totpCode}
                 onChange={(e) => setTotpCode(e.target.value)}
-                placeholder="6-digit code"
+                placeholder="000 000"
                 autoFocus
                 maxLength={6}
-                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-emerald-500/40 font-mono text-sm tracking-widest text-center text-[var(--k-text)] focus:outline-none focus:border-emerald-500"
+                className="w-full px-3 py-2 rounded-md k-input font-mono text-sm tracking-widest text-center"
               />
             </div>
           )}
 
-          <div className="space-y-2 pt-0.5">
-            <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] cursor-pointer">
+          <div className="space-y-2.5 pt-1 border-t border-[var(--k-border-subtle)]">
+            <label className="flex items-start gap-2.5 cursor-pointer pt-2">
               <input
                 type="checkbox"
                 checked={rememberComputer}
@@ -184,34 +191,32 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   setRememberComputer(next);
                   if (!next) setTrust2fa(false);
                 }}
-                className="mt-0.5 accent-emerald-500"
+                className="mt-0.5 accent-[var(--k-accent)]"
               />
               <div className="text-xs leading-snug">
-                <span className="text-[var(--k-text)] font-medium flex items-center gap-1.5">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                  Keep me signed in on this computer (90 days)
+                <span className="text-[var(--k-text)] font-medium block">
+                  Keep me signed in (90 days)
                 </span>
-                <span className="text-[var(--k-text-muted)] block mt-0.5 text-[11px]">
-                  Stays signed in across restarts &amp; updates. Uncheck on a shared PC.
+                <span className="text-[var(--k-text-subtle)] block mt-0.5 text-[11px]">
+                  Uncheck on shared computers.
                 </span>
               </div>
             </label>
 
             {initialized && rememberComputer && (
-              <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] cursor-pointer">
+              <label className="flex items-start gap-2.5 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={trust2fa}
                   onChange={(e) => setTrust2fa(e.target.checked)}
-                  className="mt-0.5 accent-emerald-500"
+                  className="mt-0.5 accent-[var(--k-accent)]"
                 />
                 <div className="text-xs leading-snug">
-                  <span className="text-[var(--k-text)] font-medium flex items-center gap-1.5">
-                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-                    Trust this computer for 2FA (90 days)
+                  <span className="text-[var(--k-text)] font-medium block">
+                    Trust this computer for 2FA
                   </span>
-                  <span className="text-[var(--k-text-muted)] block mt-0.5 text-[11px]">
-                    Skip 6-digit 2FA codes on this device (revocable anytime in Settings).
+                  <span className="text-[var(--k-text-subtle)] block mt-0.5 text-[11px]">
+                    Skip 6-digit codes here (revocable anytime in Settings).
                   </span>
                 </div>
               </label>
@@ -221,14 +226,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           <button
             type="submit"
             disabled={loading}
-            className="w-full py-2.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-sm transition flex items-center justify-center gap-2 disabled:opacity-50"
+            className="w-full py-2.5 rounded-md k-btn-primary font-medium text-sm flex items-center justify-center gap-2 disabled:opacity-50"
           >
             <Lock className="w-3.5 h-3.5" />
             {loading
-              ? 'Authenticating...'
+              ? 'Authenticating…'
               : initialized
                 ? 'Sign In'
-                : 'Initialize Vault'}
+                : 'Create Admin Account'}
           </button>
         </form>
       </div>

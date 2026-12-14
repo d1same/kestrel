@@ -284,19 +284,17 @@ const LAUNCHER_HTML: &str = r#"<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Kestrel Console</title>
 <style>
-  * { box-sizing: border-box; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-  body { margin: 0; background: #09090b; color: #fafafa; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
-  .card { width: 100%; max-width: 420px; background: #111114; border: 1px solid #27272a; border-radius: 12px; padding: 24px; }
-  h1 { margin: 0 0 4px; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
-  p { margin: 0 0 20px; font-size: 12px; color: #a1a1aa; line-height: 1.5; }
-  label { display: block; font-size: 12px; font-weight: 500; color: #a1a1aa; margin-bottom: 6px; }
-  input { width: 100%; padding: 10px 12px; background: #09090b; color: #fafafa; border: 1px solid #27272a; border-radius: 8px; font-size: 13px; font-family: ui-monospace, monospace; outline: none; }
-  input:focus { border-color: #71717a; }
-  button { width: 100%; margin-top: 14px; padding: 10px; background: #fafafa; color: #09090b; border: none; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
-  button:hover { background: #e4e4e7; }
-  .hint { margin-top: 16px; padding: 12px; background: #18181b; border: 1px solid #27272a; border-radius: 8px; font-size: 11px; color: #a1a1aa; line-height: 1.5; }
-  .hint strong { color: #fafafa; }
-  .keys { margin-top: 10px; font-size: 11px; color: #71717a; display: flex; justify-content: space-between; }
+  * { box-sizing: border-box; font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  body { margin: 0; background: #0d0f13; background-image: radial-gradient(640px circle at 50% -10%, rgba(232,93,42,0.12), transparent 60%); color: #eef1f6; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .card { width: 100%; max-width: 400px; background: #151921; border: 1px solid rgba(255,255,255,0.14); border-radius: 12px; padding: 24px; box-shadow: 0 24px 64px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.06); }
+  h1 { margin: 0 0 4px; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+  p { margin: 0 0 20px; font-size: 12px; color: #8f98a8; line-height: 1.5; }
+  label { display: block; font-size: 12px; font-weight: 500; color: #8f98a8; margin-bottom: 6px; }
+  input { width: 100%; padding: 9px 12px; background: #0d0f13; color: #eef1f6; border: 1px solid rgba(255,255,255,0.09); border-radius: 6px; font-size: 13px; font-family: "JetBrains Mono", ui-monospace, monospace; outline: none; transition: border-color 140ms ease, box-shadow 140ms ease; }
+  input:focus { border-color: #e85d2a; box-shadow: 0 0 0 2px rgba(232,93,42,0.14); }
+  button { width: 100%; margin-top: 14px; padding: 10px; background: #e85d2a; color: #ffffff; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer; box-shadow: inset 0 1px 0 rgba(255,255,255,0.16); transition: background-color 140ms ease; }
+  button:hover { background: #f26d3c; }
+  .keys { margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.06); font-size: 11px; color: #626b7d; display: flex; justify-content: space-between; }
 </style>
 </head>
 <body>
@@ -345,6 +343,118 @@ const DESKTOP_INIT_SCRIPT: &str = r#"
     }
   }, true);
 "#;
+
+fn push_unique_trimmed(list: &mut Vec<String>, raw: &str, lowercase: bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let val = if lowercase {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    };
+    if !list.contains(&val) {
+        list.push(val);
+    }
+}
+
+/// Discovers the local machine's enrolled Kestrel Host Agent device ID(s) and hostnames
+/// so the console can block accidental self-connections (infinite mirror loops & self-lockout).
+fn detect_local_host_identity() -> (Vec<String>, Vec<String>) {
+    let mut device_ids: Vec<String> = Vec::new();
+    let mut hostnames: Vec<String> = Vec::new();
+
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(pd) = ProjectDirs::from("io", "kestrel", "kestrel-agent") {
+        candidate_dirs.push(pd.config_dir().to_path_buf());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(prog_data) = std::env::var("PROGRAMDATA") {
+            candidate_dirs.push(PathBuf::from(prog_data).join("Kestrel"));
+        } else {
+            candidate_dirs.push(PathBuf::from(r"C:\ProgramData\Kestrel"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidate_dirs.push(PathBuf::from("/Library/Application Support/Kestrel"));
+        if let Ok(home) = std::env::var("HOME") {
+            candidate_dirs.push(
+                PathBuf::from(&home).join("Library/Application Support/Kestrel"),
+            );
+            candidate_dirs.push(
+                PathBuf::from(&home).join("Library/Application Support/io.kestrel.kestrel-agent"),
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidate_dirs.push(PathBuf::from("/etc/kestrel"));
+        candidate_dirs.push(PathBuf::from("/var/lib/kestrel"));
+        if let Ok(home) = std::env::var("HOME") {
+            candidate_dirs.push(PathBuf::from(&home).join(".config/kestrel-agent"));
+        }
+    }
+
+    for dir in candidate_dirs {
+        if let Ok(txt) = std::fs::read_to_string(dir.join("device-id.txt")) {
+            let trimmed = txt.trim();
+            if is_safe_device_id(trimmed) {
+                push_unique_trimmed(&mut device_ids, trimmed, false);
+            }
+        }
+        for name in ["agent-identity.json", "identity.json"] {
+            if let Ok(raw) = std::fs::read_to_string(dir.join(name)) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(id) = val.get("device_id").and_then(|v| v.as_str()) {
+                        if is_safe_device_id(id) {
+                            push_unique_trimmed(&mut device_ids, id, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for env_key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(h) = std::env::var(env_key) {
+            push_unique_trimmed(&mut hostnames, &h, true);
+            if let Some(stripped) = h.trim().to_ascii_lowercase().strip_suffix(".local") {
+                push_unique_trimmed(&mut hostnames, stripped, true);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
+        push_unique_trimmed(&mut hostnames, &h, true);
+    }
+    #[cfg(unix)]
+    if let Ok(out) = std::process::Command::new("hostname").output() {
+        if out.status.success() {
+            let h = String::from_utf8_lossy(&out.stdout);
+            push_unique_trimmed(&mut hostnames, &h, true);
+            if let Some(stripped) = h.trim().to_ascii_lowercase().strip_suffix(".local") {
+                push_unique_trimmed(&mut hostnames, stripped, true);
+            }
+        }
+    }
+
+    (device_ids, hostnames)
+}
+
+fn build_desktop_init_script() -> String {
+    let (device_ids, hostnames) = detect_local_host_identity();
+    let payload = serde_json::json!({
+        "deviceIds": device_ids,
+        "hostnames": hostnames,
+    });
+    format!(
+        "{DESKTOP_INIT_SCRIPT}\nwindow.__KESTREL_LOCAL_HOST__ = {};\n",
+        payload
+    )
+}
 
 type SavedWindowBounds = Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>;
 
@@ -852,10 +962,11 @@ fn main() -> anyhow::Result<()> {
     let spread_allowed_origin = Arc::clone(&allowed_origin);
 
     let mut web_context = WebContext::new(Some(webview_data_dir()));
+    let desktop_init_script = build_desktop_init_script();
 
     let mut builder = WebViewBuilder::with_web_context(&mut web_context)
-        .with_background_color((9, 9, 11, 255))
-        .with_initialization_script(DESKTOP_INIT_SCRIPT)
+        .with_background_color((13, 15, 19, 255))
+        .with_initialization_script(&desktop_init_script)
         .with_new_window_req_handler(move |target_url| {
             let allowed = popup_allowed_origin.lock().unwrap().clone();
             is_navigation_allowed(&target_url, false, allowed.as_deref())
@@ -1075,8 +1186,8 @@ fn main() -> anyhow::Result<()> {
                     let sec_cb = Arc::clone(&desktop_clipboard);
                     let sec_stage = stage_tx.clone();
                     let sec_wv = WebViewBuilder::with_web_context(&mut web_context)
-                        .with_background_color((9, 9, 11, 255))
-                        .with_initialization_script(DESKTOP_INIT_SCRIPT)
+                        .with_background_color((13, 15, 19, 255))
+                        .with_initialization_script(&desktop_init_script)
                         .with_new_window_req_handler(move |u| {
                             let a = sec_popup_allowed.lock().unwrap().clone();
                             is_navigation_allowed(&u, false, a.as_deref())
@@ -1125,8 +1236,8 @@ fn main() -> anyhow::Result<()> {
                     let sec_cb = Arc::clone(&desktop_clipboard);
                     let sec_stage = stage_tx.clone();
                     if let Ok(wv) = WebViewBuilder::with_web_context(&mut web_context)
-                        .with_background_color((9, 9, 11, 255))
-                        .with_initialization_script(DESKTOP_INIT_SCRIPT)
+                        .with_background_color((13, 15, 19, 255))
+                        .with_initialization_script(&desktop_init_script)
                         .with_new_window_req_handler(move |u| {
                             let a = sec_popup_allowed.lock().unwrap().clone();
                             is_navigation_allowed(&u, false, a.as_deref())
@@ -1344,5 +1455,19 @@ mod tests {
         // User restores from taskbar/dock after >= 250ms -> snaps straight back into Fullscreen!
         assert!(st.on_window_activity(false, Some(true), t0 + Duration::from_millis(1500)));
         assert_eq!(st.phase, FsMinimizePhase::Idle);
+    }
+
+    #[test]
+    fn desktop_init_script_exposes_valid_local_host_json() {
+        let script = build_desktop_init_script();
+        assert!(script.contains("window.__KESTREL_DESKTOP__ = true;"));
+        let marker = "window.__KESTREL_LOCAL_HOST__ = ";
+        let idx = script.find(marker).expect("missing __KESTREL_LOCAL_HOST__");
+        let rest = &script[idx + marker.len()..];
+        let end = rest.find(';').expect("missing statement terminator");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&rest[..end]).expect("local host payload must be valid JSON");
+        assert!(parsed.get("deviceIds").and_then(|v| v.as_array()).is_some());
+        assert!(parsed.get("hostnames").and_then(|v| v.as_array()).is_some());
     }
 }

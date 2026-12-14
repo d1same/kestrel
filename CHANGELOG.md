@@ -2,6 +2,17 @@
 
 All notable releases of **Kestrel Remote Desktop** are documented here.
 
+## [0.3.2] - 2026-12-14
+
+### Changed — Complete Console UI Overhaul (Obsidian Graphite & Kestrel Vermilion)
+- **Cohesive Brand & Offline Precision Typography**: Replaced the generic monochrome dark template with warm Obsidian Graphite surfaces (`#0d0f13` / `#11141a` / `#151921`), hairline dividers, a restrained Kestrel Vermilion (`#e85d2a`) accent matching the Kestrel icon, and bundled self-hosted **IBM Plex Sans + JetBrains Mono** fonts (100% offline/LAN-ready, both Dark and Light modes).
+- **Zero-Void Fleet Devices Grid & New List View**: Removed empty dark placeholder boxes when no thumbnail exists; added live **CPU & RAM load bars**, crisp single-line status/version metadata, a single primary `Connect` button with ghost `Info`/`Shell`/`Files` tools, a persisted **Grid / List table toggle**, and a grouped viewport-sticky sidebar.
+- **Streamlined RMM, Installers, Permissions & Settings**: Replaced oversized KPI cards with a unified 4-cell horizontal metric bar and flush underline tabs in **Patches & RMM**; rebuilt **Installers** with clean 3-column hairline OS strips; converted **Permissions** & **Settings** into clean hairline lists with tactile sliding toggle switches; unified **AuthGate**, **Quick Support Portal**, **Modals**, **Reconnect Overlay**, and the native **Desktop Launcher**.
+
+### Added — Self-Connection Loop Safeguard ("This PC")
+- **Automatic Local-Host Detection (`kestrel-agent` + `kestrel-desktop`)**: Host Agent writes a non-secret `device-id.txt` hint alongside its private identity; `kestrel-desktop` injects `window.__KESTREL_LOCAL_HOST__` (local `deviceIds` + OS hostnames) into all WebViews automatically.
+- **Mirror-Loop & Self-Lockout Prevention**: Marks the local machine with a **`This PC`** badge and disables remote desktop screen connections to itself across Grid, List, Search `Enter`, `?popout=`, session resume, background `"Open Remote Desktop"`, and the live in-session device switcher — while keeping **Info, Shell, Files, and Patches & RMM** available. Includes a 1-click **"Mark as this computer"** browser fallback toggle in device settings.
+
 ## [0.3.1] - 2026-12-14
 
 ### Added — Seamless Bidirectional Text, Image & File Clipboard (Desktop Console & Web)

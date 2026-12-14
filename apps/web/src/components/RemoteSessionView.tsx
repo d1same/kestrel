@@ -55,6 +55,7 @@ import {
 import { E2eeRemoteSession } from '../lib/session';
 import { api } from '../lib/api';
 import {
+  isLocalComputer,
   loadDevicePrefs,
   loadGlobalPrivacyDefaults,
   saveDevicePrefs,
@@ -2858,7 +2859,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {onSwitchToDesktop && (
+            {onSwitchToDesktop && !isLocalComputer(device) && (
               <button
                 onClick={() => {
                   manualExitRef.current = true;
@@ -2866,7 +2867,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   sessionRef.current?.close('switch_to_desktop');
                   onSwitchToDesktop();
                 }}
-                className="px-3 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 transition"
+                className="px-3 py-1.5 rounded-md k-btn-primary text-xs font-medium inline-flex items-center gap-1.5"
               >
                 <Monitor className="w-3.5 h-3.5" />
                 Open Remote Desktop
@@ -3427,26 +3428,42 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   <span>Switch Computer</span>
                 </div>
                 <div className="space-y-1 max-h-28 overflow-y-auto">
-                  {otherOnlineDevices.map((d) => (
-                    <button
-                      key={d.device_id}
-                      type="button"
-                      onClick={() => {
-                        setHudMenu('none');
-                        manualExitRef.current = true;
-                        clearReconnectTimers();
-                        sessionRef.current?.close('switch_device');
-                        onSwitchDevice(d);
-                      }}
-                      className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-200 transition"
-                    >
-                      <span className="inline-flex items-center gap-1.5 truncate">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-                        <span className="truncate">{d.name}</span>
-                      </span>
-                      <span className="text-[10px] text-slate-500 capitalize shrink-0">{d.os}</span>
-                    </button>
-                  ))}
+                  {otherOnlineDevices.map((d) => {
+                    const selfHost = isLocalComputer(d);
+                    return (
+                      <button
+                        key={d.device_id}
+                        type="button"
+                        disabled={selfHost}
+                        title={
+                          selfHost
+                            ? 'This computer — disabled to prevent screen mirror loops'
+                            : `Switch to ${d.name}`
+                        }
+                        onClick={() => {
+                          if (selfHost) return;
+                          setHudMenu('none');
+                          manualExitRef.current = true;
+                          clearReconnectTimers();
+                          sessionRef.current?.close('switch_device');
+                          onSwitchDevice(d);
+                        }}
+                        className={`w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] flex items-center justify-between text-[11px] transition ${
+                          selfHost
+                            ? 'text-slate-500 opacity-60 cursor-not-allowed'
+                            : 'hover:bg-zinc-900 text-slate-200'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5 truncate">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                          <span className="truncate">{d.name}</span>
+                        </span>
+                        <span className="text-[10px] text-slate-500 capitalize shrink-0">
+                          {selfHost ? 'This PC' : d.os}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -3691,22 +3708,22 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 </div>
                 <div className="text-xs text-slate-400 space-y-1">
                   <div>{errorMsg || 'Connection interrupted'}</div>
-                  <div className="font-mono text-cyan-300">
+                  <div className="font-mono text-[var(--k-accent)]">
                     {status === 'connecting'
                       ? `Attempt ${Math.max(1, reconnectAttempt)}/60 — connecting…`
-                      : `Retrying in ${reconnectInSec}s • Attempt ${reconnectAttempt}/60`}
+                      : `Retrying in ${reconnectInSec}s · Attempt ${reconnectAttempt}/60`}
                   </div>
                 </div>
                 <div className="flex items-center justify-center gap-2 pt-1">
                   <button
                     onClick={triggerReconnectNow}
-                    className="px-4 py-2 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-[#0B0E14] text-xs font-semibold transition"
+                    className="px-4 py-2 rounded-md k-btn-primary text-xs font-medium"
                   >
                     Reconnect Now
                   </button>
                   <button
                     onClick={handleDisconnect}
-                    className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-medium transition"
+                    className="px-4 py-2 rounded-md k-btn-secondary text-xs font-medium"
                   >
                     Return to Dashboard
                   </button>
@@ -3716,8 +3733,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           )}
 
           {status === 'error' && (
-            <div className="max-w-md p-6 rounded-2xl bg-[#131822] border border-red-500/30 text-center space-y-3 z-20">
-              <div className="text-red-400 font-semibold">{errorMsg || 'Connection closed'}</div>
+            <div className="max-w-md p-6 rounded-xl k-modal text-center space-y-3 z-20">
+              <div className="text-red-400 text-sm font-semibold">{errorMsg || 'Connection closed'}</div>
               <div className="flex items-center justify-center gap-2 pt-1">
                 <button
                   onClick={() => {
@@ -3725,15 +3742,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                     setReconnectAttempt(0);
                     triggerReconnectNow();
                   }}
-                  className="px-4 py-2 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-[#0B0E14] text-xs font-semibold transition"
+                  className="px-4 py-2 rounded-md k-btn-primary text-xs font-medium"
                 >
                   Try Again
                 </button>
                 <button
                   onClick={handleDisconnect}
-                  className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-medium transition"
+                  className="px-4 py-2 rounded-md k-btn-secondary text-xs font-medium"
                 >
-                  Return to Fleet Dashboard
+                  Return to Dashboard
                 </button>
               </div>
             </div>

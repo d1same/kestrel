@@ -3,7 +3,7 @@
 ; so you can connect FROM this PC and connect TO this PC 24/7 (including at the Login Screen).
 
 #define MyAppName "Kestrel"
-#define MyAppVersion "0.3.1"
+#define MyAppVersion "0.3.2"
 #define MyAppPublisher "Kestrel Open Source"
 #define MyAppURL "https://github.com/d1same/kestrel"
 

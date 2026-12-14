@@ -78,14 +78,14 @@ export const App: React.FC = () => {
   if (err) {
     return (
       <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text)] flex items-center justify-center p-4 text-center">
-        <div className="max-w-sm p-6 rounded-xl bg-[var(--k-surface)] border border-red-500/30 space-y-3">
+        <div className="max-w-sm w-full p-6 rounded-xl k-panel space-y-3">
           <div className="text-sm font-semibold text-red-400">Server Unreachable</div>
-          <p className="text-xs text-[var(--k-text-muted)]">{err}</p>
+          <p className="text-xs text-[var(--k-text-muted)] leading-relaxed">{err}</p>
           <button
             onClick={loadStatus}
-            className="px-4 py-2 rounded-lg bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] text-xs font-medium"
+            className="px-4 py-2 rounded-lg k-btn-primary text-xs font-medium"
           >
-            Retry
+            Retry Connection
           </button>
         </div>
       </div>
@@ -94,8 +94,9 @@ export const App: React.FC = () => {
 
   if (!status) {
     return (
-      <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text-muted)] flex items-center justify-center text-xs">
-        Connecting to Kestrel...
+      <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text-muted)] flex items-center justify-center gap-2.5 text-xs">
+        <span className="w-2 h-2 rounded-full bg-[var(--k-accent)] animate-pulse" />
+        Connecting to Kestrel…
       </div>
     );
   }

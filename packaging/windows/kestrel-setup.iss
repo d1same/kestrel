@@ -2,7 +2,7 @@
 ; Produces KestrelSetup-x64.exe (~4-6 MB) installing Desktop Controller + Host Agent + Quick Support.
 
 #define MyAppName "Kestrel Remote Desktop"
-#define MyAppVersion "0.3.1"
+#define MyAppVersion "0.3.2"
 #define MyAppPublisher "Kestrel Open Source"
 #define MyAppURL "https://github.com/d1same/kestrel"
 

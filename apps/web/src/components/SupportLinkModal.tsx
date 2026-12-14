@@ -62,7 +62,7 @@ export const SupportLinkModal: React.FC<SupportLinkModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -71,19 +71,17 @@ export const SupportLinkModal: React.FC<SupportLinkModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-labelledby="support-modal-title"
-        className="w-full max-w-md bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-5 shadow-xl"
+        className="w-full max-w-md k-modal rounded-xl p-5"
       >
         <div className="flex items-center justify-between mb-4 pb-3 border-b border-[var(--k-border)]">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] flex items-center justify-center text-[var(--k-text)]">
-              <Link2 className="w-4 h-4" />
-            </div>
+            <Link2 className="w-4 h-4 text-[var(--k-accent)] shrink-0" />
             <div>
               <h2 id="support-modal-title" className="text-sm font-semibold text-[var(--k-text)]">
                 Create Support Link
               </h2>
               <p className="text-xs text-[var(--k-text-muted)]">
-                Single-file zero-install help for friends & family
+                One-time zero-install remote help invite
               </p>
             </div>
           </div>
@@ -91,14 +89,14 @@ export const SupportLinkModal: React.FC<SupportLinkModalProps> = ({
             onClick={onClose}
             aria-label="Close modal"
             title="Close (Esc)"
-            className="p-1.5 rounded-lg text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
+            className="p-1.5 rounded-md k-btn-ghost"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {error && (
-          <div className="mb-3 p-2.5 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-400">
+          <div className="mb-3 px-3 py-2 rounded-md bg-red-500/10 border border-red-500/25 text-xs text-red-400">
             {error}
           </div>
         )}
@@ -113,20 +111,20 @@ export const SupportLinkModal: React.FC<SupportLinkModalProps> = ({
                 type="text"
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
-                placeholder="e.g. Mom's Laptop Help"
+                placeholder="e.g. Laptop Support"
                 autoFocus
-                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-sm text-[var(--k-text)] placeholder:text-[var(--k-text-subtle)] focus:outline-none focus:border-[var(--k-text-muted)]"
+                className="w-full px-3 py-2 rounded-md k-input text-sm"
               />
             </div>
 
             <div>
               <label className="block text-xs font-medium text-[var(--k-text-muted)] mb-1">
-                Link Expiration
+                Expiration
               </label>
               <select
                 value={expiresMins}
                 onChange={(e) => setExpiresMins(Number(e.target.value))}
-                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-sm text-[var(--k-text)] focus:outline-none focus:border-[var(--k-text-muted)]"
+                className="w-full px-3 py-2 rounded-md k-input text-sm"
               >
                 <option value={15}>15 minutes</option>
                 <option value={60}>1 hour (Recommended)</option>
@@ -135,19 +133,19 @@ export const SupportLinkModal: React.FC<SupportLinkModalProps> = ({
               </select>
             </div>
 
-            <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] cursor-pointer">
+            <label className="flex items-start gap-2.5 pt-1 cursor-pointer">
               <input
                 type="checkbox"
                 checked={allowPermanent}
                 onChange={(e) => setAllowPermanent(e.target.checked)}
-                className="mt-0.5 accent-emerald-500"
+                className="mt-0.5 accent-[var(--k-accent)]"
               />
               <div className="text-xs leading-snug">
                 <span className="font-medium text-[var(--k-text)] block">
-                  Allow Optional Permanent Access
+                  Allow optional permanent enrollment
                 </span>
                 <span className="text-[var(--k-text-muted)] text-[11px]">
-                  Off by default (one-time access only). Enable if you may want to enroll their PC for unattended help.
+                  Off by default (one-time access only).
                 </span>
               </div>
             </label>
@@ -155,16 +153,16 @@ export const SupportLinkModal: React.FC<SupportLinkModalProps> = ({
             <button
               type="submit"
               disabled={loading}
-              className="w-full py-2.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-sm transition"
+              className="w-full py-2.5 rounded-md k-btn-primary font-medium text-sm"
             >
-              {loading ? 'Generating...' : 'Generate Private Invite Link'}
+              {loading ? 'Generating…' : 'Generate Invite Link'}
             </button>
           </form>
         ) : (
           <div className="space-y-4">
-            <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/20 flex items-center gap-2 text-xs text-emerald-500">
+            <div className="flex items-center gap-2 text-xs text-emerald-400">
               <Shield className="w-4 h-4 shrink-0" />
-              <span>Private E2EE invite ready to share.</span>
+              <span>Encrypted invite link ready to share.</span>
             </div>
 
             <div className="flex items-center gap-2">
@@ -172,11 +170,11 @@ export const SupportLinkModal: React.FC<SupportLinkModalProps> = ({
                 type="text"
                 readOnly
                 value={shareUrl}
-                className="flex-1 px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-xs text-[var(--k-text)]"
+                className="flex-1 px-3 py-2 rounded-md k-input font-mono text-xs"
               />
               <button
                 onClick={handleCopy}
-                className="px-3 py-2 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs flex items-center gap-1.5 shrink-0"
+                className="px-3 py-2 rounded-md k-btn-primary font-medium text-xs flex items-center gap-1.5 shrink-0"
               >
                 {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                 {copied ? 'Copied' : 'Copy'}
@@ -184,12 +182,12 @@ export const SupportLinkModal: React.FC<SupportLinkModalProps> = ({
             </div>
 
             <p className="text-xs text-[var(--k-text-muted)] leading-relaxed">
-              Once they run the downloaded helper, their machine appears live in your <strong>Devices</strong> tab. In One-Time mode, they read you their 6-digit pairing code.
+              Once they open the helper, their machine appears live under <strong>Devices</strong>. In one-time mode, ask them for their 6-digit code.
             </p>
 
             <button
               onClick={onClose}
-              className="w-full py-2 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] text-[var(--k-text)] text-xs font-medium"
+              className="w-full py-2 rounded-md k-btn-secondary text-xs font-medium"
             >
               Done
             </button>

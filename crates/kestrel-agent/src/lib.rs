@@ -182,6 +182,19 @@ pub fn current_os() -> DeviceOs {
     }
 }
 
+fn write_public_device_id_hint(identity_file: &std::path::Path, device_id: &str) {
+    let Some(parent) = identity_file.parent() else {
+        return;
+    };
+    let hint_path = parent.join("device-id.txt");
+    let _ = std::fs::write(&hint_path, format!("{}\n", device_id));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&hint_path, std::fs::Permissions::from_mode(0o644));
+    }
+}
+
 pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Result<DeviceIdentity> {
     if ephemeral {
         return Ok(DeviceIdentity::generate());
@@ -200,6 +213,7 @@ pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Resul
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(sec) = v.get("secret_b64").and_then(|s| s.as_str()) {
                 if let Ok(id) = DeviceIdentity::from_secret_b64(sec) {
+                    write_public_device_id_hint(&file_path, &id.device_id());
                     return Ok(id);
                 }
             }
@@ -257,6 +271,7 @@ pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Resul
             }
         }
     }
+    write_public_device_id_hint(&file_path, &id.device_id());
     Ok(id)
 }
 

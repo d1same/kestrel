@@ -599,81 +599,89 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
     (scriptRunning ? 1 : 0);
 
   return (
-    <div className="space-y-4">
-      {/* Top Header + Sub-Tab Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-base font-semibold">Patches &amp; RMM</h1>
+    <div className="space-y-5">
+      {/* Header + Flush Underline Sub-Tabs */}
+      <div className="border-b border-[var(--k-border)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-[17px] font-semibold tracking-tight">Patches &amp; RMM</h1>
             {anyBusyCount > 0 && (
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-400 border border-sky-500/30 text-[11px] font-medium">
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[var(--k-accent-soft)] text-[var(--k-accent)] text-[11px] font-medium">
                 <Loader2 className="w-3 h-3 animate-spin" />
-                {anyBusyCount} active task{anyBusyCount > 1 ? 's' : ''} (safe to switch tabs)
+                {anyBusyCount} running (persists in background)
               </span>
             )}
           </div>
-          <p className="text-xs text-[var(--k-text-muted)]">
-            Keep Windows, macOS &amp; Linux computers updated, restart stuck services, and run fleet scripts — tasks keep running even when you switch tabs.
-          </p>
+          {subTab === 'patches' && (
+            <button
+              onClick={handleScanAllOnline}
+              disabled={onlinePermanent.length === 0 || Object.values(scanningIds).some(Boolean)}
+              className="px-3.5 py-1.5 rounded-md k-btn-primary disabled:opacity-50 text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${Object.values(scanningIds).some(Boolean) ? 'animate-spin' : ''}`}
+              />
+              {Object.values(scanningIds).some(Boolean)
+                ? 'Scanning Fleet…'
+                : `Scan All Online (${onlinePermanent.length})`}
+            </button>
+          )}
         </div>
-        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)]">
+
+        <div className="flex items-center gap-5 -mb-px overflow-x-auto">
           {(
             [
               ['patches', 'Updates & Patches', PackageCheck, totalPendingPatches > 0 ? totalPendingPatches : null],
               ['services', 'Services', Cog, null],
               ['scripts', 'Scripts & Commands', FileCode2, null],
             ] as const
-          ).map(([id, label, Icon, badge]) => (
-            <button
-              key={id}
-              onClick={() => setSubTab(id)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
-                subTab === id
-                  ? 'bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)]'
-                  : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              {label}
-              {badge !== null && (
-                <span
-                  className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full ${
-                    subTab === id
-                      ? 'bg-black/20 text-current'
-                      : 'bg-amber-500/20 text-amber-400'
-                  }`}
-                >
-                  {badge}
-                </span>
-              )}
-            </button>
-          ))}
+          ).map(([id, label, Icon, badge]) => {
+            const active = subTab === id;
+            return (
+              <button
+                key={id}
+                onClick={() => setSubTab(id)}
+                className={`pb-2.5 text-[13px] font-medium inline-flex items-center gap-1.5 border-b-2 whitespace-nowrap transition-colors ${
+                  active
+                    ? 'border-[var(--k-accent)] text-[var(--k-text)]'
+                    : 'border-transparent text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
+                }`}
+              >
+                <Icon className={`w-3.5 h-3.5 ${active ? 'text-[var(--k-accent)]' : 'text-[var(--k-text-subtle)]'}`} />
+                {label}
+                {badge !== null && (
+                  <span className="text-[11px] font-mono text-amber-400 tabular-nums">
+                    {badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       </div>
 
       {/* ---------------- UPDATES & PATCHES ---------------- */}
       {subTab === 'patches' && (
         <div className="space-y-4">
-          {/* 4 Clickable Fleet Health KPI Cards */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {/* Unified Horizontal Metric Strip (replaces 4 oversized empty KPI boxes) */}
+          <div className="rounded-lg k-panel grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[var(--k-border-subtle)] overflow-hidden">
             <button
               type="button"
               onClick={() => setPatchCardFilter('all')}
-              className={`text-left p-3.5 rounded-xl bg-[var(--k-surface)] border transition ${
+              className={`text-left px-4 py-3 transition-colors ${
                 patchCardFilter === 'all'
-                  ? 'border-[var(--k-text-muted)] ring-1 ring-[var(--k-text-muted)]/30'
-                  : 'border-[var(--k-border)] hover:border-[var(--k-text-subtle)]'
+                  ? 'bg-[var(--k-surface-2)]/70'
+                  : 'hover:bg-[var(--k-surface-2)]/40'
               }`}
             >
               <div className="text-[11px] text-[var(--k-text-muted)] flex items-center justify-between">
-                <span>Computers Online</span>
-                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                <span>Online</span>
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
               </div>
-              <div className="text-xl font-semibold font-mono mt-1 tabular-nums">
+              <div className="text-lg font-semibold font-mono mt-0.5 tabular-nums">
                 {onlinePermanent.length}
-                <span className="text-xs font-normal text-[var(--k-text-muted)]">
-                  {' '}
-                  / {permanentDevices.length}
+                <span className="text-xs font-normal text-[var(--k-text-subtle)]">
+                  {' '}/ {permanentDevices.length}
                 </span>
               </div>
             </button>
@@ -683,23 +691,23 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
               onClick={() =>
                 setPatchCardFilter((f) => (f === 'pending' ? 'all' : 'pending'))
               }
-              className={`text-left p-3.5 rounded-xl bg-[var(--k-surface)] border transition ${
+              className={`text-left px-4 py-3 transition-colors ${
                 patchCardFilter === 'pending'
-                  ? 'border-amber-500/60 ring-1 ring-amber-500/30'
-                  : 'border-[var(--k-border)] hover:border-amber-500/40'
+                  ? 'bg-amber-500/8'
+                  : 'hover:bg-[var(--k-surface-2)]/40'
               }`}
             >
               <div className="text-[11px] text-[var(--k-text-muted)] flex items-center justify-between">
                 <span>Pending Updates</span>
                 {totalSecurityPatches > 0 && (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-500/15 text-red-400 font-medium">
+                  <span className="text-[10px] font-medium text-red-400">
                     {totalSecurityPatches} security
                   </span>
                 )}
               </div>
               <div
-                className={`text-xl font-semibold font-mono mt-1 tabular-nums ${
-                  totalPendingPatches > 0 ? 'text-amber-400' : 'text-emerald-400'
+                className={`text-lg font-semibold font-mono mt-0.5 tabular-nums ${
+                  totalPendingPatches > 0 ? 'text-amber-400' : 'text-[var(--k-text)]'
                 }`}
               >
                 {totalPendingPatches}
@@ -711,14 +719,14 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
               onClick={() =>
                 setPatchCardFilter((f) => (f === 'up_to_date' ? 'all' : 'up_to_date'))
               }
-              className={`text-left p-3.5 rounded-xl bg-[var(--k-surface)] border transition ${
+              className={`text-left px-4 py-3 transition-colors ${
                 patchCardFilter === 'up_to_date'
-                  ? 'border-emerald-500/60 ring-1 ring-emerald-500/30'
-                  : 'border-[var(--k-border)] hover:border-emerald-500/40'
+                  ? 'bg-emerald-500/8'
+                  : 'hover:bg-[var(--k-surface-2)]/40'
               }`}
             >
               <div className="text-[11px] text-[var(--k-text-muted)]">Up to Date</div>
-              <div className="text-xl font-semibold font-mono mt-1 text-emerald-400 tabular-nums">
+              <div className="text-lg font-semibold font-mono mt-0.5 text-emerald-400 tabular-nums">
                 {upToDateCount}
               </div>
             </button>
@@ -728,10 +736,10 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
               onClick={() =>
                 setPatchCardFilter((f) => (f === 'reboot' ? 'all' : 'reboot'))
               }
-              className={`text-left p-3.5 rounded-xl bg-[var(--k-surface)] border transition ${
+              className={`text-left px-4 py-3 transition-colors ${
                 patchCardFilter === 'reboot'
-                  ? 'border-amber-500/60 ring-1 ring-amber-500/30'
-                  : 'border-[var(--k-border)] hover:border-amber-500/40'
+                  ? 'bg-amber-500/8'
+                  : 'hover:bg-[var(--k-surface-2)]/40'
               }`}
             >
               <div className="text-[11px] text-[var(--k-text-muted)] flex items-center justify-between">
@@ -739,7 +747,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                 {rebootNeededCount > 0 && <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />}
               </div>
               <div
-                className={`text-xl font-semibold font-mono mt-1 tabular-nums ${
+                className={`text-lg font-semibold font-mono mt-0.5 tabular-nums ${
                   rebootNeededCount > 0 ? 'text-amber-400' : 'text-[var(--k-text-muted)]'
                 }`}
               >
@@ -748,47 +756,11 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
             </button>
           </div>
 
-          {/* Search & Scan All Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex items-center gap-2 flex-1 min-w-[220px] max-w-md">
-              <div className="relative flex-1">
-                <Search className="w-3.5 h-3.5 text-[var(--k-text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  value={patchDeviceSearch}
-                  onChange={(e) => setPatchDeviceSearch(e.target.value)}
-                  placeholder="Filter computers by name, group, or OS…"
-                  className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[var(--k-surface)] border border-[var(--k-border)] text-xs"
-                />
-              </div>
-              {patchCardFilter !== 'all' && (
-                <button
-                  onClick={() => setPatchCardFilter('all')}
-                  className="px-2.5 py-1.5 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[11px] text-[var(--k-text-muted)] hover:text-[var(--k-text)] whitespace-nowrap"
-                >
-                  Clear filter
-                </button>
-              )}
-            </div>
-
-            <button
-              onClick={handleScanAllOnline}
-              disabled={onlinePermanent.length === 0 || Object.values(scanningIds).some(Boolean)}
-              className="px-3.5 py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-50 text-[var(--k-accent-fg)] text-xs font-medium inline-flex items-center gap-1.5"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${Object.values(scanningIds).some(Boolean) ? 'animate-spin' : ''}`}
-              />
-              {Object.values(scanningIds).some(Boolean)
-                ? 'Scanning Fleet…'
-                : `Scan All Online (${onlinePermanent.length})`}
-            </button>
-          </div>
-
-          {/* Last Patch Install Log Card */}
+          {/* Last Patch Install Log */}
           {lastInstallOutput && (
-            <div className="p-3.5 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-xs font-semibold flex items-center gap-1.5">
+            <div className="rounded-lg k-panel overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-[var(--k-border-subtle)] flex items-center justify-between gap-2">
+                <div className="text-xs font-medium flex items-center gap-2">
                   <Terminal className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   <span>
                     {lastInstallOutput.deviceName} — {lastInstallOutput.result.summary}
@@ -800,7 +772,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                       onClick={() =>
                         void copyWithBadge('patch_out', lastInstallOutput.result.output)
                       }
-                      className="px-2 py-1 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[11px] inline-flex items-center gap-1"
+                      className="px-2 py-1 rounded k-btn-ghost text-[11px] inline-flex items-center gap-1"
                     >
                       {copiedId === 'patch_out' ? (
                         <Check className="w-3 h-3 text-emerald-400" />
@@ -819,18 +791,39 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                 </div>
               </div>
               {lastInstallOutput.result.output && (
-                <pre className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-[11px] font-mono max-h-48 overflow-auto whitespace-pre-wrap">
+                <pre className="p-3 bg-[var(--k-bg)] text-[11px] font-mono max-h-48 overflow-auto whitespace-pre-wrap">
                   {lastInstallOutput.result.output}
                 </pre>
               )}
             </div>
           )}
 
-          {/* Computer Patch List */}
-          <div className="rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] overflow-hidden">
+          {/* Unified Computer Patch Table */}
+          <div className="rounded-lg k-panel overflow-hidden">
+            {/* Attached Filter Toolbar */}
+            <div className="px-4 py-2.5 bg-[var(--k-rail)]/60 border-b border-[var(--k-border)] flex flex-wrap items-center justify-between gap-2">
+              <div className="relative flex-1 min-w-[200px] max-w-sm">
+                <Search className="w-3.5 h-3.5 text-[var(--k-text-subtle)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  value={patchDeviceSearch}
+                  onChange={(e) => setPatchDeviceSearch(e.target.value)}
+                  placeholder="Filter computers by name, group, or OS…"
+                  className="w-full pl-8 pr-3 py-1 rounded-md k-input text-xs"
+                />
+              </div>
+              {patchCardFilter !== 'all' && (
+                <button
+                  onClick={() => setPatchCardFilter('all')}
+                  className="text-xs text-[var(--k-accent)] hover:underline"
+                >
+                  Show all computers
+                </button>
+              )}
+            </div>
+
             {visiblePatchDevices.length === 0 ? (
-              <div className="p-8 text-center text-xs text-[var(--k-text-muted)] space-y-2">
-                <PackageCheck className="w-7 h-7 mx-auto opacity-50" />
+              <div className="p-10 text-center text-xs text-[var(--k-text-muted)] space-y-2">
+                <PackageCheck className="w-6 h-6 mx-auto opacity-40" />
                 <div>
                   {permanentDevices.length === 0
                     ? 'No enrolled Host Agents yet. Install Kestrel Host Agent to manage updates here.'
@@ -838,7 +831,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="divide-y divide-[var(--k-border)]">
+              <div className="divide-y divide-[var(--k-border-subtle)]">
                 {visiblePatchDevices.map((dev) => {
                   const cache = patchCaches[dev.device_id];
                   const isScanning = Boolean(scanningIds[dev.device_id]);
@@ -858,43 +851,43 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                   const hasKnownZeroUpdates = Boolean(cache && cache.pending_count === 0);
 
                   return (
-                    <div key={dev.device_id} className="p-3.5 space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div key={dev.device_id}>
+                      <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-[var(--k-surface-2)]/35 transition-colors">
                         <div
                           onClick={() => setExpandedPatchDev(isOpen ? null : dev.device_id)}
-                          className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer select-none group"
+                          className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer select-none"
                         >
-                          <span className="p-1 rounded text-[var(--k-text-muted)] group-hover:bg-[var(--k-surface-2)]">
+                          <span className="text-[var(--k-text-subtle)]">
                             {isOpen ? (
                               <ChevronDown className="w-4 h-4" />
                             ) : (
                               <ChevronRight className="w-4 h-4" />
                             )}
                           </span>
-                          <div className="w-8 h-8 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex items-center justify-center relative shrink-0">
-                            <OsIcon os={dev.os} className="w-4 h-4 text-[var(--k-text-muted)]" />
+                          <div className="relative w-7 h-7 rounded-md bg-[var(--k-surface-2)] flex items-center justify-center shrink-0 text-[var(--k-text-muted)]">
+                            <OsIcon os={dev.os} className="w-3.5 h-3.5" />
                             <span
                               className={`w-2 h-2 rounded-full absolute -top-0.5 -right-0.5 ring-2 ring-[var(--k-surface)] ${
-                                dev.online ? 'bg-emerald-500' : 'bg-zinc-600'
+                                dev.online ? 'bg-emerald-500' : 'bg-[var(--k-text-subtle)]'
                               }`}
                             />
                           </div>
                           <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-sm font-semibold truncate">{dev.name}</span>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[13px] font-semibold truncate">{dev.name}</span>
                               {dev.group && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/20">
-                                  {dev.group}
+                                <span className="text-[11px] text-[var(--k-text-muted)]">
+                                  / {dev.group}
                                 </span>
                               )}
                               {isScanning && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 inline-flex items-center gap-1">
-                                  <Loader2 className="w-2.5 h-2.5 animate-spin" /> Scanning…
+                                <span className="text-[11px] text-[var(--k-accent)] inline-flex items-center gap-1 font-medium">
+                                  <Loader2 className="w-3 h-3 animate-spin" /> Scanning…
                                 </span>
                               )}
                               {isInstalling && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 inline-flex items-center gap-1">
-                                  <Loader2 className="w-2.5 h-2.5 animate-spin" /> Installing…
+                                <span className="text-[11px] text-emerald-400 inline-flex items-center gap-1 font-medium">
+                                  <Loader2 className="w-3 h-3 animate-spin" /> Installing…
                                 </span>
                               )}
                             </div>
@@ -903,30 +896,28 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                               title={cache ? new Date(cache.checked_at).toLocaleString() : undefined}
                             >
                               {cache
-                                ? `${cache.report?.package_manager || 'Packages'} • Checked ${formatRelativeTime(cache.checked_at)}`
+                                ? `${cache.report?.package_manager || 'Packages'} · Checked ${formatRelativeTime(cache.checked_at)}`
                                 : dev.online
-                                ? 'Not scanned yet — click Scan to check for updates'
+                                ? 'Not scanned yet'
                                 : 'Offline'}
                             </div>
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
                           {cache ? (
                             cache.pending_count === 0 ? (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-[11px] font-medium">
+                              <span className="inline-flex items-center gap-1 text-emerald-400 text-xs font-medium mr-1">
                                 <CheckCircle2 className="w-3.5 h-3.5" /> Up to date
                               </span>
                             ) : (
                               <button
                                 onClick={() => setExpandedPatchDev(isOpen ? null : dev.device_id)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[11px] font-medium"
+                                className="text-amber-400 hover:underline text-xs font-medium tabular-nums mr-1"
                               >
                                 {cache.pending_count} update{cache.pending_count === 1 ? '' : 's'}
                                 {cache.security_count > 0 && (
-                                  <span className="text-red-400 font-semibold">
-                                    • {cache.security_count} security
-                                  </span>
+                                  <span className="text-red-400"> · {cache.security_count} security</span>
                                 )}
                               </button>
                             )
@@ -935,7 +926,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                           {cache?.reboot_required && dev.online && (
                             <button
                               onClick={() => onRebootDevice(dev)}
-                              className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[11px] font-medium inline-flex items-center gap-1"
+                              className="px-2.5 py-1 rounded-md bg-amber-500/12 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 text-xs font-medium inline-flex items-center gap-1"
                             >
                               <RotateCw className="w-3 h-3" /> Reboot Now
                             </button>
@@ -944,7 +935,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                           <button
                             onClick={() => handleScanDevice(dev)}
                             disabled={!dev.online || isScanning}
-                            className="px-2.5 py-1 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] disabled:opacity-40 border border-[var(--k-border)] text-[11px] font-medium inline-flex items-center gap-1"
+                            className="px-2.5 py-1 rounded-md k-btn-secondary disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1"
                           >
                             <RefreshCw className={`w-3 h-3 ${isScanning ? 'animate-spin' : ''}`} />
                             Scan
@@ -954,7 +945,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                             <button
                               onClick={() => handleInstallPatches(dev, [], true)}
                               disabled={!dev.online || isInstalling}
-                              className="px-2.5 py-1 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] disabled:opacity-40 text-[var(--k-accent-fg)] text-[11px] font-medium inline-flex items-center gap-1"
+                              className="px-2.5 py-1 rounded-md k-btn-primary disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1"
                             >
                               <Download className="w-3 h-3" />
                               {isInstalling ? 'Installing…' : 'Install All'}
@@ -963,43 +954,41 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                         </div>
                       </div>
 
+                      {/* Seamless Flat Drawer (zero nested card-inside-card!) */}
                       {isOpen && (
-                        <div className="pl-2 md:pl-10 space-y-2.5 pt-1 border-t border-[var(--k-border)]/60">
-                          {/* Per-Computer Quick Shortcuts */}
+                        <div className="bg-[var(--k-rail)]/55 border-t border-[var(--k-border-subtle)] px-4 md:pl-12 py-3 space-y-3">
                           {dev.online && (
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                                <button
-                                  onClick={() => onConnectDevice(dev)}
-                                  className="px-2.5 py-1 rounded-md bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] inline-flex items-center gap-1"
-                                >
-                                  <MonitorPlay className="w-3 h-3" /> Remote Desktop
-                                </button>
-                                <button
-                                  onClick={() => {
-                                    setSvcDeviceId(dev.device_id);
-                                    setSubTab('services');
-                                  }}
-                                  className="px-2.5 py-1 rounded-md bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] inline-flex items-center gap-1"
-                                >
-                                  <Cog className="w-3 h-3" /> Services
-                                </button>
-                                <button
-                                  onClick={() => {
-                                    setScriptTarget(dev.device_id);
-                                    setSubTab('scripts');
-                                  }}
-                                  className="px-2.5 py-1 rounded-md bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] inline-flex items-center gap-1"
-                                >
-                                  <Terminal className="w-3 h-3" /> Run Script
-                                </button>
-                                <button
-                                  onClick={() => onRebootDevice(dev)}
-                                  className="px-2.5 py-1 rounded-md bg-[var(--k-bg)] hover:bg-amber-500/10 hover:text-amber-300 border border-[var(--k-border)] inline-flex items-center gap-1"
-                                >
-                                  <RotateCw className="w-3 h-3" /> Reboot
-                                </button>
-                              </div>
+                            <div className="flex flex-wrap items-center gap-1 text-xs">
+                              <button
+                                onClick={() => onConnectDevice(dev)}
+                                className="px-2 py-1 rounded k-btn-ghost inline-flex items-center gap-1.5"
+                              >
+                                <MonitorPlay className="w-3.5 h-3.5" /> Remote Desktop
+                              </button>
+                              <button
+                                onClick={() => {
+                                  setSvcDeviceId(dev.device_id);
+                                  setSubTab('services');
+                                }}
+                                className="px-2 py-1 rounded k-btn-ghost inline-flex items-center gap-1.5"
+                              >
+                                <Cog className="w-3.5 h-3.5" /> Services
+                              </button>
+                              <button
+                                onClick={() => {
+                                  setScriptTarget(dev.device_id);
+                                  setSubTab('scripts');
+                                }}
+                                className="px-2 py-1 rounded k-btn-ghost inline-flex items-center gap-1.5"
+                              >
+                                <Terminal className="w-3.5 h-3.5" /> Run Script
+                              </button>
+                              <button
+                                onClick={() => onRebootDevice(dev)}
+                                className="px-2 py-1 rounded text-[var(--k-text-muted)] hover:text-amber-400 hover:bg-amber-500/10 inline-flex items-center gap-1.5 transition-colors"
+                              >
+                                <RotateCw className="w-3.5 h-3.5" /> Reboot
+                              </button>
                             </div>
                           )}
 
@@ -1010,16 +999,15 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                           )}
 
                           {updates.length === 0 ? (
-                            <div className="text-xs text-[var(--k-text-muted)] py-1.5">
+                            <div className="text-xs text-[var(--k-text-muted)] py-1">
                               {cache
                                 ? 'No pending updates found on this computer.'
                                 : 'Click Scan above to check for Windows, macOS, or Linux updates.'}
                             </div>
                           ) : (
-                            <>
-                              {/* Package Toolbar: Search + Select All / Security Only / Install Selected */}
+                            <div className="space-y-2.5">
                               <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex flex-wrap items-center gap-1.5 flex-1 min-w-[200px]">
+                                <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[200px]">
                                   <input
                                     value={pkgFilterByDev[dev.device_id] || ''}
                                     onChange={(e) =>
@@ -1029,7 +1017,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                                       }))
                                     }
                                     placeholder={`Search ${updates.length} updates…`}
-                                    className="px-2.5 py-1 rounded-md bg-[var(--k-bg)] border border-[var(--k-border)] text-xs w-48"
+                                    className="px-2.5 py-1 rounded-md k-input text-xs w-52"
                                   />
                                   <button
                                     onClick={() =>
@@ -1038,7 +1026,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                                         [dev.device_id]: filteredUpdates.map((u) => u.id),
                                       }))
                                     }
-                                    className="px-2 py-1 rounded-md bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[11px]"
+                                    className="px-2 py-1 rounded-md k-btn-secondary text-[11px] font-medium"
                                   >
                                     Select All
                                   </button>
@@ -1052,7 +1040,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                                             .map((u) => u.id),
                                         }))
                                       }
-                                      className="px-2 py-1 rounded-md bg-red-500/10 text-red-400 border border-red-500/25 text-[11px]"
+                                      className="px-2 py-1 rounded-md bg-red-500/10 text-red-400 border border-red-500/25 text-[11px] font-medium"
                                     >
                                       Security Only
                                     </button>
@@ -1062,7 +1050,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                                       onClick={() =>
                                         setSelectedPkgs((p) => ({ ...p, [dev.device_id]: [] }))
                                       }
-                                      className="px-2 py-1 text-[11px] text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+                                      className="text-[11px] text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
                                     >
                                       Clear ({chosen.length})
                                     </button>
@@ -1072,7 +1060,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                                   <button
                                     onClick={() => handleInstallPatches(dev, chosen, false)}
                                     disabled={!dev.online || isInstalling}
-                                    className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                                    className="px-3 py-1 rounded-md k-btn-primary disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5"
                                   >
                                     <Download className="w-3.5 h-3.5" />
                                     Install Selected ({chosen.length})
@@ -1080,13 +1068,13 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                                 )}
                               </div>
 
-                              <div className="max-h-60 overflow-y-auto rounded-lg border border-[var(--k-border)] bg-[var(--k-bg)] divide-y divide-[var(--k-border)]">
+                              <div className="max-h-64 overflow-y-auto border-t border-[var(--k-border-subtle)] divide-y divide-[var(--k-border-subtle)]">
                                 {filteredUpdates.map((u) => {
                                   const checked = chosen.includes(u.id);
                                   return (
                                     <label
                                       key={`${u.source}:${u.id}`}
-                                      className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-[var(--k-surface)] cursor-pointer"
+                                      className="flex items-center justify-between gap-3 py-2 px-1 text-xs hover:bg-[var(--k-surface-2)]/40 cursor-pointer transition-colors"
                                     >
                                       <div className="flex items-center gap-2.5 min-w-0">
                                         <input
@@ -1103,22 +1091,23 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                                               };
                                             });
                                           }}
+                                          className="accent-[var(--k-accent)] shrink-0"
                                         />
                                         <div className="min-w-0">
                                           <div className="font-medium truncate">
                                             {u.name}
                                             {u.is_security && (
-                                              <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-red-500/15 text-red-400 border border-red-500/30">
+                                              <span className="ml-2 text-[10px] font-semibold text-red-400">
                                                 Security
                                               </span>
                                             )}
                                           </div>
-                                          <div className="text-[10px] font-mono text-[var(--k-text-muted)] truncate">
-                                            {u.id} • {u.source}
+                                          <div className="text-[11px] font-mono text-[var(--k-text-subtle)] truncate">
+                                            {u.id} · {u.source}
                                           </div>
                                         </div>
                                       </div>
-                                      <div className="text-[11px] font-mono text-[var(--k-text-muted)] shrink-0">
+                                      <div className="text-[11px] font-mono text-[var(--k-text-muted)] shrink-0 tabular-nums">
                                         {u.current_version} →{' '}
                                         <span className="text-emerald-400">{u.available_version}</span>
                                       </div>
@@ -1126,7 +1115,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                                   );
                                 })}
                               </div>
-                            </>
+                            </div>
                           )}
                         </div>
                       )}
@@ -1142,17 +1131,16 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
       {/* ---------------- SERVICES MANAGER ---------------- */}
       {subTab === 'services' && (
         <div className="space-y-3">
-          {/* Quick Computer Pill Switcher */}
           {onlinePermanent.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
               {onlinePermanent.map((d) => (
                 <button
                   key={d.device_id}
                   onClick={() => setSvcDeviceId(d.device_id)}
-                  className={`px-3 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition ${
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition ${
                     svcDeviceId === d.device_id
-                      ? 'bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] border-transparent'
-                      : 'bg-[var(--k-surface)] border-[var(--k-border)] text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
+                      ? 'bg-[var(--k-surface-2)] text-[var(--k-text)] border border-[var(--k-border-strong)]'
+                      : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface)] border border-transparent'
                   }`}
                 >
                   <OsIcon os={d.os} className="w-3.5 h-3.5" />
@@ -1162,63 +1150,63 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
             </div>
           )}
 
-          {/* Search + Status Filter Pills */}
-          <div className="flex flex-wrap items-center gap-2.5 p-3 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)]">
-            <div className="relative flex-1 min-w-[200px]">
-              <Search className="w-3.5 h-3.5 text-[var(--k-text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                value={svcFilter}
-                onChange={(e) => setSvcFilter(e.target.value)}
-                placeholder="Search services (e.g. Spooler, Docker, Audio, SSH)…"
-                className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
-              />
+          {/* Single Unified Services Surface (Header + List) */}
+          <div className="rounded-lg k-panel overflow-hidden">
+            <div className="px-4 py-2.5 bg-[var(--k-rail)]/60 border-b border-[var(--k-border)] flex flex-wrap items-center gap-2.5">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="w-3.5 h-3.5 text-[var(--k-text-subtle)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  value={svcFilter}
+                  onChange={(e) => setSvcFilter(e.target.value)}
+                  placeholder="Search services (e.g. Spooler, Docker, Audio, SSH)…"
+                  className="w-full pl-8 pr-3 py-1 rounded-md k-input text-xs"
+                />
+              </div>
+
+              <div className="inline-flex items-center gap-0.5 text-xs">
+                {(
+                  [
+                    ['all', `All (${services.length})`],
+                    ['running', `Running (${runningServicesCount})`],
+                    ['stopped', `Stopped (${stoppedServicesCount})`],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    onClick={() => setSvcStatusFilter(id)}
+                    className={`px-2.5 py-1 rounded-md transition-colors ${
+                      svcStatusFilter === id
+                        ? 'bg-[var(--k-surface-2)] text-[var(--k-text)] font-medium'
+                        : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                onClick={() => void loadServicesFor(svcDeviceId)}
+                disabled={!svcDeviceId || svcLoading}
+                className="px-2.5 py-1 rounded-md k-btn-secondary text-xs font-medium inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${svcLoading ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
             </div>
 
-            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs">
-              {(
-                [
-                  ['all', `All (${services.length})`],
-                  ['running', `Running (${runningServicesCount})`],
-                  ['stopped', `Stopped (${stoppedServicesCount})`],
-                ] as const
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  onClick={() => setSvcStatusFilter(id)}
-                  className={`px-2.5 py-1 rounded-md transition ${
-                    svcStatusFilter === id
-                      ? 'bg-[var(--k-surface-2)] text-[var(--k-text)] font-medium'
-                      : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            <button
-              onClick={() => void loadServicesFor(svcDeviceId)}
-              disabled={!svcDeviceId || svcLoading}
-              className="px-3 py-1.5 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-xs font-medium inline-flex items-center gap-1.5"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${svcLoading ? 'animate-spin' : ''}`} />
-              Refresh
-            </button>
-          </div>
-
-          <div className="rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] overflow-hidden">
             {svcLoading ? (
-              <div className="p-8 text-center text-xs text-[var(--k-text-muted)] inline-flex items-center justify-center gap-2 w-full">
+              <div className="p-10 text-center text-xs text-[var(--k-text-muted)] inline-flex items-center justify-center gap-2 w-full">
                 <Loader2 className="w-4 h-4 animate-spin" /> Loading services…
               </div>
             ) : filteredServices.length === 0 ? (
-              <div className="p-8 text-center text-xs text-[var(--k-text-muted)]">
+              <div className="p-10 text-center text-xs text-[var(--k-text-muted)]">
                 {onlinePermanent.length === 0
                   ? 'No online computers available.'
                   : 'No services match your filter.'}
               </div>
             ) : (
-              <div className="max-h-[540px] overflow-y-auto divide-y divide-[var(--k-border)]">
+              <div className="max-h-[540px] overflow-y-auto divide-y divide-[var(--k-border-subtle)]">
                 {filteredServices.map((svc) => {
                   const isRunning = svc.status.toLowerCase().startsWith('running');
                   const busy = svcBusyName === svc.name;
@@ -1226,28 +1214,31 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                   return (
                     <div
                       key={svc.name}
-                      className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-[var(--k-surface-2)]/50"
+                      className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-[var(--k-surface-2)]/35 transition-colors"
                     >
                       <div className="min-w-0 flex-1">
                         <div className="font-medium truncate">{svc.display_name || svc.name}</div>
-                        <div className="text-[11px] font-mono text-[var(--k-text-muted)] truncate">
-                          {svc.name} • {svc.start_type}
+                        <div className="text-[11px] font-mono text-[var(--k-text-subtle)] truncate">
+                          {svc.name} · {svc.start_type}
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-2 shrink-0">
                         <span
-                          className={`px-2 py-0.5 rounded-md text-[10px] font-medium border ${
-                            isRunning
-                              ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-                              : 'bg-[var(--k-surface-2)] text-[var(--k-text-muted)] border-[var(--k-border)]'
+                          className={`inline-flex items-center gap-1.5 text-[11px] font-medium mr-1 ${
+                            isRunning ? 'text-emerald-400' : 'text-[var(--k-text-subtle)]'
                           }`}
                         >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              isRunning ? 'bg-emerald-500' : 'bg-[var(--k-text-subtle)]'
+                            }`}
+                          />
                           {svc.status}
                         </span>
                         {protectedSvc ? (
                           <span
                             title="Protected to prevent remote lockout"
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-sky-500/10 text-sky-400 border border-sky-500/20 text-[10px] font-medium"
+                            className="inline-flex items-center gap-1 text-[11px] text-[var(--k-text-muted)] font-medium px-2 py-1"
                           >
                             <Shield className="w-3 h-3" /> Protected
                           </span>
@@ -1255,16 +1246,16 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                           <button
                             onClick={() => handleServiceAction(svc, 'start')}
                             disabled={busy}
-                            className="px-2.5 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/25 disabled:opacity-40 text-[11px] font-medium inline-flex items-center gap-1"
+                            className="px-2.5 py-1 rounded-md k-btn-secondary disabled:opacity-40 text-[11px] font-medium inline-flex items-center gap-1"
                           >
-                            <Play className="w-3 h-3" /> Start
+                            <Play className="w-3 h-3 text-emerald-400" /> Start
                           </button>
                         ) : (
                           <>
                             <button
                               onClick={() => handleServiceAction(svc, 'restart')}
                               disabled={busy}
-                              className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] disabled:opacity-40 text-[11px] font-medium inline-flex items-center gap-1"
+                              className="px-2.5 py-1 rounded-md k-btn-secondary disabled:opacity-40 text-[11px] font-medium inline-flex items-center gap-1"
                             >
                               <RotateCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} />
                               Restart
@@ -1272,7 +1263,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                             <button
                               onClick={() => handleServiceAction(svc, 'stop')}
                               disabled={busy}
-                              className="px-2.5 py-1 rounded-md bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/25 disabled:opacity-40 text-[11px] font-medium inline-flex items-center gap-1"
+                              className="px-2.5 py-1 rounded-md text-red-400 hover:bg-red-500/10 border border-red-500/25 disabled:opacity-40 text-[11px] font-medium inline-flex items-center gap-1 transition-colors"
                             >
                               <Square className="w-3 h-3" /> Stop
                             </button>
@@ -1293,8 +1284,8 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-4 space-y-2.5">
             <div className="flex items-center justify-between gap-1.5">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--k-text-muted)]">
-                Script Library ({scripts.length})
+              <h2 className="text-[11px] font-medium uppercase tracking-[0.08em] text-[var(--k-text-subtle)]">
+                Library ({scripts.length})
               </h2>
               <div className="flex items-center gap-1.5">
                 <button
@@ -1302,10 +1293,10 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                     setEditingScript(null);
                     setQuickRunMode(true);
                   }}
-                  className={`px-2.5 py-1 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 ${
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium inline-flex items-center gap-1 transition ${
                     quickRunMode
-                      ? 'bg-emerald-600 text-white border-transparent'
-                      : 'bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border-[var(--k-border)]'
+                      ? 'k-btn-primary'
+                      : 'k-btn-secondary'
                   }`}
                 >
                   <Zap className="w-3 h-3" /> Quick Run
@@ -1321,41 +1312,47 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                       body: '',
                     });
                   }}
-                  className="px-2.5 py-1 rounded-md bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] text-[11px] font-medium inline-flex items-center gap-1"
+                  className="px-2.5 py-1 rounded-md k-btn-secondary text-[11px] font-medium inline-flex items-center gap-1"
                 >
                   <Plus className="w-3 h-3" /> New
                 </button>
               </div>
             </div>
 
-            <div className="rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] divide-y divide-[var(--k-border)] overflow-hidden">
-              {scripts.map((s) => (
-                <div
-                  key={s.id}
-                  onClick={() => {
-                    setSelectedScriptId(s.id);
-                    setEditingScript(null);
-                    setQuickRunMode(false);
-                  }}
-                  className={`p-3 cursor-pointer transition-colors ${
-                    !quickRunMode && selectedScriptId === s.id
-                      ? 'bg-[var(--k-surface-2)]'
-                      : 'hover:bg-[var(--k-surface-2)]/50'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-xs font-medium truncate">{s.name}</div>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--k-bg)] border border-[var(--k-border)] text-[var(--k-text-muted)] shrink-0">
-                      {osTargetLabel(s.shell, s.os_target)}
-                    </span>
-                  </div>
-                  {s.description && (
-                    <div className="text-[11px] text-[var(--k-text-muted)] mt-0.5 line-clamp-2">
-                      {s.description}
+            <div className="rounded-lg k-panel divide-y divide-[var(--k-border-subtle)] overflow-hidden">
+              {scripts.map((s) => {
+                const selected = !quickRunMode && selectedScriptId === s.id;
+                return (
+                  <div
+                    key={s.id}
+                    onClick={() => {
+                      setSelectedScriptId(s.id);
+                      setEditingScript(null);
+                      setQuickRunMode(false);
+                    }}
+                    className={`relative px-3.5 py-3 cursor-pointer transition-colors ${
+                      selected
+                        ? 'bg-[var(--k-surface-2)]'
+                        : 'hover:bg-[var(--k-surface-2)]/45'
+                    }`}
+                  >
+                    {selected && (
+                      <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-[var(--k-accent)]" />
+                    )}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-medium truncate">{s.name}</div>
+                      <span className="text-[10px] font-mono text-[var(--k-text-subtle)] shrink-0">
+                        {osTargetLabel(s.shell, s.os_target)}
+                      </span>
                     </div>
-                  )}
-                </div>
-              ))}
+                    {s.description && (
+                      <div className="text-[11px] text-[var(--k-text-muted)] mt-0.5 line-clamp-2">
+                        {s.description}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
 
@@ -1363,10 +1360,10 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
             {editingScript ? (
               <form
                 onSubmit={handleSaveScript}
-                className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3"
+                className="p-4 rounded-lg k-panel space-y-3"
               >
                 <div className="text-sm font-semibold">
-                  {editingScript.id ? 'Edit Saved Script' : 'Create Saved Script'}
+                  {editingScript.id ? 'Edit Saved Script' : 'New Saved Script'}
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <input
@@ -1374,7 +1371,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                     value={editingScript.name}
                     onChange={(e) => setEditingScript({ ...editingScript, name: e.target.value })}
                     placeholder="Script name"
-                    className="sm:col-span-2 px-3 py-1.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
+                    className="sm:col-span-2 px-3 py-1.5 rounded-md k-input text-xs"
                   />
                   <select
                     value={editingScript.shell}
@@ -1388,7 +1385,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                           : 'all';
                       setEditingScript({ ...editingScript, shell: sh, os_target });
                     }}
-                    className="px-3 py-1.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
+                    className="px-3 py-1.5 rounded-md k-input text-xs"
                   >
                     <option value="powershell">PowerShell (Windows)</option>
                     <option value="cmd">CMD (Windows)</option>
@@ -1403,7 +1400,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                     setEditingScript({ ...editingScript, description: e.target.value })
                   }
                   placeholder="Short description (optional)"
-                  className="w-full px-3 py-1.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
+                  className="w-full px-3 py-1.5 rounded-md k-input text-xs"
                 />
                 <textarea
                   required
@@ -1411,39 +1408,39 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                   value={editingScript.body}
                   onChange={(e) => setEditingScript({ ...editingScript, body: e.target.value })}
                   placeholder="Write PowerShell or Bash commands…"
-                  className="w-full p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-xs"
+                  className="w-full p-3 rounded-md k-input font-mono text-xs"
                 />
                 <div className="flex items-center justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => setEditingScript(null)}
-                    className="px-3 py-1.5 rounded-lg bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs"
+                    className="px-3 py-1.5 rounded-md k-btn-secondary text-xs"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    className="px-3.5 py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] text-xs font-medium"
+                    className="px-3.5 py-1.5 rounded-md k-btn-primary text-xs font-medium"
                   >
                     Save Script
                   </button>
                 </div>
               </form>
             ) : quickRunMode ? (
-              <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3">
+              <div className="p-4 rounded-lg k-panel space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-sm font-semibold flex items-center gap-1.5">
-                      <Zap className="w-4 h-4 text-emerald-400" /> Quick One-Off Command
+                      <Zap className="w-4 h-4 text-[var(--k-accent)]" /> Quick One-Off Command
                     </div>
                     <div className="text-xs text-[var(--k-text-muted)]">
-                      Run a quick command across 1 computer, a group, or all matching machines without saving it.
+                      Run a command across 1 computer, a group, or all matching machines.
                     </div>
                   </div>
                   <select
                     value={quickShell}
                     onChange={(e) => setQuickShell(e.target.value)}
-                    className="px-2.5 py-1 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
+                    className="px-2.5 py-1 rounded-md k-input text-xs"
                   >
                     <option value="auto">Auto (OS Default)</option>
                     <option value="powershell">PowerShell (Windows)</option>
@@ -1456,13 +1453,13 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                   value={quickBody}
                   onChange={(e) => setQuickBody(e.target.value)}
                   placeholder="e.g. hostname; whoami  (or Get-Uptime / df -h)"
-                  className="w-full p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-xs"
+                  className="w-full p-3 rounded-md k-input font-mono text-xs"
                 />
                 <div className="flex flex-wrap items-center gap-2">
                   <select
                     value={scriptTarget}
                     onChange={(e) => setScriptTarget(e.target.value)}
-                    className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
+                    className="flex-1 min-w-[200px] px-3 py-1.5 rounded-md k-input text-xs"
                   >
                     <option value="matching_online">
                       Matching OS Online ({matchingOnlineForActiveScript.length})
@@ -1484,7 +1481,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                   <button
                     onClick={() => void handleRunScript()}
                     disabled={scriptRunning || onlinePermanent.length === 0 || !quickBody.trim()}
-                    className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                    className="px-4 py-1.5 rounded-md k-btn-primary disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5"
                   >
                     {scriptRunning ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1496,33 +1493,33 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                 </div>
               </div>
             ) : !activeScript ? (
-              <div className="p-8 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] text-center text-xs text-[var(--k-text-muted)]">
+              <div className="p-10 rounded-lg k-panel text-center text-xs text-[var(--k-text-muted)]">
                 Select a script on the left, click <strong>Quick Run</strong>, or create a new script.
               </div>
             ) : (
-              <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3">
+              <div className="p-4 rounded-lg k-panel space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-baseline gap-2">
                       <span className="text-sm font-semibold">{activeScript.name}</span>
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--k-bg)] border border-[var(--k-border)] text-[var(--k-text-muted)]">
-                        {activeScript.shell} • {osTargetLabel(activeScript.shell, activeScript.os_target)}
+                      <span className="text-[11px] font-mono text-[var(--k-text-subtle)]">
+                        {activeScript.shell} · {osTargetLabel(activeScript.shell, activeScript.os_target)}
                       </span>
                     </div>
                     <div className="text-xs text-[var(--k-text-muted)] mt-0.5">
                       {activeScript.description}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1">
                     <button
                       onClick={() => setEditingScript({ ...activeScript })}
-                      className="px-2.5 py-1 rounded-md bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] text-[11px]"
+                      className="px-2.5 py-1 rounded-md k-btn-secondary text-[11px] font-medium"
                     >
                       Edit
                     </button>
                     <button
                       onClick={() => handleDeleteScript(activeScript)}
-                      className="p-1.5 rounded-md bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/20"
+                      className="p-1.5 rounded-md text-[var(--k-text-subtle)] hover:text-red-400 hover:bg-red-500/10"
                       title="Delete script"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -1530,7 +1527,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                   </div>
                 </div>
 
-                <pre className="p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-[11px] max-h-48 overflow-auto whitespace-pre-wrap">
+                <pre className="p-3 rounded-md bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-[11px] max-h-48 overflow-auto whitespace-pre-wrap text-[var(--k-text-muted)]">
                   {activeScript.body}
                 </pre>
 
@@ -1538,7 +1535,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                   <select
                     value={scriptTarget}
                     onChange={(e) => setScriptTarget(e.target.value)}
-                    className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
+                    className="flex-1 min-w-[200px] px-3 py-1.5 rounded-md k-input text-xs"
                   >
                     <option value="matching_online">
                       Matching OS Online ({matchingOnlineForActiveScript.length}{' '}
@@ -1561,7 +1558,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                   <button
                     onClick={() => void handleRunScript()}
                     disabled={scriptRunning || onlinePermanent.length === 0}
-                    className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                    className="px-4 py-1.5 rounded-md k-btn-primary disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5"
                   >
                     {scriptRunning ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1574,7 +1571,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
               </div>
             )}
 
-            {/* Live Script Output Cards */}
+            {/* Live Script Output Blocks */}
             {scriptResults.length > 0 && (
               <div className="space-y-2.5">
                 {scriptResults.map((r) => {
@@ -1584,15 +1581,15 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                   return (
                     <div
                       key={r.device_id}
-                      className="p-3.5 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-2"
+                      className="rounded-lg k-panel overflow-hidden"
                     >
-                      <div className="flex items-center justify-between gap-2 text-xs">
+                      <div className="px-3.5 py-2 border-b border-[var(--k-border-subtle)] flex items-center justify-between gap-2 text-xs">
                         <span className="font-semibold">{r.device_name}</span>
                         <div className="flex items-center gap-2">
                           {fullText && (
                             <button
                               onClick={() => void copyWithBadge(`scr_${r.device_id}`, fullText)}
-                              className="px-2 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[10px] inline-flex items-center gap-1"
+                              className="px-2 py-0.5 rounded k-btn-ghost text-[11px] inline-flex items-center gap-1"
                             >
                               {copiedId === `scr_${r.device_id}` ? (
                                 <Check className="w-3 h-3 text-emerald-400" />
@@ -1603,10 +1600,8 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                             </button>
                           )}
                           <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-mono ${
-                              r.ok
-                                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                                : 'bg-red-500/10 text-red-400 border border-red-500/20'
+                            className={`text-[11px] font-mono font-medium ${
+                              r.ok ? 'text-emerald-400' : 'text-red-400'
                             }`}
                           >
                             {r.message}
@@ -1614,12 +1609,12 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                         </div>
                       </div>
                       {r.result?.stdout && (
-                        <pre className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-[11px] max-h-56 overflow-auto whitespace-pre-wrap">
+                        <pre className="p-3 bg-[var(--k-bg)] font-mono text-[11px] max-h-56 overflow-auto whitespace-pre-wrap">
                           {r.result.stdout}
                         </pre>
                       )}
                       {r.result?.stderr && (
-                        <pre className="p-2.5 rounded-lg bg-red-950/30 border border-red-500/20 text-red-300 font-mono text-[11px] max-h-40 overflow-auto whitespace-pre-wrap">
+                        <pre className="p-3 bg-red-950/30 border-t border-red-500/20 text-red-300 font-mono text-[11px] max-h-40 overflow-auto whitespace-pre-wrap">
                           {r.result.stderr}
                         </pre>
                       )}

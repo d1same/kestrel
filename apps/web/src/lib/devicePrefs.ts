@@ -17,6 +17,71 @@ export interface GlobalPrivacyDefaults {
 
 const PREFS_KEY = 'kestrel_device_prefs_v1';
 const GLOBAL_PRIVACY_KEY = 'kestrel_global_privacy_v1';
+const MANUAL_LOCAL_DEVICE_KEY = 'kestrel_this_device_id_v1';
+
+interface InjectedLocalHost {
+  deviceIds?: string[];
+  hostnames?: string[];
+}
+
+function normalizeHostLabel(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\.local$/, '');
+}
+
+export function getInjectedLocalHost(): { deviceIds: string[]; hostnames: string[] } {
+  if (typeof window === 'undefined') {
+    return { deviceIds: [], hostnames: [] };
+  }
+  const injected = (window as unknown as { __KESTREL_LOCAL_HOST__?: InjectedLocalHost })
+    .__KESTREL_LOCAL_HOST__;
+  return {
+    deviceIds: Array.isArray(injected?.deviceIds) ? injected.deviceIds : [],
+    hostnames: Array.isArray(injected?.hostnames)
+      ? injected.hostnames.map(normalizeHostLabel).filter(Boolean)
+      : [],
+  };
+}
+
+export function getManualLocalDeviceId(): string | null {
+  try {
+    const val = localStorage.getItem(MANUAL_LOCAL_DEVICE_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setManualLocalDeviceId(deviceId: string | null): void {
+  try {
+    if (deviceId && deviceId.trim()) {
+      localStorage.setItem(MANUAL_LOCAL_DEVICE_KEY, deviceId.trim());
+    } else {
+      localStorage.removeItem(MANUAL_LOCAL_DEVICE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function isLocalComputer(
+  device: { device_id: string; name: string },
+  manualLocalDeviceId?: string | null
+): boolean {
+  const manualId =
+    manualLocalDeviceId !== undefined ? manualLocalDeviceId : getManualLocalDeviceId();
+  if (manualId && device.device_id === manualId) {
+    return true;
+  }
+  const injected = getInjectedLocalHost();
+  if (injected.deviceIds.includes(device.device_id)) {
+    return true;
+  }
+  const normName = normalizeHostLabel(device.name);
+  if (normName && injected.hostnames.includes(normName)) {
+    return true;
+  }
+  return false;
+}
 
 export function loadDevicePrefs(deviceId: string): PerDeviceLocalPrefs {
   try {
