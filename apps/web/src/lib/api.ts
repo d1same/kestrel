@@ -2,10 +2,18 @@ import {
   AuditLogEntry,
   AuthSessionView,
   AuthStatus,
+  BulkDeviceOutcome,
+  DevicePatchCacheEntry,
   DeviceSummary,
   DownloadArtifact,
   FleetPolicies,
+  PatchInstallResult,
+  PatchScanReport,
+  SavedScriptRecord,
+  ScriptRunResult,
+  ServiceInfo,
   SupportLinkRecord,
+  WebhookConfig,
 } from './types';
 
 let memoryToken: string | null = null;
@@ -174,6 +182,7 @@ export const api = {
     meta: {
       notes: string;
       tags: string[];
+      group?: string;
       pinned?: boolean;
       auto_curtain?: boolean;
       auto_block_input?: boolean;
@@ -183,6 +192,7 @@ export const api = {
     req<{
       notes: string;
       tags: string[];
+      group: string;
       pinned: boolean;
       auto_curtain: boolean;
       auto_block_input: boolean;
@@ -202,6 +212,100 @@ export const api = {
     req<{ ok: boolean; message: string }>(
       `/api/devices/${encodeURIComponent(deviceId)}/reboot`,
       { method: 'POST' }
+    ),
+  updateDeviceAgent: (deviceId: string) =>
+    req<{ ok: boolean; message: string }>(
+      `/api/devices/${encodeURIComponent(deviceId)}/update`,
+      { method: 'POST' }
+    ),
+  updateAllAgents: () =>
+    req<{ ok: boolean; triggered: number; skipped_up_to_date: number; devices: string[] }>(
+      '/api/devices/update-all',
+      { method: 'POST' }
+    ),
+  bulkDeviceAction: (
+    device_ids: string[],
+    action: 'update' | 'reboot' | 'scan_patches' | 'run_script',
+    script_id?: string
+  ) =>
+    req<{
+      ok: boolean;
+      action: string;
+      succeeded: number;
+      total: number;
+      results: BulkDeviceOutcome[];
+    }>('/api/devices/bulk-action', {
+      method: 'POST',
+      body: JSON.stringify({ device_ids, action, script_id: script_id || null }),
+    }),
+  listPatchCaches: () => req<DevicePatchCacheEntry[]>('/api/rmm/patches'),
+  scanDevicePatches: (deviceId: string) =>
+    req<PatchScanReport>(`/api/devices/${encodeURIComponent(deviceId)}/patches/scan`, {
+      method: 'POST',
+    }),
+  installDevicePatches: (deviceId: string, packages: string[], include_os: boolean) =>
+    req<PatchInstallResult>(`/api/devices/${encodeURIComponent(deviceId)}/patches/install`, {
+      method: 'POST',
+      body: JSON.stringify({ packages, include_os }),
+    }),
+  listDeviceServices: (deviceId: string) =>
+    req<ServiceInfo[]>(`/api/devices/${encodeURIComponent(deviceId)}/services`),
+  controlDeviceService: (deviceId: string, name: string, action: 'start' | 'stop' | 'restart') =>
+    req<{ ok: boolean; message: string }>(
+      `/api/devices/${encodeURIComponent(deviceId)}/services/action`,
+      { method: 'POST', body: JSON.stringify({ name, action }) }
+    ),
+  listScripts: () => req<SavedScriptRecord[]>('/api/rmm/scripts'),
+  createScript: (script: {
+    name: string;
+    description: string;
+    shell: string;
+    os_target: string;
+    body: string;
+  }) =>
+    req<SavedScriptRecord>('/api/rmm/scripts', {
+      method: 'POST',
+      body: JSON.stringify(script),
+    }),
+  updateScript: (
+    id: string,
+    script: {
+      name: string;
+      description: string;
+      shell: string;
+      os_target: string;
+      body: string;
+    }
+  ) =>
+    req<SavedScriptRecord>(`/api/rmm/scripts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(script),
+    }),
+  deleteScript: (id: string) =>
+    req<{ ok: boolean; deleted: boolean }>(`/api/rmm/scripts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  runDeviceScript: (
+    deviceId: string,
+    opts: { script_id?: string; shell?: string; script?: string; timeout_secs?: number }
+  ) =>
+    req<ScriptRunResult>(`/api/devices/${encodeURIComponent(deviceId)}/run-script`, {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    }),
+  getWebhooks: () => req<WebhookConfig>('/api/settings/webhooks'),
+  putWebhooks: (cfg: WebhookConfig) =>
+    req<WebhookConfig>('/api/settings/webhooks', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  testWebhook: (url?: string) =>
+    req<{ ok: boolean; status?: number; message?: string; error?: string }>(
+      '/api/settings/webhooks/test',
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled: true, url: url || '' }),
+      }
     ),
   listSupportLinks: () => req<SupportLinkRecord[]>('/api/support-links'),
   createSupportLink: (label: string, allow_permanent: boolean, expires_in_mins: number) =>

@@ -1,4 +1,5 @@
-use crate::state::{ActiveSession, AppState, ConnectedAgent, OutgoingWs, WS_QUEUE_CAPACITY};
+use crate::state::{ActiveSession, AppState, ConnectedAgent, OutgoingWs, RmmReply, WS_QUEUE_CAPACITY};
+use crate::webhooks::notify_webhook;
 use axum::extract::ws::{Message, WebSocket};
 use chrono::{DateTime, Duration, Utc};
 use dashmap::mapref::entry::Entry;
@@ -318,6 +319,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             remote_ip: remote_ip.clone(),
                             tx: tx.clone(),
                         };
+                        let was_already_online = state.agents.contains_key(&device_id);
                         state.persist_connected_agent(&agent);
                         state.agents.insert(device_id.clone(), agent);
                         registered_device_id = Some(device_id.clone());
@@ -330,6 +332,14 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             &format!("mode={:?}", access_mode),
                         );
                         info!(device_id = %device_id, name = %clean_name, "agent connected");
+                        if access_mode == AccessMode::Permanent && !was_already_online {
+                            notify_webhook(
+                                Arc::clone(&state.db),
+                                "agent_online",
+                                format!("Device Online: {}", clean_name),
+                                format!("{} ({:?}) connected from {}", clean_name, os, remote_ip),
+                            );
+                        }
 
                         let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::AgentRegistered {
                             device_id,
@@ -400,6 +410,23 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         }
                     }
 
+                    SignalMessage::RmmResponse {
+                        request_id,
+                        ok,
+                        payload_json,
+                        error,
+                    } => {
+                        if registered_device_id.is_some() {
+                            if let Some((_, tx_reply)) = state.pending_rmm.remove(&request_id) {
+                                let _ = tx_reply.send(RmmReply {
+                                    ok,
+                                    payload_json,
+                                    error,
+                                });
+                            }
+                        }
+                    }
+
                     SignalMessage::Ping { nonce } => {
                         let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Pong { nonce }));
                     }
@@ -432,19 +459,26 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
         }
 
         // Only mark the device offline if this socket is STILL the active connection.
-        let removed_active = state
+        if let Some((_, removed_agent)) = state
             .agents
             .remove_if(&dev_id, |_, a| a.conn_id == conn_id)
-            .is_some();
-        if removed_active {
+        {
             let _ = state.db.append_audit(
-                &dev_id,
+                &removed_agent.name,
                 "agent_disconnected",
                 Some(&dev_id),
                 Some(&remote_ip),
                 "socket closed",
             );
             info!(device_id = %dev_id, conn_id, "agent disconnected");
+            if removed_agent.access_mode == AccessMode::Permanent {
+                notify_webhook(
+                    Arc::clone(&state.db),
+                    "agent_offline",
+                    format!("Device Offline: {}", removed_agent.name),
+                    format!("{} disconnected (last IP {})", removed_agent.name, remote_ip),
+                );
+            }
         } else {
             info!(device_id = %dev_id, conn_id, "superseded agent socket closed (newer connection stays online)");
         }
@@ -604,8 +638,17 @@ pub async fn handle_client_ws(
                             continue;
                         }
 
+                        let require_6digit_qs = state
+                            .db
+                            .get_setting("fleet_policies")
+                            .ok()
+                            .flatten()
+                            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                            .and_then(|v| v.get("require_6digit_for_quick_support").and_then(|b| b.as_bool()))
+                            .unwrap_or(true);
+
                         // Atomically verify online status + pairing code (constant-time, 5-attempt lockout, 10m TTL, single-use)
-                        let (agent_conn_id, agent_tx) = {
+                        let (agent_conn_id, agent_name, agent_tx) = {
                             let Some(mut agent) = state.agents.get_mut(&target_device_id) else {
                                 let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
                                     session_id,
@@ -615,6 +658,7 @@ pub async fn handle_client_ws(
                             };
 
                             if agent.access_mode == AccessMode::QuickOneTime
+                                && require_6digit_qs
                                 && agent.pairing_code.is_none()
                             {
                                 let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
@@ -658,7 +702,7 @@ pub async fn handle_client_ws(
                                 // Single-use: consume pairing code on match
                                 agent.pairing_code = None;
                             }
-                            (agent.conn_id, agent.tx.clone())
+                            (agent.conn_id, agent.name.clone(), agent.tx.clone())
                         };
 
                         let active = ActiveSession {
@@ -689,6 +733,12 @@ pub async fn handle_client_ws(
                             Some(&target_device_id),
                             Some(&remote_ip),
                             &format!("session_id={} (blind E2EE)", session_id),
+                        );
+                        notify_webhook(
+                            Arc::clone(&state.db),
+                            "session_started",
+                            format!("Remote Session Started: {}", agent_name),
+                            format!("{} connected to {} from {}", username, agent_name, remote_ip),
                         );
 
                         let send_res = tokio::time::timeout(

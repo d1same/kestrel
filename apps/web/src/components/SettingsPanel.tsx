@@ -10,10 +10,12 @@ import {
   Check,
   Trash2,
   Globe,
+  Bell,
+  Send,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { buildAgentWsUrl, copyText } from '../lib/clipboard';
-import { AuthSessionView } from '../lib/types';
+import { AuthSessionView, WebhookConfig } from '../lib/types';
 
 interface SettingsPanelProps {
   enrollToken: string | null;
@@ -48,6 +50,21 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [sessions, setSessions] = useState<AuthSessionView[]>([]);
   const [copiedEnroll, setCopiedEnroll] = useState(false);
 
+  // Webhook Alerts
+  const [webhook, setWebhook] = useState<WebhookConfig>({
+    enabled: false,
+    url: '',
+    events: {
+      agent_online: false,
+      agent_offline: true,
+      session_started: true,
+      login_failed: true,
+      patch_completed: true,
+    },
+  });
+  const [webhookSaving, setWebhookSaving] = useState(false);
+  const [webhookTesting, setWebhookTesting] = useState(false);
+
   const wsUrl = buildAgentWsUrl(publicUrl);
   const agentEnrollCmd = `kestrel-agent --server "${wsUrl}" --token "${enrollToken || '<ENROLL_TOKEN>'}"`;
 
@@ -60,7 +77,41 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
   useEffect(() => {
     loadSessions();
+    api
+      .getWebhooks()
+      .then(setWebhook)
+      .catch(() => {});
   }, []);
+
+  const handleSaveWebhook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setWebhookSaving(true);
+    try {
+      const saved = await api.putWebhooks(webhook);
+      setWebhook(saved);
+      onToast('Webhook alert settings saved');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to save webhook settings');
+    } finally {
+      setWebhookSaving(false);
+    }
+  };
+
+  const handleTestWebhook = async () => {
+    if (!webhook.url.trim()) {
+      onToast('Enter a Discord, Slack, ntfy, or JSON webhook URL first');
+      return;
+    }
+    setWebhookTesting(true);
+    try {
+      const res = await api.testWebhook(webhook.url);
+      onToast(res.message || 'Test alert delivered');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Test webhook failed');
+    } finally {
+      setWebhookTesting(false);
+    }
+  };
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -423,6 +474,82 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               </div>
             ))}
           </div>
+        </div>
+
+        {/* Webhook Alerts (Discord / Slack / ntfy / Generic) */}
+        <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3 lg:col-span-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bell className="w-4 h-4 text-[var(--k-text-muted)]" />
+              <h2 className="text-sm font-semibold">Webhook Alerts (Discord / Slack / ntfy)</h2>
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={webhook.enabled}
+                onChange={(e) => setWebhook({ ...webhook, enabled: e.target.checked })}
+              />
+              <span>{webhook.enabled ? 'Enabled' : 'Disabled'}</span>
+            </label>
+          </div>
+          <p className="text-xs text-[var(--k-text-muted)]">
+            Automatically notifies your Discord, Slack, self-hosted ntfy, or generic JSON webhook on fleet and security events.
+          </p>
+          <form onSubmit={handleSaveWebhook} className="space-y-3">
+            <input
+              type="url"
+              value={webhook.url}
+              onChange={(e) => setWebhook({ ...webhook, url: e.target.value })}
+              placeholder="https://discord.com/api/webhooks/... or https://ntfy.sh/your-topic"
+              className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-xs"
+            />
+            <div className="flex flex-wrap gap-3 text-xs">
+              {(
+                [
+                  ['agent_offline', 'Device Offline'],
+                  ['agent_online', 'Device Online'],
+                  ['session_started', 'Session Started'],
+                  ['login_failed', 'Failed Login / 2FA'],
+                  ['patch_completed', 'Patching Completed'],
+                ] as const
+              ).map(([key, label]) => (
+                <label
+                  key={key}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={webhook.events[key]}
+                    onChange={(e) =>
+                      setWebhook({
+                        ...webhook,
+                        events: { ...webhook.events, [key]: e.target.checked },
+                      })
+                    }
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                disabled={webhookSaving}
+                className="px-3.5 py-1.5 rounded-lg bg-[var(--k-accent-bg)] hover:bg-[var(--k-accent-hover)] text-[var(--k-accent-fg)] font-medium text-xs"
+              >
+                {webhookSaving ? 'Saving…' : 'Save Webhook'}
+              </button>
+              <button
+                type="button"
+                onClick={handleTestWebhook}
+                disabled={webhookTesting}
+                className="px-3 py-1.5 rounded-lg bg-[var(--k-surface-2)] hover:bg-[var(--k-border)] border border-[var(--k-border)] font-medium text-xs inline-flex items-center gap-1.5"
+              >
+                <Send className="w-3.5 h-3.5" />
+                {webhookTesting ? 'Sending…' : 'Send Test Alert'}
+              </button>
+            </div>
+          </form>
         </div>
       </div>
     </div>

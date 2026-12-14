@@ -5,6 +5,7 @@ pub mod files;
 pub mod input;
 pub mod macos_permissions;
 pub mod privacy;
+pub mod rmm;
 pub mod shell;
 pub mod tray;
 pub mod updater;
@@ -669,6 +670,7 @@ async fn run_connection_once(
 
     let mut sessions: HashMap<String, PeerSession> = HashMap::new();
     let input_ctrl = input::InputController::new();
+    let rmm_sem = Arc::new(tokio::sync::Semaphore::new(4));
 
     let mut local_pairing_code = config.pairing_code.clone();
     let local_pairing_expires_at = Instant::now() + Duration::from_secs(10 * 60);
@@ -823,15 +825,67 @@ async fn run_connection_once(
 
                     SignalMessage::HostAction { action } => {
                         // Strict allowlist for out-of-band Fleet Dashboard commands (never arbitrary shell)
-                        if action == "reboot" && config.access_mode == AccessMode::Permanent {
-                            info!("executing authenticated remote reboot from Fleet Dashboard");
-                            tokio::task::spawn_blocking(|| {
-                                let (ok, msg) = diagnostics::run_maintenance_command("reboot");
-                                if !ok {
-                                    warn!(message = %msg, "remote reboot command failed");
-                                }
-                            });
+                        if config.access_mode == AccessMode::Permanent {
+                            if action == "reboot" {
+                                info!("executing authenticated remote reboot from Fleet Dashboard");
+                                tokio::task::spawn_blocking(|| {
+                                    let (ok, msg) = diagnostics::run_maintenance_command("reboot");
+                                    if !ok {
+                                        warn!(message = %msg, "remote reboot command failed");
+                                    }
+                                });
+                            } else if action == "update_now" {
+                                info!("triggering immediate self-update check from Fleet Dashboard");
+                                control.trigger_update_check();
+                            }
                         }
+                    }
+
+                    SignalMessage::RmmRequest { request_id, op } => {
+                        if config.access_mode != AccessMode::Permanent {
+                            let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::RmmResponse {
+                                request_id,
+                                ok: false,
+                                payload_json: "{}".into(),
+                                error: Some("RMM operations are disabled on Quick Support guests".into()),
+                            }));
+                            continue;
+                        }
+                        let live_caps = *control.capabilities.lock().unwrap();
+                        let requires_shell = matches!(
+                            op,
+                            kestrel_proto::RmmOp::InstallUpdates { .. }
+                                | kestrel_proto::RmmOp::ServiceAction { .. }
+                                | kestrel_proto::RmmOp::RunScript { .. }
+                        );
+                        if requires_shell && !live_caps.shell {
+                            let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::RmmResponse {
+                                request_id,
+                                ok: false,
+                                payload_json: "{}".into(),
+                                error: Some("Host has disabled remote shell/admin capability".into()),
+                            }));
+                            continue;
+                        }
+                        let out_bg = out_tx.clone();
+                        let sem = Arc::clone(&rmm_sem);
+                        tokio::spawn(async move {
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return;
+                            };
+                            let (ok, payload_json, error) =
+                                tokio::task::spawn_blocking(move || rmm::execute_rmm_op(op))
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        (false, "{}".into(), Some(format!("RMM task panicked: {}", e)))
+                                    });
+                            let _ = out_bg.send(AgentOutbound::Signal(SignalMessage::RmmResponse {
+                                request_id,
+                                ok,
+                                payload_json,
+                                error,
+                            }));
+                        });
                     }
 
                     SignalMessage::SessionRequest {

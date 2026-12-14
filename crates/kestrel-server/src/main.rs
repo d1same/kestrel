@@ -1,8 +1,10 @@
 mod auth;
 mod db;
 mod relay;
+mod rmm_api;
 mod state;
 mod totp;
+mod webhooks;
 
 use crate::auth::AuthManager;
 use crate::db::{Database, StoredAuthSession};
@@ -103,6 +105,8 @@ struct DeviceMetaReq {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
+    group: String,
+    #[serde(default)]
     pinned: bool,
     #[serde(default)]
     auto_curtain: bool,
@@ -174,7 +178,7 @@ const MANAGED_BINS: &[&str] = &[
     "kestrel-quicksupport.exe",
     "Kestrel-Console-Setup.exe",
     "Kestrel-Console-macOS.dmg",
-    "kestrel-agent_0.2.0_amd64.deb",
+    "kestrel-agent_0.3.0_amd64.deb",
     "kestrel-android.apk",
     "kestrel-desktop.exe",
     "kestrel-desktop-macos",
@@ -189,7 +193,7 @@ fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     val.strip_prefix("Bearer ").map(|s| s.to_string())
 }
 
-fn extract_client_ip(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
+pub(crate) fn extract_client_ip(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
     let peer = addr.ip();
     if state.trusted_proxies.contains(&peer) {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
@@ -302,12 +306,12 @@ async fn hash_password_bounded(state: &AppState, password: String) -> Result<Str
         .map_err(|_| "hash task failed".to_string())?
 }
 
-struct ResolvedAuth {
-    username: String,
-    ephemeral: bool,
-    token: Option<String>,
-    revoked_rx: Option<watch::Receiver<bool>>,
-    expires_at: Option<DateTime<Utc>>,
+pub(crate) struct ResolvedAuth {
+    pub(crate) username: String,
+    pub(crate) ephemeral: bool,
+    pub(crate) token: Option<String>,
+    pub(crate) revoked_rx: Option<watch::Receiver<bool>>,
+    pub(crate) expires_at: Option<DateTime<Utc>>,
 }
 
 fn resolve_auth_with_peer(
@@ -348,7 +352,7 @@ fn resolve_auth_with_peer(
     })
 }
 
-fn resolve_auth_req(
+pub(crate) fn resolve_auth_req(
     state: &AppState,
     headers: &HeaderMap,
     addr: SocketAddr,
@@ -556,6 +560,12 @@ async fn api_auth_login(
             Some(&ip),
             "Invalid credentials",
         );
+        webhooks::notify_webhook(
+            Arc::clone(&state.db),
+            "login_failed",
+            "Failed Vault Login".into(),
+            format!("Invalid password attempt for '{}' from {}", uname, ip),
+        );
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "invalid credentials" })),
@@ -615,6 +625,12 @@ async fn api_auth_login(
                     None,
                     Some(&ip),
                     "Invalid or replayed 2FA authenticator code",
+                );
+                webhooks::notify_webhook(
+                    Arc::clone(&state.db),
+                    "login_failed",
+                    "Failed 2FA Login".into(),
+                    format!("Invalid TOTP code for '{}' from {}", uname, ip),
                 );
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -1086,6 +1102,7 @@ async fn api_update_device_meta(
     let payload = DeviceMetaReq {
         notes: req.notes.chars().take(500).collect(),
         tags: clean_tags,
+        group: req.group.trim().chars().take(48).collect(),
         pinned: req.pinned,
         auto_curtain: req.auto_curtain,
         auto_block_input: req.auto_block_input,
@@ -1576,7 +1593,7 @@ async fn api_list_downloads(
             "agent-linux-deb",
             "Kestrel Host Agent — Linux Package (.deb)",
             "Debian / Ubuntu x64",
-            "kestrel-agent_0.2.0_amd64.deb",
+            "kestrel-agent_0.3.0_amd64.deb",
             "Installs kestrel-agent + systemd background auto-start service on Linux desktops or servers you want to reach anytime.",
         ),
         (
@@ -1783,7 +1800,7 @@ async fn api_download_helper(
         "Kestrel-HostAgent-Setup.exe",
         "Kestrel-Console-macOS.dmg",
         "Kestrel-macOS.dmg",
-        "kestrel-agent_0.2.0_amd64.deb",
+        "kestrel-agent_0.3.0_amd64.deb",
         "kestrel-desktop.exe",
         "kestrel-desktop-macos",
         "kestrel-desktop-linux",
@@ -2108,6 +2125,8 @@ async fn ws_client_upgrade(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -2187,6 +2206,7 @@ async fn main() -> anyhow::Result<()> {
         auth,
         agents: dashmap::DashMap::new(),
         sessions: dashmap::DashMap::new(),
+        pending_rmm: dashmap::DashMap::new(),
         enroll_token: RwLock::new(enroll_token),
         trust_proxy_header,
         trusted_proxies,
@@ -2215,11 +2235,33 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/auth/sessions/{session_id}", delete(api_revoke_session))
         .route("/api/settings/rotate-enroll-token", post(api_rotate_enroll_token))
         .route("/api/settings/policies", get(api_get_policies).put(api_put_policies))
+        .route(
+            "/api/settings/webhooks",
+            get(rmm_api::api_get_webhooks).put(rmm_api::api_put_webhooks),
+        )
+        .route("/api/settings/webhooks/test", post(rmm_api::api_test_webhook))
         .route("/api/devices", get(api_list_devices))
+        .route("/api/devices/update-all", post(rmm_api::api_update_all_agents))
+        .route("/api/devices/bulk-action", post(rmm_api::api_bulk_action))
         .route("/api/devices/{device_id}", delete(api_delete_device))
         .route("/api/devices/{device_id}/meta", axum::routing::put(api_update_device_meta))
         .route("/api/devices/{device_id}/wol", post(api_wake_device))
         .route("/api/devices/{device_id}/reboot", post(api_reboot_device))
+        .route("/api/devices/{device_id}/update", post(rmm_api::api_update_device_agent))
+        .route("/api/devices/{device_id}/patches/scan", post(rmm_api::api_scan_device_patches))
+        .route("/api/devices/{device_id}/patches/install", post(rmm_api::api_install_device_patches))
+        .route("/api/devices/{device_id}/services", get(rmm_api::api_list_device_services))
+        .route("/api/devices/{device_id}/services/action", post(rmm_api::api_control_device_service))
+        .route("/api/devices/{device_id}/run-script", post(rmm_api::api_run_device_script))
+        .route("/api/rmm/patches", get(rmm_api::api_list_patch_caches))
+        .route(
+            "/api/rmm/scripts",
+            get(rmm_api::api_list_scripts).post(rmm_api::api_create_script),
+        )
+        .route(
+            "/api/rmm/scripts/{id}",
+            axum::routing::put(rmm_api::api_update_script).delete(rmm_api::api_delete_script),
+        )
         .route(
             "/api/support-links",
             get(api_list_support_links).post(api_create_support_link),
@@ -2357,8 +2399,8 @@ fn render_macos_install_script(
             "  <key>CFBundleName</key><string>Kestrel Host Agent</string>\n",
             "  <key>CFBundleDisplayName</key><string>Kestrel Host Agent</string>\n",
             "  <key>CFBundleIdentifier</key><string>io.kestrel.agent</string>\n",
-            "  <key>CFBundleVersion</key><string>0.2.0</string>\n",
-            "  <key>CFBundleShortVersionString</key><string>0.2.0</string>\n",
+            "  <key>CFBundleVersion</key><string>0.3.0</string>\n",
+            "  <key>CFBundleShortVersionString</key><string>0.3.0</string>\n",
             "  <key>CFBundleExecutable</key><string>kestrel-agent</string>\n",
             "  <key>CFBundlePackageType</key><string>APPL</string>\n",
             "  <key>LSUIElement</key><true/>\n",

@@ -96,10 +96,92 @@ export interface DeviceSummary {
   pairing_code_active: boolean;
   notes?: string;
   tags?: string[];
+  group?: string;
   pinned?: boolean;
   auto_curtain?: boolean;
   auto_block_input?: boolean;
   auto_lock_on_disconnect?: boolean;
+}
+
+export interface PendingPatch {
+  id: string;
+  name: string;
+  current_version: string;
+  available_version: string;
+  source: string;
+  is_security: boolean;
+}
+
+export interface PatchScanReport {
+  checked_at: string;
+  package_manager: string;
+  updates: PendingPatch[];
+  reboot_required: boolean;
+  note?: string | null;
+}
+
+export interface DevicePatchCacheEntry {
+  device_id: string;
+  checked_at: string;
+  pending_count: number;
+  security_count: number;
+  reboot_required: boolean;
+  report?: PatchScanReport | null;
+}
+
+export interface PatchInstallResult {
+  ok: boolean;
+  installed_count: number;
+  reboot_required: boolean;
+  summary: string;
+  output: string;
+}
+
+export interface ServiceInfo {
+  name: string;
+  display_name: string;
+  status: string;
+  start_type: string;
+}
+
+export interface SavedScriptRecord {
+  id: string;
+  name: string;
+  description: string;
+  shell: string;
+  os_target: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScriptRunResult {
+  ok: boolean;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+  timed_out: boolean;
+}
+
+export interface BulkDeviceOutcome {
+  device_id: string;
+  device_name: string;
+  ok: boolean;
+  message: string;
+  data?: unknown;
+}
+
+export interface WebhookConfig {
+  enabled: boolean;
+  url: string;
+  events: {
+    agent_online: boolean;
+    agent_offline: boolean;
+    session_started: boolean;
+    login_failed: boolean;
+    patch_completed: boolean;
+  };
 }
 
 export interface FullDiagnosticsReport {

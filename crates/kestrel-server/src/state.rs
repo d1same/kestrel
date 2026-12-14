@@ -54,11 +54,19 @@ pub struct WsTicketEntry {
     pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RmmReply {
+    pub ok: bool,
+    pub payload_json: String,
+    pub error: Option<String>,
+}
+
 pub struct AppState {
     pub db: Arc<Database>,
     pub auth: Arc<AuthManager>,
     pub agents: DashMap<String, ConnectedAgent>,
     pub sessions: DashMap<String, ActiveSession>,
+    pub pending_rmm: DashMap<String, tokio::sync::oneshot::Sender<RmmReply>>,
     pub enroll_token: std::sync::RwLock<String>,
     pub trust_proxy_header: Option<String>,
     pub trusted_proxies: Vec<std::net::IpAddr>,
@@ -75,6 +83,7 @@ pub struct AppState {
 pub struct StoredDeviceMeta {
     pub notes: String,
     pub tags: Vec<String>,
+    pub group: String,
     pub pinned: bool,
     pub auto_curtain: bool,
     pub auto_block_input: bool,
@@ -143,6 +152,7 @@ impl AppState {
                         pairing_code_active: false,
                         notes: meta.notes,
                         tags: meta.tags,
+                        group: meta.group,
                         pinned: meta.pinned,
                         auto_curtain: meta.auto_curtain,
                         auto_block_input: meta.auto_block_input,
@@ -180,6 +190,7 @@ impl AppState {
                     pairing_code_active: a.pairing_code.is_some(),
                     notes: meta.notes,
                     tags: meta.tags,
+                    group: meta.group,
                     pinned: meta.pinned,
                     auto_curtain: meta.auto_curtain,
                     auto_block_input: meta.auto_block_input,
@@ -218,6 +229,11 @@ impl AppState {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let group = v
+                            .get("group")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
                         let pinned = v.get("pinned").and_then(|b| b.as_bool()).unwrap_or(false);
                         let auto_curtain = v
                             .get("auto_curtain")
@@ -236,6 +252,7 @@ impl AppState {
                             StoredDeviceMeta {
                                 notes,
                                 tags,
+                                group,
                                 pinned,
                                 auto_curtain,
                                 auto_block_input,
@@ -270,5 +287,70 @@ impl AppState {
             mac_addresses: macs,
             last_seen: chrono::Utc::now().to_rfc3339(),
         });
+    }
+
+    /// Dispatch an authenticated RMM request to a connected Permanent Host Agent and await its reply.
+    pub async fn dispatch_rmm(
+        &self,
+        device_id: &str,
+        op: kestrel_proto::RmmOp,
+        timeout: std::time::Duration,
+    ) -> Result<(String, RmmReply), (axum::http::StatusCode, String)> {
+        let (device_name, tx) = {
+            let Some(agent) = self.agents.get(device_id) else {
+                return Err((
+                    axum::http::StatusCode::NOT_FOUND,
+                    "Device is offline".into(),
+                ));
+            };
+            if agent.access_mode != AccessMode::Permanent {
+                return Err((
+                    axum::http::StatusCode::FORBIDDEN,
+                    "RMM is only available on Permanent Host Agents".into(),
+                ));
+            }
+            (agent.name.clone(), agent.tx.clone())
+        };
+
+        let req_id = format!("rmm_{}", AuthManager::random_token(12));
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<RmmReply>();
+        self.pending_rmm.insert(req_id.clone(), reply_tx);
+
+        if tx
+            .send(OutgoingWs::Signal(SignalMessage::RmmRequest {
+                request_id: req_id.clone(),
+                op,
+            }))
+            .await
+            .is_err()
+        {
+            self.pending_rmm.remove(&req_id);
+            return Err((
+                axum::http::StatusCode::BAD_GATEWAY,
+                "Failed to deliver RMM request to agent".into(),
+            ));
+        }
+
+        match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(reply)) => Ok((device_name, reply)),
+            Ok(Err(_)) => {
+                self.pending_rmm.remove(&req_id);
+                Err((
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    "Agent disconnected before completing RMM task".into(),
+                ))
+            }
+            Err(_) => {
+                self.pending_rmm.remove(&req_id);
+                Err((
+                    axum::http::StatusCode::GATEWAY_TIMEOUT,
+                    format!(
+                        "RMM task on {} timed out after {}s (update agent to v0.3.0+ if older)",
+                        device_name,
+                        timeout.as_secs()
+                    ),
+                ))
+            }
+        }
     }
 }

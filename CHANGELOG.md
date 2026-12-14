@@ -2,6 +2,18 @@
 
 All notable releases of **Kestrel Remote Desktop** are documented here.
 
+## [0.3.0] - 2026-12-14
+
+### Added — Production RMM, Patch Management & Fleet Operations
+- **Cross-Platform Patch Management (`Patches & RMM` tab)**: Out-of-band Fleet patch scanning and silent installation for **Windows** (`winget` + cached Windows Update + pending-reboot registry check), **macOS** (`softwareupdate` + Homebrew), and **Linux** (`apt` / `dnf` + `/var/run/reboot-required`). Cached per-device patch summaries persist in SQLite (`device_patch_cache`), with 1-click **Scan All Online**, per-package selection, **Install All**, and live install output console.
+- **1-Click Fleet Agent Updates**: Added `POST /api/devices/{id}/update` and `POST /api/devices/update-all` + an automatic outdated-agent banner on the Fleet Dashboard with **Update All Outdated (N)** and per-card quick-update button.
+- **Remote OS Services Manager**: Live searchable listing and 1-click **Start / Stop / Restart** for Windows (`Get-Service`), macOS (`launchctl`), and Linux (`systemctl`) services with strict service-name validation and self-lockout protection (refuses stopping `KestrelAgent` / `kestrel-agent`).
+- **Saved Script Library & Fleet Runner**: SQLite-backed script vault pre-seeded with 4 OS-targeted maintenance scripts (Windows Disk & Network, Windows Temp & DNS Cleanup, Linux/macOS Disk & Uptime, Linux/macOS Network Check). Supports PowerShell (`-EncodedCommand` UTF-16LE), CMD, Bash, and POSIX sh with bounded timeouts (`5–300s`), 128 KB output caps, and concurrent execution against single devices, Device Groups, or All Online hosts.
+- **Device Groups & Multi-Select Bulk Actions**: Assign devices to named Groups (`Home PCs`, `Work`, `Servers`, etc.), filter Fleet cards by Group chip, and enter **Select** mode to run bulk **Scan Patches**, **Update Agents**, or **Reboot Selected** across up to 64 machines concurrently.
+- **Webhook Alerts (Discord / Slack / ntfy / Generic JSON)**: Configurable alert delivery in **Settings → Webhook Alerts** with event toggles (`Device Offline`, `Device Online`, `Session Started`, `Failed Login / 2FA`, `Patching Completed`), SSRF cloud-metadata blocking (link-local metadata IPs), and 1-click **Send Test Alert**.
+- **Enforced Fleet Policies**: Wired `idle_lock_minutes` (live inactivity auto-lock in Dashboard), `require_6digit_for_quick_support` (enforced on relay `SessionRequest`), and `system_inspector_enabled` (gates Hardware Inspector UI) with interactive controls under **Permissions**.
+- **Unified Semantic Version Bump**: Synced all 13 versioned workspace/installer/workflow files to `v0.3.0` (`versionCode = 300`).
+
 ## [0.2.0] - 2026-12-14
 
 ### Fixed — Desktop Console & Cross-Platform UX

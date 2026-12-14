@@ -34,6 +34,10 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   RotateCw,
+  PackageCheck,
+  ArrowUpCircle,
+  CheckSquare,
+  FolderKanban,
 } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
 import {
@@ -53,6 +57,7 @@ import { SupportLinkModal } from './SupportLinkModal';
 import { RemoteSessionView } from './RemoteSessionView';
 import { SettingsPanel } from './SettingsPanel';
 import { DownloadsPanel } from './DownloadsPanel';
+import { RmmPanel } from './RmmPanel';
 
 interface DashboardProps {
   username: string;
@@ -69,7 +74,7 @@ interface DashboardProps {
   onLogout: () => void;
 }
 
-type NavTab = 'devices' | 'quick_support' | 'downloads' | 'audit' | 'plugins' | 'settings';
+type NavTab = 'devices' | 'rmm' | 'quick_support' | 'downloads' | 'audit' | 'plugins' | 'settings';
 type OsFilter = 'all' | 'windows' | 'macos' | 'linux' | 'online';
 
 export const Dashboard: React.FC<DashboardProps> = ({
@@ -95,6 +100,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [policies, setPolicies] = useState<FleetPolicies | null>(null);
   const [search, setSearch] = useState('');
   const [osFilter, setOsFilter] = useState<OsFilter>('all');
+  const [groupFilter, setGroupFilter] = useState<string>('all');
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedDeviceIds, setSelectedDeviceIds] = useState<string[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [updatingAllAgents, setUpdatingAllAgents] = useState(false);
   const [showSupportModal, setShowSupportModal] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -129,6 +139,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     device: DeviceSummary;
     notes: string;
     tagsText: string;
+    group: string;
     pinned: boolean;
     autoCurtain: boolean;
     autoBlockInput: boolean;
@@ -312,16 +323,67 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
   }, [nav]);
 
+  // Enforce FleetPolicies.idle_lock_minutes (auto-lock vault console after N minutes of inactivity)
+  useEffect(() => {
+    const mins = policies?.idle_lock_minutes ?? 0;
+    if (!mins || mins <= 0) return;
+    let lastActivity = Date.now();
+    const bump = () => {
+      lastActivity = Date.now();
+    };
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'wheel', 'touchstart'];
+    events.forEach((ev) => window.addEventListener(ev, bump, { passive: true }));
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastActivity >= mins * 60_000) {
+        try {
+          sessionStorage.removeItem('kestrel_active_session_v1');
+        } catch {
+          // ignore
+        }
+        api.logout().catch(() => {});
+        setAuthToken(null, true);
+        onLogout();
+      }
+    }, 15_000);
+    return () => {
+      window.clearInterval(timer);
+      events.forEach((ev) => window.removeEventListener(ev, bump));
+    };
+  }, [policies?.idle_lock_minutes, onLogout]);
+
+  const deviceGroups = useMemo(() => {
+    const set = new Set<string>();
+    devices.forEach((d) => {
+      if (d.group && d.group.trim()) set.add(d.group.trim());
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [devices]);
+
+  const isDeviceOutdated = (d: DeviceSummary) => {
+    if (!d.online || d.access_mode !== 'permanent') return false;
+    const b = (d.telemetry?.agent_build || '').trim().replace(/^v/, '');
+    if (!b) return false;
+    return !b.startsWith(serverVersion);
+  };
+
+  const outdatedOnlineDevices = useMemo(
+    () => devices.filter((d) => isDeviceOutdated(d)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [devices, serverVersion]
+  );
+
   const filteredDevices = useMemo(() => {
     const list = devices.filter((d) => {
       if (osFilter === 'online' && !d.online) return false;
       if (osFilter !== 'all' && osFilter !== 'online' && d.os !== osFilter) return false;
+      if (groupFilter !== 'all' && (d.group || '').trim() !== groupFilter) return false;
       if (search.trim()) {
         const q = search.toLowerCase();
         return (
           d.name.toLowerCase().includes(q) ||
           d.device_id.toLowerCase().includes(q) ||
           d.os_version.toLowerCase().includes(q) ||
+          (d.group || '').toLowerCase().includes(q) ||
           (d.tags || []).some((t) => t.toLowerCase().includes(q))
         );
       }
@@ -334,7 +396,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       if (onlineDiff !== 0) return onlineDiff;
       return a.name.localeCompare(b.name);
     });
-  }, [devices, osFilter, search]);
+  }, [devices, osFilter, groupFilter, search]);
 
   const filteredAuditLogs = useMemo(() => {
     if (!auditQuery.trim()) return auditLogs;
@@ -411,6 +473,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       await api.updateDeviceMeta(d.device_id, {
         notes: d.notes || '',
         tags: d.tags || [],
+        group: d.group || '',
         pinned: nextPinned,
         auto_curtain: Boolean(d.auto_curtain),
         auto_block_input: Boolean(d.auto_block_input),
@@ -462,6 +525,72 @@ export const Dashboard: React.FC<DashboardProps> = ({
       showToast(res.message || `Reboot sent to ${device.name}`);
     } catch (e) {
       showToast(e instanceof Error ? e.message : `Failed to reboot ${device.name}`);
+    }
+  };
+
+  const handleUpdateSingleAgent = async (device: DeviceSummary) => {
+    try {
+      const res = await api.updateDeviceAgent(device.device_id);
+      showToast(res.message || `Update triggered on ${device.name}`);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : `Failed to trigger update on ${device.name}`);
+    }
+  };
+
+  const handleUpdateAllAgents = async () => {
+    setUpdatingAllAgents(true);
+    try {
+      const res = await api.updateAllAgents();
+      showToast(
+        res.triggered > 0
+          ? `Triggered self-update on ${res.triggered} outdated agent(s) (${res.skipped_up_to_date} already current)`
+          : `All ${res.skipped_up_to_date} online agents are already on v${serverVersion}`
+      );
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Failed to trigger fleet update');
+    } finally {
+      setUpdatingAllAgents(false);
+    }
+  };
+
+  const handleBulkAction = async (action: 'update' | 'reboot' | 'scan_patches') => {
+    if (selectedDeviceIds.length === 0) return;
+    if (
+      action === 'reboot' &&
+      !window.confirm(
+        `Force-reboot ${selectedDeviceIds.length} selected device(s)? Unsaved work on those machines will be closed.`
+      )
+    ) {
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      const res = await api.bulkDeviceAction(selectedDeviceIds, action);
+      showToast(
+        `Bulk ${action.replace('_', ' ')}: ${res.succeeded}/${res.total} succeeded`
+      );
+      if (action === 'scan_patches') {
+        setNav('rmm');
+      }
+      setSelectMode(false);
+      setSelectedDeviceIds([]);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Bulk action failed');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const savePolicyPatch = async (patch: Partial<FleetPolicies>) => {
+    if (!policies) return;
+    const next: FleetPolicies = { ...policies, ...patch };
+    setPolicies(next);
+    try {
+      const saved = await api.putPolicies(next);
+      setPolicies(saved);
+      showToast('Fleet policy saved');
+    } catch {
+      showToast('Failed to save fleet policy');
     }
   };
 
@@ -593,6 +722,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           {(
             [
               { id: 'devices', label: 'Devices', icon: Monitor },
+              { id: 'rmm', label: 'Patches & RMM', icon: PackageCheck },
               { id: 'quick_support', label: 'Quick Support', icon: LifeBuoy },
               { id: 'downloads', label: 'Installers', icon: Download },
               { id: 'audit', label: 'Activity', icon: ScrollText },
@@ -801,7 +931,23 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     {onlineCount} online
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectMode((v) => !v);
+                      setSelectedDeviceIds([]);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition ${
+                      selectMode
+                        ? 'bg-sky-500/15 border-sky-500/40 text-sky-400'
+                        : 'bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
+                    }`}
+                    title="Select multiple devices for bulk patch scans, updates, or reboots"
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    {selectMode ? `Selected (${selectedDeviceIds.length})` : 'Select'}
+                  </button>
                   <button
                     type="button"
                     onClick={toggleGlobalAlwaysPrivate}
@@ -824,6 +970,116 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* Outdated Fleet Agents Banner (1-Click Update All) */}
+              {outdatedOnlineDevices.length > 0 && (
+                <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-amber-300">
+                    <ArrowUpCircle className="w-4 h-4 shrink-0" />
+                    <span>
+                      <strong>{outdatedOnlineDevices.length}</strong> online agent
+                      {outdatedOnlineDevices.length === 1 ? '' : 's'} running an older build than server{' '}
+                      <span className="font-mono">v{serverVersion}</span>.
+                    </span>
+                  </div>
+                  <button
+                    onClick={() => void handleUpdateAllAgents()}
+                    disabled={updatingAllAgents}
+                    className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <ArrowUpCircle className="w-3.5 h-3.5" />
+                    {updatingAllAgents
+                      ? 'Updating…'
+                      : `Update All Outdated (${outdatedOnlineDevices.length})`}
+                  </button>
+                </div>
+              )}
+
+              {/* Device Group Filter Chips */}
+              {deviceGroups.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="text-[11px] text-[var(--k-text-muted)] inline-flex items-center gap-1 mr-1">
+                    <FolderKanban className="w-3.5 h-3.5" /> Groups:
+                  </span>
+                  <button
+                    onClick={() => setGroupFilter('all')}
+                    className={`px-2.5 py-1 rounded-md border text-xs transition ${
+                      groupFilter === 'all'
+                        ? 'bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] border-transparent font-medium'
+                        : 'bg-[var(--k-surface)] border-[var(--k-border)] text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
+                    }`}
+                  >
+                    All
+                  </button>
+                  {deviceGroups.map((g) => (
+                    <button
+                      key={g}
+                      onClick={() => setGroupFilter(g)}
+                      className={`px-2.5 py-1 rounded-md border text-xs transition ${
+                        groupFilter === g
+                          ? 'bg-[var(--k-accent-bg)] text-[var(--k-accent-fg)] border-transparent font-medium'
+                          : 'bg-[var(--k-surface)] border-[var(--k-border)] text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
+                      }`}
+                    >
+                      {g}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Multi-Select Bulk Action Bar */}
+              {selectMode && (
+                <div className="px-3.5 py-2.5 rounded-xl bg-sky-500/10 border border-sky-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2.5">
+                    <span className="font-semibold text-sky-300">
+                      {selectedDeviceIds.length} device(s) selected
+                    </span>
+                    <button
+                      onClick={() =>
+                        setSelectedDeviceIds(
+                          filteredDevices
+                            .filter((d) => d.online && d.access_mode === 'permanent')
+                            .map((d) => d.device_id)
+                        )
+                      }
+                      className="text-[11px] underline text-sky-300 hover:text-sky-200"
+                    >
+                      Select all online
+                    </button>
+                    {selectedDeviceIds.length > 0 && (
+                      <button
+                        onClick={() => setSelectedDeviceIds([])}
+                        className="text-[11px] text-[var(--k-text-muted)] hover:text-[var(--k-text)]"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      disabled={selectedDeviceIds.length === 0 || bulkBusy}
+                      onClick={() => void handleBulkAction('scan_patches')}
+                      className="px-2.5 py-1 rounded-md bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] disabled:opacity-40 text-xs font-medium"
+                    >
+                      Scan Patches
+                    </button>
+                    <button
+                      disabled={selectedDeviceIds.length === 0 || bulkBusy}
+                      onClick={() => void handleBulkAction('update')}
+                      className="px-2.5 py-1 rounded-md bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] disabled:opacity-40 text-xs font-medium"
+                    >
+                      Update Agents
+                    </button>
+                    <button
+                      disabled={selectedDeviceIds.length === 0 || bulkBusy}
+                      onClick={() => void handleBulkAction('reboot')}
+                      className="px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 disabled:opacity-40 text-xs font-medium"
+                    >
+                      Reboot Selected
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {filteredDevices.length === 0 ? (
                 <div className="p-8 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] text-center space-y-4">
@@ -880,6 +1136,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="flex items-center gap-2 min-w-0" title={d.device_id}>
+                            {selectMode && d.access_mode === 'permanent' && (
+                              <input
+                                type="checkbox"
+                                checked={selectedDeviceIds.includes(d.device_id)}
+                                onChange={(e) => {
+                                  setSelectedDeviceIds((prev) =>
+                                    e.target.checked
+                                      ? [...prev, d.device_id]
+                                      : prev.filter((id) => id !== d.device_id)
+                                  );
+                                }}
+                                aria-label={`Select ${d.name}`}
+                                className="accent-sky-500 shrink-0"
+                              />
+                            )}
                             <span
                               className={`w-2 h-2 rounded-full shrink-0 ${
                                 d.online ? 'bg-emerald-500' : 'bg-zinc-600'
@@ -889,6 +1160,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--k-bg)] border border-[var(--k-border)] text-[var(--k-text-muted)] capitalize shrink-0">
                               {d.os}
                             </span>
+                            {d.group && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 border border-sky-500/25 text-sky-400 shrink-0">
+                                {d.group}
+                              </span>
+                            )}
                             {d.access_mode === 'quick_one_time' && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-500 shrink-0">
                                 Temporary
@@ -936,6 +1212,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                   device: d,
                                   notes: d.notes || '',
                                   tagsText: (d.tags || []).join(', '),
+                                  group: d.group || '',
                                   pinned: Boolean(d.pinned),
                                   autoCurtain: Boolean(d.auto_curtain),
                                   autoBlockInput: Boolean(d.auto_block_input),
@@ -943,11 +1220,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 })
                               }
                               aria-label={`Edit settings and privacy for ${d.name}`}
-                              title="Notes, Tags & Auto-Privacy"
+                              title="Group, Notes, Tags & Auto-Privacy"
                               className="p-1 rounded text-[var(--k-text-subtle)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-2)]"
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
+                            {isDeviceOutdated(d) && (
+                              <button
+                                onClick={() => void handleUpdateSingleAgent(d)}
+                                aria-label={`Update agent on ${d.name}`}
+                                title={`Update Host Agent to v${serverVersion} now`}
+                                className="p-1 rounded text-amber-400 hover:bg-amber-500/15"
+                              >
+                                <ArrowUpCircle className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             {d.online && d.access_mode === 'permanent' && (
                               <button
                                 onClick={() => void handleRebootDevice(d)}
@@ -1028,7 +1315,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           </div>
                         )}
 
-                        <div className="grid grid-cols-4 gap-1.5 pt-0.5">
+                        <div
+                          className={`grid ${
+                            d.online && policies?.system_inspector_enabled === false
+                              ? 'grid-cols-3'
+                              : 'grid-cols-4'
+                          } gap-1.5 pt-0.5`}
+                        >
                           {d.online ? (
                             <>
                               <button
@@ -1038,14 +1331,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 <MonitorPlay className="w-3.5 h-3.5" />
                                 Connect
                               </button>
-                              <button
-                                onClick={() => startConnect(d, 'info', true)}
-                                className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1"
-                                title="Background System Info — Hardware, Serial Number, Disks & Processes (No Screen Stream)"
-                              >
-                                <Cpu className="w-3.5 h-3.5" />
-                                Info
-                              </button>
+                              {policies?.system_inspector_enabled !== false && (
+                                <button
+                                  onClick={() => startConnect(d, 'info', true)}
+                                  className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1"
+                                  title="Background System Info — Hardware, Serial Number, Disks & Processes (No Screen Stream)"
+                                >
+                                  <Cpu className="w-3.5 h-3.5" />
+                                  Info
+                                </button>
+                              )}
                               <button
                                 onClick={() => startConnect(d, 'terminal', true)}
                                 className="py-1.5 rounded-lg bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border)] text-xs font-medium flex items-center justify-center gap-1"
@@ -1102,6 +1397,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 </div>
               )}
             </div>
+          )}
+
+          {nav === 'rmm' && (
+            <RmmPanel
+              devices={devices}
+              onToast={showToast}
+              onRebootDevice={(d) => void handleRebootDevice(d)}
+            />
           )}
 
           {nav === 'quick_support' && (
@@ -1335,6 +1638,68 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   );
                 })}
               </div>
+
+              {/* Fleet Security Policies (enforced live on server & console) */}
+              {policies && (
+                <div className="p-4 rounded-xl bg-[var(--k-surface)] border border-[var(--k-border)] space-y-3">
+                  <div className="text-sm font-semibold">Fleet Security &amp; Session Policies</div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                    <label className="p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex items-center justify-between gap-2 cursor-pointer">
+                      <span>
+                        <strong className="block">Require 6-Digit Quick Support Code</strong>
+                        <span className="text-[11px] text-[var(--k-text-muted)]">
+                          Enforced on relay &amp; host for temporary guests.
+                        </span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={policies.require_6digit_for_quick_support}
+                        onChange={(e) =>
+                          void savePolicyPatch({
+                            require_6digit_for_quick_support: e.target.checked,
+                          })
+                        }
+                      />
+                    </label>
+                    <label className="p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex items-center justify-between gap-2 cursor-pointer">
+                      <span>
+                        <strong className="block">System Hardware Inspector</strong>
+                        <span className="text-[11px] text-[var(--k-text-muted)]">
+                          Enable hardware, serial, disk &amp; process inventory.
+                        </span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={policies.system_inspector_enabled}
+                        onChange={(e) =>
+                          void savePolicyPatch({ system_inspector_enabled: e.target.checked })
+                        }
+                      />
+                    </label>
+                    <div className="p-3 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] flex items-center justify-between gap-2">
+                      <span>
+                        <strong className="block">Console Idle Auto-Lock</strong>
+                        <span className="text-[11px] text-[var(--k-text-muted)]">
+                          Auto-sign out inactive dashboard sessions.
+                        </span>
+                      </span>
+                      <select
+                        value={policies.idle_lock_minutes}
+                        onChange={(e) =>
+                          void savePolicyPatch({ idle_lock_minutes: Number(e.target.value) })
+                        }
+                        className="px-2 py-1 rounded bg-[var(--k-surface)] border border-[var(--k-border)] text-xs"
+                      >
+                        <option value={0}>Off</option>
+                        <option value={5}>5 min</option>
+                        <option value={15}>15 min</option>
+                        <option value={30}>30 min</option>
+                        <option value={60}>60 min</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1359,6 +1724,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
             className="w-full max-w-md bg-[var(--k-surface)] border border-[var(--k-border)] rounded-xl p-5 space-y-3.5"
           >
             <h2 className="text-sm font-semibold">Settings &amp; Privacy — {editingMeta.device.name}</h2>
+            <div>
+              <label className="block text-xs text-[var(--k-text-muted)] mb-1">
+                Device Group (for filtering &amp; bulk actions)
+              </label>
+              <input
+                type="text"
+                value={editingMeta.group}
+                onChange={(e) => setEditingMeta({ ...editingMeta, group: e.target.value })}
+                placeholder="e.g. Home PCs, Work, Servers, Macs"
+                className="w-full px-3 py-2 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] text-xs"
+              />
+            </div>
             <div>
               <label className="block text-xs text-[var(--k-text-muted)] mb-1">
                 Tags (comma-separated)
@@ -1446,6 +1823,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     await api.updateDeviceMeta(editingMeta.device.device_id, {
                       notes: editingMeta.notes,
                       tags,
+                      group: editingMeta.group.trim(),
                       pinned: editingMeta.pinned,
                       auto_curtain: editingMeta.autoCurtain,
                       auto_block_input: editingMeta.autoBlockInput,

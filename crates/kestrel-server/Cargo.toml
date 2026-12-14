@@ -27,3 +27,5 @@ hmac = "0.12"
 sha1 = "0.10"
 sha2.workspace = true
 futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json"] }

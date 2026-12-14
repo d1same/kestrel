@@ -176,6 +176,8 @@ pub struct DeviceSummary {
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
+    pub group: String,
+    #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
     pub auto_curtain: bool,
@@ -256,10 +258,22 @@ pub enum SignalMessage {
     WakeOnLan {
         mac_address: String,
     },
-    /// Authenticated out-of-band host maintenance action (e.g. `"reboot"`) from Fleet Dashboard
-    /// so operators can reboot Windows/macOS/Linux hosts even without opening a remote desktop session.
+    /// Authenticated out-of-band host maintenance action (e.g. `"reboot"`, `"update_now"`) from Fleet Dashboard
+    /// so operators can reboot or update Windows/macOS/Linux hosts even without opening a remote desktop session.
     HostAction {
         action: String,
+    },
+    /// Authenticated out-of-band Fleet RMM request (Patch Management, Services, Saved Scripts).
+    RmmRequest {
+        request_id: String,
+        op: RmmOp,
+    },
+    /// Result of a Fleet RMM request sent back by a Permanent Host Agent.
+    RmmResponse {
+        request_id: String,
+        ok: bool,
+        payload_json: String,
+        error: Option<String>,
     },
     /// Live ping/pong for latency display.
     Ping {
@@ -490,6 +504,82 @@ pub struct AuditLogEntry {
     pub device_id: Option<String>,
     pub remote_ip: Option<String>,
     pub details: String,
+}
+
+/// Out-of-band Fleet RMM operations executed by Permanent Host Agents.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RmmOp {
+    ScanUpdates,
+    InstallUpdates {
+        #[serde(default)]
+        packages: Vec<String>,
+        #[serde(default)]
+        include_os: bool,
+    },
+    ListServices,
+    ServiceAction {
+        name: String,
+        action: String,
+    },
+    RunScript {
+        shell: String,
+        script: String,
+        #[serde(default = "default_rmm_script_timeout")]
+        timeout_secs: u16,
+    },
+}
+
+fn default_rmm_script_timeout() -> u16 {
+    60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingPatch {
+    pub id: String,
+    pub name: String,
+    pub current_version: String,
+    pub available_version: String,
+    pub source: String,
+    #[serde(default)]
+    pub is_security: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchScanReport {
+    pub checked_at: String,
+    pub package_manager: String,
+    pub updates: Vec<PendingPatch>,
+    pub reboot_required: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchInstallResult {
+    pub ok: bool,
+    pub installed_count: usize,
+    pub reboot_required: bool,
+    pub summary: String,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceInfo {
+    pub name: String,
+    pub display_name: String,
+    pub status: String,
+    pub start_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptRunResult {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+    pub timed_out: bool,
 }
 
 /// Portal bootstrap configuration embedded into a downloaded installer or executable filename

@@ -44,6 +44,28 @@ pub struct StoredAuthSession {
     pub expires_at: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SavedScriptRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub shell: String,
+    pub os_target: String,
+    pub body: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredPatchCache {
+    pub device_id: String,
+    pub checked_at: String,
+    pub pending_count: i64,
+    pub security_count: i64,
+    pub reboot_required: bool,
+    pub report_json: String,
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -118,11 +140,33 @@ impl Database {
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS saved_scripts (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                shell TEXT NOT NULL,
+                os_target TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS device_patch_cache (
+                device_id TEXT PRIMARY KEY,
+                checked_at TEXT NOT NULL,
+                pending_count INTEGER NOT NULL DEFAULT 0,
+                security_count INTEGER NOT NULL DEFAULT 0,
+                reboot_required INTEGER NOT NULL DEFAULT 0,
+                report_json TEXT NOT NULL
+            );
             ",
         )?;
-        Ok(Self {
+        let db = Self {
             conn: Mutex::new(conn),
-        })
+        };
+        let _ = db.seed_default_scripts_once();
+        Ok(db)
     }
 
     pub fn has_admin(&self) -> Result<bool> {
@@ -693,5 +737,190 @@ impl Database {
             params![username],
         )?;
         Ok(count)
+    }
+
+    fn seed_default_scripts_once(&self) -> Result<()> {
+        if self.get_setting("rmm_scripts_seeded_v1")?.is_some() {
+            return Ok(());
+        }
+        let existing = self.list_saved_scripts()?;
+        if existing.is_empty() {
+            let now = Utc::now().to_rfc3339();
+            let defaults = [
+                (
+                    "preset_win_disk_usage",
+                    "Windows Disk & Network Check",
+                    "Shows free/used drive space, active IPv4 addresses, and internet reachability.",
+                    "powershell",
+                    "windows",
+                    "Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='UsedGB';E={[math]::Round($_.Used/1GB,1)}}, @{N='FreeGB';E={[math]::Round($_.Free/1GB,1)}} | Format-Table -AutoSize; Get-NetIPAddress -AddressFamily IPv4 | Where-Object {$_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*'} | Select-Object InterfaceAlias, IPAddress | Format-Table -AutoSize",
+                ),
+                (
+                    "preset_win_temp_clean",
+                    "Windows Temp & DNS Cleanup",
+                    "Clears stale temp files and flushes Windows DNS resolver cache.",
+                    "powershell",
+                    "windows",
+                    "ipconfig /flushdns; $before = (Get-ChildItem $env:TEMP -Recurse -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum; Remove-Item \"$env:TEMP\\*\" -Recurse -Force -ErrorAction SilentlyContinue; Write-Host \"Cleaned TEMP (~$([math]::Round($before/1MB,1)) MB reclaimed) and flushed DNS.\"",
+                ),
+                (
+                    "preset_unix_health",
+                    "Linux / macOS Disk & Uptime",
+                    "Prints uptime, mounted disk usage, and top 10 memory-consuming processes.",
+                    "bash",
+                    "unix",
+                    "uptime; echo '--- Disks ---'; df -h; echo '--- Top Memory ---'; ps aux | sort -rk 4 | head -n 11",
+                ),
+                (
+                    "preset_unix_network",
+                    "Linux / macOS Network & DNS Check",
+                    "Shows active network interfaces and verifies external connectivity.",
+                    "bash",
+                    "unix",
+                    "(ip -brief addr 2>/dev/null || ifconfig | grep 'inet '); ping -c 2 cloudflare.com",
+                ),
+            ];
+            for (id, name, desc, shell, os_target, body) in defaults {
+                let _ = self.upsert_saved_script(&SavedScriptRecord {
+                    id: id.into(),
+                    name: name.into(),
+                    description: desc.into(),
+                    shell: shell.into(),
+                    os_target: os_target.into(),
+                    body: body.into(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                });
+            }
+        }
+        let _ = self.set_setting("rmm_scripts_seeded_v1", "1");
+        Ok(())
+    }
+
+    pub fn list_saved_scripts(&self) -> Result<Vec<SavedScriptRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, shell, os_target, body, created_at, updated_at
+             FROM saved_scripts ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SavedScriptRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                shell: r.get(3)?,
+                os_target: r.get(4)?,
+                body: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_saved_script(&self, id: &str) -> Result<Option<SavedScriptRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let rec = conn
+            .query_row(
+                "SELECT id, name, description, shell, os_target, body, created_at, updated_at
+                 FROM saved_scripts WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(SavedScriptRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        description: r.get(2)?,
+                        shell: r.get(3)?,
+                        os_target: r.get(4)?,
+                        body: r.get(5)?,
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn upsert_saved_script(&self, rec: &SavedScriptRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO saved_scripts (id, name, description, shell, os_target, body, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                shell = excluded.shell,
+                os_target = excluded.os_target,
+                body = excluded.body,
+                updated_at = excluded.updated_at",
+            params![
+                rec.id,
+                rec.name,
+                rec.description,
+                rec.shell,
+                rec.os_target,
+                rec.body,
+                rec.created_at,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_saved_script(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute("DELETE FROM saved_scripts WHERE id = ?1", params![id])?;
+        Ok(rows > 0)
+    }
+
+    pub fn upsert_patch_cache(&self, rec: &StoredPatchCache) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO device_patch_cache (device_id, checked_at, pending_count, security_count, reboot_required, report_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(device_id) DO UPDATE SET
+                checked_at = excluded.checked_at,
+                pending_count = excluded.pending_count,
+                security_count = excluded.security_count,
+                reboot_required = excluded.reboot_required,
+                report_json = excluded.report_json",
+            params![
+                rec.device_id,
+                rec.checked_at,
+                rec.pending_count,
+                rec.security_count,
+                if rec.reboot_required { 1 } else { 0 },
+                rec.report_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_patch_caches(&self) -> Result<Vec<StoredPatchCache>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT device_id, checked_at, pending_count, security_count, reboot_required, report_json
+             FROM device_patch_cache",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(StoredPatchCache {
+                device_id: r.get(0)?,
+                checked_at: r.get(1)?,
+                pending_count: r.get(2)?,
+                security_count: r.get(3)?,
+                reboot_required: r.get::<_, i64>(4)? != 0,
+                report_json: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 }
