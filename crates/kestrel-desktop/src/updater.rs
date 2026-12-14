@@ -151,20 +151,26 @@ fn resolve_same_origin_artifact(
     validate_same_origin(base_url, target, allow_http)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStatus {
+    UpToDate,
+    StagedReady,
+    NeedsManualInstall,
+}
+
 /// Checks `<server_base>/api/downloads/manifest.json` for a newer Windows (`kestrel-desktop.exe`),
 /// macOS (`kestrel-desktop-macos`), or Linux (`kestrel-desktop-linux`) Console build.
-/// Returns `Ok(true)` if an update was downloaded, SHA-256 verified, and swapped on disk.
-pub fn check_and_stage_update(server_url: &str) -> anyhow::Result<bool> {
+pub fn check_and_stage_update(server_url: &str) -> anyhow::Result<UpdateStatus> {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = server_url;
-        Ok(false)
+        Ok(UpdateStatus::UpToDate)
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
         if std::env::var_os("KESTREL_NO_AUTO_UPDATE").is_some() {
-            return Ok(false);
+            return Ok(UpdateStatus::UpToDate);
         }
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -189,15 +195,15 @@ pub fn check_and_stage_update(server_url: &str) -> anyhow::Result<bool> {
 
         let resp = client.get(manifest_url).send()?;
         if !resp.status().is_success() {
-            return Ok(false);
+            return Ok(UpdateStatus::UpToDate);
         }
         let manifest: DownloadManifest = resp.json()?;
         let artifact_name = platform_desktop_filename();
         let Some(entry) = manifest.artifacts.get(artifact_name) else {
-            return Ok(false);
+            return Ok(UpdateStatus::UpToDate);
         };
         let Some(expected_sha) = entry.sha256.as_deref() else {
-            return Ok(false);
+            return Ok(UpdateStatus::UpToDate);
         };
 
         if let Some(ref remote_ver) = entry.version {
@@ -205,7 +211,7 @@ pub fn check_and_stage_update(server_url: &str) -> anyhow::Result<bool> {
                 (parse_semver(remote_ver), parse_semver(env!("CARGO_PKG_VERSION")))
             {
                 if rem < cur {
-                    return Ok(false);
+                    return Ok(UpdateStatus::UpToDate);
                 }
             }
         }
@@ -213,7 +219,7 @@ pub fn check_and_stage_update(server_url: &str) -> anyhow::Result<bool> {
         let current_exe = std::env::current_exe()?;
         let current_bytes = std::fs::read(&current_exe)?;
         if sha256_bytes(&current_bytes).eq_ignore_ascii_case(expected_sha) {
-            return Ok(false);
+            return Ok(UpdateStatus::UpToDate);
         }
 
         let dl_url = resolve_same_origin_artifact(
@@ -224,21 +230,33 @@ pub fn check_and_stage_update(server_url: &str) -> anyhow::Result<bool> {
         )?;
         let dl_resp = client.get(dl_url).send()?;
         if !dl_resp.status().is_success() {
-            return Ok(false);
+            return Ok(UpdateStatus::UpToDate);
         }
         let new_bytes = dl_resp.bytes()?;
         if new_bytes.len() < 16 * 1024 || new_bytes.len() > 64 * 1024 * 1024 {
-            return Ok(false);
+            return Ok(UpdateStatus::UpToDate);
         }
         if !has_valid_magic(&new_bytes) {
-            return Ok(false);
+            return Ok(UpdateStatus::UpToDate);
         }
         if !sha256_bytes(&new_bytes).eq_ignore_ascii_case(expected_sha) {
-            return Ok(false);
+            return Ok(UpdateStatus::UpToDate);
         }
 
-        stage_and_swap(&current_exe, &new_bytes)?;
-        Ok(true)
+        match stage_and_swap(&current_exe, &new_bytes) {
+            Ok(()) => Ok(UpdateStatus::StagedReady),
+            Err(e) => {
+                let is_perm = e
+                    .downcast_ref::<std::io::Error>()
+                    .map(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+                    .unwrap_or(false);
+                if is_perm {
+                    Ok(UpdateStatus::NeedsManualInstall)
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 }
 

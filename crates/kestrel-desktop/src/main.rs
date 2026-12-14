@@ -11,6 +11,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 use tao::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
@@ -43,6 +44,7 @@ enum UserEvent {
     Navigate(String),
     ToggleFullscreen(Option<WindowId>),
     MinimizeWindow(Option<WindowId>),
+    FinishMinimize(WindowId),
     ShowLauncher,
     SpreadMonitors {
         origin: String,
@@ -54,6 +56,7 @@ enum UserEvent {
         monitor_idx: usize,
     },
     UpdateReady,
+    UpdateNeedsInstaller,
     RestartApp,
 }
 
@@ -338,11 +341,19 @@ const DESKTOP_INIT_SCRIPT: &str = r#"
 
 type SavedWindowBounds = Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>;
 
-fn minimize_window(win: &Window) {
+#[derive(Default)]
+struct WindowUiState {
+    saved_bounds: SavedWindowBounds,
+    reenter_fs_on_restore: bool,
+    minimize_in_flight: bool,
+    minimized_at: Option<Instant>,
+}
+
+fn perform_native_minimize(win: &Window) {
     #[cfg(windows)]
     {
-        // Bypass tao's Windows `set_minimized(true)` bug where `apply_diff` calls `SW_SHOW`
-        // right after `SW_MINIMIZE` when `WindowFlags::VISIBLE` is set.
+        // Call Win32 ShowWindow(SW_MINIMIZE) directly, bypassing tao's `apply_diff`
+        // bug where `SW_SHOW` immediately runs after `SW_MINIMIZE` when `VISIBLE` is set.
         use tao::platform::windows::WindowExtWindows;
         use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
         unsafe {
@@ -355,14 +366,67 @@ fn minimize_window(win: &Window) {
     }
 }
 
-fn toggle_window_fullscreen(win: &Window, wv: &WebView, saved_bounds: &mut SavedWindowBounds) {
+fn start_minimize_window(
+    win: &Window,
+    win_id: WindowId,
+    state: &mut WindowUiState,
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+    if win.fullscreen().is_some() {
+        // Cross-platform fix (Windows 11 DWM + macOS Cocoa + Linux GNOME/KWin):
+        // All 3 desktop OSes block or fight minimizing while native/borderless fullscreen is active.
+        // Exit fullscreen briefly so OS window flags/taskbar/dock state reset, then minimize cleanly
+        // and automatically re-enter fullscreen when restored from taskbar/dock!
+        state.reenter_fs_on_restore = true;
+        state.minimize_in_flight = true;
+        state.minimized_at = None;
+        win.set_fullscreen(None);
+        let p = proxy.clone();
+        std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            let delay = Duration::from_millis(380);
+            #[cfg(not(target_os = "macos"))]
+            let delay = Duration::from_millis(60);
+            std::thread::sleep(delay);
+            let _ = p.send_event(UserEvent::FinishMinimize(win_id));
+        });
+    } else {
+        state.reenter_fs_on_restore = false;
+        state.minimize_in_flight = false;
+        state.minimized_at = None;
+        perform_native_minimize(win);
+    }
+}
+
+fn maybe_restore_fullscreen_after_minimize(win: &Window, wv: &WebView, state: &mut WindowUiState) {
+    if !state.reenter_fs_on_restore || state.minimize_in_flight {
+        return;
+    }
+    let Some(t) = state.minimized_at else {
+        return;
+    };
+    if t.elapsed() < Duration::from_millis(300) || win.is_minimized() {
+        return;
+    }
+    state.reenter_fs_on_restore = false;
+    state.minimized_at = None;
+    win.set_fullscreen(Some(Fullscreen::Borderless(None)));
+    let _ = wv.evaluate_script(
+        "window.__KESTREL_FULLSCREEN__=true;window.dispatchEvent(new CustomEvent('kestrel-fullscreen-change',{detail:{fullscreen:true}}));",
+    );
+}
+
+fn toggle_window_fullscreen(win: &Window, wv: &WebView, state: &mut WindowUiState) {
+    state.reenter_fs_on_restore = false;
+    state.minimize_in_flight = false;
+    state.minimized_at = None;
     let currently_fs = win.fullscreen().is_some();
     if !currently_fs {
         if !win.is_maximized() {
             if let Ok(pos) = win.outer_position() {
                 let sz = win.inner_size();
                 if sz.width >= 400 && sz.height >= 300 {
-                    *saved_bounds = Some((pos, sz));
+                    state.saved_bounds = Some((pos, sz));
                 }
             }
         } else {
@@ -378,7 +442,7 @@ fn toggle_window_fullscreen(win: &Window, wv: &WebView, saved_bounds: &mut Saved
         win.set_maximized(false);
         win.set_decorations(true);
         win.set_resizable(true);
-        if let Some((pos, sz)) = *saved_bounds {
+        if let Some((pos, sz)) = state.saved_bounds {
             win.set_inner_size(sz);
             win.set_outer_position(pos);
         } else {
@@ -451,9 +515,16 @@ fn main() -> anyhow::Result<()> {
             loop {
                 let target = upd_origin.lock().unwrap().clone();
                 if let Some(url) = target {
-                    if let Ok(true) = updater::check_and_stage_update(&url) {
-                        let _ = upd_proxy.send_event(UserEvent::UpdateReady);
-                        break;
+                    match updater::check_and_stage_update(&url) {
+                        Ok(updater::UpdateStatus::StagedReady) => {
+                            let _ = upd_proxy.send_event(UserEvent::UpdateReady);
+                            break;
+                        }
+                        Ok(updater::UpdateStatus::NeedsManualInstall) => {
+                            let _ = upd_proxy.send_event(UserEvent::UpdateNeedsInstaller);
+                            break;
+                        }
+                        _ => {}
                     }
                     std::thread::sleep(std::time::Duration::from_secs(4 * 3600));
                 } else {
@@ -554,9 +625,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     let webview = builder.build(&window)?;
-    let mut main_saved_bounds: SavedWindowBounds = None;
-    let mut secondary_windows: HashMap<WindowId, (Window, WebView, SavedWindowBounds)> =
-        HashMap::new();
+    let mut main_ui_state = WindowUiState::default();
+    let mut secondary_windows: HashMap<WindowId, (Window, WebView, WindowUiState)> = HashMap::new();
     let loop_proxy = proxy.clone();
 
     event_loop.run(move |event, elwt, control_flow| {
@@ -574,23 +644,49 @@ fn main() -> anyhow::Result<()> {
                     secondary_windows.remove(&window_id);
                 }
             }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Focused(true) | WindowEvent::Resized(_),
+                ..
+            } => {
+                if window_id == main_window_id {
+                    maybe_restore_fullscreen_after_minimize(
+                        &window,
+                        &webview,
+                        &mut main_ui_state,
+                    );
+                } else if let Some((swin, swv, sstate)) = secondary_windows.get_mut(&window_id) {
+                    maybe_restore_fullscreen_after_minimize(swin, swv, sstate);
+                }
+            }
             Event::UserEvent(UserEvent::Navigate(url)) => {
                 let _ = webview.load_url(&url);
             }
             Event::UserEvent(UserEvent::ToggleFullscreen(target_id)) => {
                 let tid = target_id.unwrap_or(main_window_id);
                 if tid == main_window_id {
-                    toggle_window_fullscreen(&window, &webview, &mut main_saved_bounds);
-                } else if let Some((swin, swv, sbounds)) = secondary_windows.get_mut(&tid) {
-                    toggle_window_fullscreen(swin, swv, sbounds);
+                    toggle_window_fullscreen(&window, &webview, &mut main_ui_state);
+                } else if let Some((swin, swv, sstate)) = secondary_windows.get_mut(&tid) {
+                    toggle_window_fullscreen(swin, swv, sstate);
                 }
             }
             Event::UserEvent(UserEvent::MinimizeWindow(target_id)) => {
                 let tid = target_id.unwrap_or(main_window_id);
                 if tid == main_window_id {
-                    minimize_window(&window);
-                } else if let Some((swin, _, _)) = secondary_windows.get(&tid) {
-                    minimize_window(swin);
+                    start_minimize_window(&window, main_window_id, &mut main_ui_state, &loop_proxy);
+                } else if let Some((swin, _, sstate)) = secondary_windows.get_mut(&tid) {
+                    start_minimize_window(swin, tid, sstate, &loop_proxy);
+                }
+            }
+            Event::UserEvent(UserEvent::FinishMinimize(tid)) => {
+                if tid == main_window_id {
+                    perform_native_minimize(&window);
+                    main_ui_state.minimize_in_flight = false;
+                    main_ui_state.minimized_at = Some(Instant::now());
+                } else if let Some((swin, _, sstate)) = secondary_windows.get_mut(&tid) {
+                    perform_native_minimize(swin);
+                    sstate.minimize_in_flight = false;
+                    sstate.minimized_at = Some(Instant::now());
                 }
             }
             Event::UserEvent(UserEvent::ShowLauncher) => {
@@ -671,7 +767,7 @@ fn main() -> anyhow::Result<()> {
                         .with_url(&target_url)
                         .build(&sec_win);
                     if let Ok(wv) = sec_wv {
-                        secondary_windows.insert(sec_id, (sec_win, wv, None));
+                        secondary_windows.insert(sec_id, (sec_win, wv, WindowUiState::default()));
                     }
                 }
             }
@@ -717,7 +813,7 @@ fn main() -> anyhow::Result<()> {
                         .with_url(&url)
                         .build(&sec_win)
                     {
-                        secondary_windows.insert(sec_id, (sec_win, wv, None));
+                        secondary_windows.insert(sec_id, (sec_win, wv, WindowUiState::default()));
                     }
                 }
             }
@@ -731,6 +827,19 @@ fn main() -> anyhow::Result<()> {
                         b.innerHTML = '<span>Kestrel Console updated</span><button id="ksl-upd-btn" style="background:#fafafa;color:#09090b;border:none;border-radius:8px;padding:5px 10px;font-size:11px;font-weight:600;cursor:pointer;">Restart</button><button id="ksl-upd-x" style="background:none;border:none;color:#a1a1aa;cursor:pointer;font-size:14px;padding:0 2px;">×</button>';
                         document.body.appendChild(b);
                         document.getElementById('ksl-upd-btn').onclick = function(){ window.ipc && window.ipc.postMessage('restart_app'); };
+                        document.getElementById('ksl-upd-x').onclick = function(){ b.remove(); };
+                    })();"#,
+                );
+            }
+            Event::UserEvent(UserEvent::UpdateNeedsInstaller) => {
+                let _ = webview.evaluate_script(
+                    r#"(function(){
+                        if (document.getElementById('ksl-upd-banner')) return;
+                        var b = document.createElement('div');
+                        b.id = 'ksl-upd-banner';
+                        b.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:99999;background:#111114;color:#fafafa;border:1px solid #f59e0b55;border-radius:12px;padding:10px 14px;font-family:Inter,system-ui,sans-serif;font-size:12px;display:flex;align-items:center;gap:10px;box-shadow:0 12px 32px rgba(0,0,0,0.45);';
+                        b.innerHTML = '<span>New Kestrel Console available (run Full Installer to update)</span><button id="ksl-upd-x" style="background:none;border:none;color:#a1a1aa;cursor:pointer;font-size:14px;padding:0 2px;">×</button>';
+                        document.body.appendChild(b);
                         document.getElementById('ksl-upd-x').onclick = function(){ b.remove(); };
                     })();"#,
                 );
