@@ -2,6 +2,13 @@
 
 All notable releases of **Kestrel Remote Desktop** are documented here.
 
+## [0.3.6] - 2026-12-15
+
+### Fixed — macOS Post-Reboot LoginWindow Keyboard & Mouse Control
+- **Unblocked Pre-Login Input (`LoginWindow`)**: Removed the hard-blocking `AXIsProcessTrusted()` / `CGPreflightPostEventAccess()` drop in `kestrel-agent` that discarded all mouse clicks and keystrokes at the macOS login screen (where the root `LoginWindow` LaunchAgent has no per-user AX trust), and eliminated per-event Full Disk Access file probes.
+- **Native HID Keycodes & Pre-Login Mach-O Section**: Switched macOS input to `kCGEventSourceStateHIDSystemState` with zero local suppression, embedded Apple's `__CGPreLoginApp,__cgpreloginapp` Mach-O section in `kestrel-agent` (verified in macOS CI), stopped attaching `CGEventKeyboardSetUnicodeString` to standard US ANSI keys / keyups / `LoginWindow` / Secure Event Input password fields, synchronized synthetic modifier `FLAGS_CHANGED` transitions, and routed ASCII `TextInput` (e.g. mobile keyboards) through physical HID keycodes so typing a Mac login password works from both desktop and phone.
+- **Immediate Canvas Focus & Root Safety**: Auto-focused the remote desktop canvas on desktop connect / post-reboot reconnect; skipped macOS `osascript` chat popups when running as root (`LoginWindow`); fixed root macOS clipboard staging directory path.
+
 ## [0.3.5] - 2026-12-15
 
 ### Fixed — Install Regressions From v0.3.4 Hardening

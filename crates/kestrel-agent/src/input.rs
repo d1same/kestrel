@@ -49,13 +49,13 @@ struct HeldModifiers {
     ralt: bool,
     lmeta: bool,
     rmeta: bool,
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     synth_ctrl: bool,
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     synth_alt: bool,
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     synth_shift: bool,
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     synth_meta: bool,
 }
 
@@ -83,56 +83,56 @@ impl HeldModifiers {
         match code {
             "ShiftLeft" => {
                 self.lshift = pressed;
-                #[cfg(any(target_os = "windows", test))]
+                #[cfg(any(target_os = "windows", target_os = "macos", test))]
                 {
                     self.synth_shift = false;
                 }
             }
             "ShiftRight" => {
                 self.rshift = pressed;
-                #[cfg(any(target_os = "windows", test))]
+                #[cfg(any(target_os = "windows", target_os = "macos", test))]
                 {
                     self.synth_shift = false;
                 }
             }
             "ControlLeft" => {
                 self.lctrl = pressed;
-                #[cfg(any(target_os = "windows", test))]
+                #[cfg(any(target_os = "windows", target_os = "macos", test))]
                 {
                     self.synth_ctrl = false;
                 }
             }
             "ControlRight" => {
                 self.rctrl = pressed;
-                #[cfg(any(target_os = "windows", test))]
+                #[cfg(any(target_os = "windows", target_os = "macos", test))]
                 {
                     self.synth_ctrl = false;
                 }
             }
             "AltLeft" => {
                 self.lalt = pressed;
-                #[cfg(any(target_os = "windows", test))]
+                #[cfg(any(target_os = "windows", target_os = "macos", test))]
                 {
                     self.synth_alt = false;
                 }
             }
             "AltRight" => {
                 self.ralt = pressed;
-                #[cfg(any(target_os = "windows", test))]
+                #[cfg(any(target_os = "windows", target_os = "macos", test))]
                 {
                     self.synth_alt = false;
                 }
             }
             "MetaLeft" => {
                 self.lmeta = pressed;
-                #[cfg(any(target_os = "windows", test))]
+                #[cfg(any(target_os = "windows", target_os = "macos", test))]
                 {
                     self.synth_meta = false;
                 }
             }
             "MetaRight" => {
                 self.rmeta = pressed;
-                #[cfg(any(target_os = "windows", test))]
+                #[cfg(any(target_os = "windows", target_os = "macos", test))]
                 {
                     self.synth_meta = false;
                 }
@@ -1126,6 +1126,220 @@ pub fn dom_code_to_macos_vk(code: &str) -> Option<u16> {
     }
 }
 
+/// Expected character produced by a physical US ANSI macOS keycode + Shift state.
+#[cfg(any(target_os = "macos", test))]
+fn macos_us_ansi_char(code: &str, shift: bool) -> Option<char> {
+    if let Some(rest) = code.strip_prefix("Key") {
+        if rest.len() == 1 {
+            let b = rest.as_bytes()[0];
+            if b.is_ascii_uppercase() {
+                return Some(if shift { b as char } else { (b + 32) as char });
+            }
+        }
+    }
+    match (code, shift) {
+        ("Digit1", false) => Some('1'),
+        ("Digit1", true) => Some('!'),
+        ("Digit2", false) => Some('2'),
+        ("Digit2", true) => Some('@'),
+        ("Digit3", false) => Some('3'),
+        ("Digit3", true) => Some('#'),
+        ("Digit4", false) => Some('4'),
+        ("Digit4", true) => Some('$'),
+        ("Digit5", false) => Some('5'),
+        ("Digit5", true) => Some('%'),
+        ("Digit6", false) => Some('6'),
+        ("Digit6", true) => Some('^'),
+        ("Digit7", false) => Some('7'),
+        ("Digit7", true) => Some('&'),
+        ("Digit8", false) => Some('8'),
+        ("Digit8", true) => Some('*'),
+        ("Digit9", false) => Some('9'),
+        ("Digit9", true) => Some('('),
+        ("Digit0", false) => Some('0'),
+        ("Digit0", true) => Some(')'),
+        ("Minus", false) => Some('-'),
+        ("Minus", true) => Some('_'),
+        ("Equal", false) => Some('='),
+        ("Equal", true) => Some('+'),
+        ("BracketLeft", false) => Some('['),
+        ("BracketLeft", true) => Some('{'),
+        ("BracketRight", false) => Some(']'),
+        ("BracketRight", true) => Some('}'),
+        ("Backslash", false) => Some('\\'),
+        ("Backslash", true) => Some('|'),
+        ("Semicolon", false) => Some(';'),
+        ("Semicolon", true) => Some(':'),
+        ("Quote", false) => Some('\''),
+        ("Quote", true) => Some('"'),
+        ("Comma", false) => Some(','),
+        ("Comma", true) => Some('<'),
+        ("Period", false) => Some('.'),
+        ("Period", true) => Some('>'),
+        ("Slash", false) => Some('/'),
+        ("Slash", true) => Some('?'),
+        ("Backquote", false) => Some('`'),
+        ("Backquote", true) => Some('~'),
+        ("Space", _) => Some(' '),
+        _ => None,
+    }
+}
+
+/// Map an ASCII character to its physical macOS ANSI virtual keycode `(kVK_*, needs_shift)`.
+/// Used so `TextInput` (e.g. mobile keyboards) and unmapped keys inject genuine HID keystrokes
+/// that macOS `LoginWindow` and `NSSecureTextField` accept natively.
+#[cfg(any(target_os = "macos", test))]
+fn ascii_char_to_macos_vk(ch: char) -> Option<(u16, bool)> {
+    let (code, shift) = match ch {
+        'a'..='z' => {
+            let upper = (ch as u8 - 32) as char;
+            let code_str = match upper {
+                'A' => "KeyA",
+                'B' => "KeyB",
+                'C' => "KeyC",
+                'D' => "KeyD",
+                'E' => "KeyE",
+                'F' => "KeyF",
+                'G' => "KeyG",
+                'H' => "KeyH",
+                'I' => "KeyI",
+                'J' => "KeyJ",
+                'K' => "KeyK",
+                'L' => "KeyL",
+                'M' => "KeyM",
+                'N' => "KeyN",
+                'O' => "KeyO",
+                'P' => "KeyP",
+                'Q' => "KeyQ",
+                'R' => "KeyR",
+                'S' => "KeyS",
+                'T' => "KeyT",
+                'U' => "KeyU",
+                'V' => "KeyV",
+                'W' => "KeyW",
+                'X' => "KeyX",
+                'Y' => "KeyY",
+                'Z' => "KeyZ",
+                _ => return None,
+            };
+            (code_str, false)
+        }
+        'A'..='Z' => {
+            let code_str = match ch {
+                'A' => "KeyA",
+                'B' => "KeyB",
+                'C' => "KeyC",
+                'D' => "KeyD",
+                'E' => "KeyE",
+                'F' => "KeyF",
+                'G' => "KeyG",
+                'H' => "KeyH",
+                'I' => "KeyI",
+                'J' => "KeyJ",
+                'K' => "KeyK",
+                'L' => "KeyL",
+                'M' => "KeyM",
+                'N' => "KeyN",
+                'O' => "KeyO",
+                'P' => "KeyP",
+                'Q' => "KeyQ",
+                'R' => "KeyR",
+                'S' => "KeyS",
+                'T' => "KeyT",
+                'U' => "KeyU",
+                'V' => "KeyV",
+                'W' => "KeyW",
+                'X' => "KeyX",
+                'Y' => "KeyY",
+                'Z' => "KeyZ",
+                _ => return None,
+            };
+            (code_str, true)
+        }
+        '0' => ("Digit0", false),
+        '1' => ("Digit1", false),
+        '2' => ("Digit2", false),
+        '3' => ("Digit3", false),
+        '4' => ("Digit4", false),
+        '5' => ("Digit5", false),
+        '6' => ("Digit6", false),
+        '7' => ("Digit7", false),
+        '8' => ("Digit8", false),
+        '9' => ("Digit9", false),
+        '!' => ("Digit1", true),
+        '@' => ("Digit2", true),
+        '#' => ("Digit3", true),
+        '$' => ("Digit4", true),
+        '%' => ("Digit5", true),
+        '^' => ("Digit6", true),
+        '&' => ("Digit7", true),
+        '*' => ("Digit8", true),
+        '(' => ("Digit9", true),
+        ')' => ("Digit0", true),
+        '-' => ("Minus", false),
+        '_' => ("Minus", true),
+        '=' => ("Equal", false),
+        '+' => ("Equal", true),
+        '[' => ("BracketLeft", false),
+        '{' => ("BracketLeft", true),
+        ']' => ("BracketRight", false),
+        '}' => ("BracketRight", true),
+        '\\' => ("Backslash", false),
+        '|' => ("Backslash", true),
+        ';' => ("Semicolon", false),
+        ':' => ("Semicolon", true),
+        '\'' => ("Quote", false),
+        '"' => ("Quote", true),
+        ',' => ("Comma", false),
+        '<' => ("Comma", true),
+        '.' => ("Period", false),
+        '>' => ("Period", true),
+        '/' => ("Slash", false),
+        '?' => ("Slash", true),
+        '`' => ("Backquote", false),
+        '~' => ("Backquote", true),
+        ' ' => ("Space", false),
+        '\t' => ("Tab", false),
+        '\n' => ("Enter", false),
+        _ => return None,
+    };
+    dom_code_to_macos_vk(code).map(|vk| (vk, shift))
+}
+
+/// Decide whether a macOS `CGEvent` keyboard press should attach `CGEventKeyboardSetUnicodeString`.
+/// - Never attach on keyup (`!pressed`) or modifier shortcuts (`ctrl`/`alt`/`meta`).
+/// - Never override a physical `CGKeyCode` at `LoginWindow` or while Secure Event Input is active,
+///   because `loginwindow` / `NSSecureTextField` reject or ignore Unicode-overridden synthetic events.
+/// - Omit the override whenever `(code, shift)` natively maps to `key` on US ANSI (all ASCII letters,
+///   digits, and US symbols), keeping events indistinguishable from a physical HID keyboard.
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+fn macos_unicode_override(
+    code: &str,
+    key: &str,
+    pressed: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+    has_physical_vk: bool,
+    login_or_secure: bool,
+) -> Option<char> {
+    if !pressed || ctrl || alt || meta {
+        return None;
+    }
+    let ch = printable_single_char(key)?;
+    if has_physical_vk {
+        if login_or_secure {
+            return None;
+        }
+        if macos_us_ansi_char(code, shift) == Some(ch) {
+            return None;
+        }
+    }
+    Some(ch)
+}
+
 /// Native, 100% thread-safe CoreGraphics (`CGEvent`) input engine for macOS.
 /// Avoids AppKit `NSEvent` and Carbon `TISCopyCurrentKeyboardInputSource` (which crash off the
 /// main thread on macOS 14/15/26) and injects mouse, double-click, scroll, keyboard shortcuts, and
@@ -1133,7 +1347,8 @@ pub fn dom_code_to_macos_vk(code: &str) -> Option<u16> {
 #[cfg(target_os = "macos")]
 mod macos_input {
     use super::{
-        dom_code_to_macos_vk, monitor_bounds, printable_single_char, HeldModifiers, InputCommand,
+        ascii_char_to_macos_vk, dom_code_to_macos_vk, macos_unicode_override, monitor_bounds,
+        printable_single_char, HeldModifiers, InputCommand,
     };
     use kestrel_proto::{MouseBtn, SpecialActionKind};
     use std::ffi::c_void;
@@ -1149,6 +1364,7 @@ mod macos_input {
     }
 
     const K_CG_EVENT_SOURCE_COMBINED: i32 = 0;
+    const K_CG_EVENT_SOURCE_HID_SYSTEM: i32 = 1;
     const K_CG_HID_EVENT_TAP: u32 = 0;
 
     const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
@@ -1179,9 +1395,13 @@ mod macos_input {
     const FLAG_CMD: u64 = 0x0010_0000;
     const FLAG_NON_COALESCED: u64 = 0x0000_0100;
 
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGEventSourceCreate(state_id: i32) -> *const c_void;
+        fn CGEventSourceSetLocalEventsSuppressionInterval(source: *const c_void, seconds: f64);
+        fn CGSessionCopyCurrentDictionary() -> *const c_void;
         fn CGEventCreateMouseEvent(
             source: *const c_void,
             mouse_type: u32,
@@ -1214,7 +1434,61 @@ mod macos_input {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const std::ffi::c_char,
+            encoding: u32,
+        ) -> *const c_void;
         fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "Carbon", kind = "framework")]
+    extern "C" {
+        fn IsSecureEventInputEnabled() -> u8;
+    }
+
+    fn is_login_or_secure_input() -> bool {
+        if unsafe { libc::geteuid() } == 0 {
+            return true;
+        }
+        if unsafe { IsSecureEventInputEnabled() } != 0 {
+            return true;
+        }
+        unsafe {
+            let dict = CGSessionCopyCurrentDictionary();
+            if dict.is_null() {
+                return true;
+            }
+            let key = CFStringCreateWithCString(
+                std::ptr::null(),
+                c"kCGSessionLoginDoneKey".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let login_done = if !key.is_null() {
+                let val = CFDictionaryGetValue(dict, key);
+                CFRelease(key);
+                !val.is_null() && CFBooleanGetValue(val) != 0
+            } else {
+                true
+            };
+            CFRelease(dict);
+            !login_done
+        }
+    }
+
+    fn create_hid_event_source() -> *const c_void {
+        unsafe {
+            let mut src = CGEventSourceCreate(K_CG_EVENT_SOURCE_HID_SYSTEM);
+            if src.is_null() {
+                src = CGEventSourceCreate(K_CG_EVENT_SOURCE_COMBINED);
+            }
+            if !src.is_null() {
+                CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+            }
+            src
+        }
     }
 
     struct MacInputState {
@@ -1227,7 +1501,7 @@ mod macos_input {
         last_click_at: Option<Instant>,
         last_click_pos: (f64, f64),
         click_count: i64,
-        last_denied_warn: Option<Instant>,
+        last_perm_check: Option<Instant>,
     }
 
     impl Drop for MacInputState {
@@ -1240,7 +1514,7 @@ mod macos_input {
 
     impl MacInputState {
         fn new() -> Self {
-            let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_COMBINED) };
+            let source = create_hid_event_source();
             Self {
                 source,
                 flags: 0,
@@ -1251,23 +1525,36 @@ mod macos_input {
                 last_click_at: None,
                 last_click_pos: (0.0, 0.0),
                 click_count: 1,
-                last_denied_warn: None,
+                last_perm_check: None,
             }
         }
 
-        fn ensure_allowed(&mut self) -> bool {
-            if crate::macos_permissions::check_permissions().accessibility {
-                return true;
+        fn ensure_source(&mut self) -> *const c_void {
+            if self.source.is_null() {
+                self.source = create_hid_event_source();
             }
-            let should_warn = self
-                .last_denied_warn
+            self.source
+        }
+
+        /// Log a rate-limited diagnostic warning if an Aqua user session lacks Accessibility
+        /// permission, WITHOUT ever dropping `CGEventPost` calls — because at `LoginWindow`
+        /// (running as root before user login), `AXIsProcessTrusted()` / `CGPreflightPostEventAccess()`
+        /// can return `false` even when HID `CGEventPost` succeeds.
+        fn warn_if_untrusted(&mut self) {
+            if unsafe { libc::geteuid() } == 0 {
+                return;
+            }
+            let due = self
+                .last_perm_check
                 .map(|t| t.elapsed() >= Duration::from_secs(30))
                 .unwrap_or(true);
-            if should_warn {
-                self.last_denied_warn = Some(Instant::now());
-                warn!("macOS input blocked: enable 'Kestrel Host Agent' under System Settings -> Privacy & Security -> Accessibility / Device Control and Data Access");
+            if !due {
+                return;
             }
-            false
+            self.last_perm_check = Some(Instant::now());
+            if !crate::macos_permissions::has_post_event_access() {
+                warn!("macOS Accessibility not granted: enable 'Kestrel Host Agent' under System Settings -> Privacy & Security -> Accessibility / Device Control and Data Access");
+            }
         }
 
         fn to_point(monitor_idx: u32, nx: f32, ny: f32) -> Option<CGPoint> {
@@ -1299,8 +1586,9 @@ mod macos_input {
                 (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
             };
 
+            let src = self.ensure_source();
             unsafe {
-                let ev = CGEventCreateMouseEvent(self.source, ev_type, pt, btn);
+                let ev = CGEventCreateMouseEvent(src, ev_type, pt, btn);
                 if !ev.is_null() {
                     CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
                     CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
@@ -1371,8 +1659,9 @@ mod macos_input {
             } else {
                 self.pressed_buttons &= !mask;
             }
+            let src = self.ensure_source();
             unsafe {
-                let ev = CGEventCreateMouseEvent(self.source, ev_type, pt, cg_btn);
+                let ev = CGEventCreateMouseEvent(src, ev_type, pt, cg_btn);
                 if !ev.is_null() {
                     CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, self.click_count);
                     CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
@@ -1382,15 +1671,16 @@ mod macos_input {
             }
         }
 
-        fn scroll(&self, dx: i32, dy: i32) {
+        fn scroll(&mut self, dx: i32, dy: i32) {
             let v = -dy.clamp(-10, 10);
             let h = -dx.clamp(-10, 10);
             if v == 0 && h == 0 {
                 return;
             }
+            let src = self.ensure_source();
             unsafe {
                 let ev = CGEventCreateScrollWheelEvent2(
-                    self.source,
+                    src,
                     K_CG_SCROLL_UNIT_LINE,
                     2,
                     v,
@@ -1406,24 +1696,27 @@ mod macos_input {
         }
 
         fn post_vk_with_flags(
-            &self,
+            &mut self,
             vk: u16,
             pressed: bool,
             is_modifier: bool,
             flags: u64,
             unicode_char: Option<char>,
         ) {
+            let src = self.ensure_source();
             unsafe {
-                let ev = CGEventCreateKeyboardEvent(self.source, vk, pressed);
+                let ev = CGEventCreateKeyboardEvent(src, vk, pressed);
                 if !ev.is_null() {
                     if is_modifier {
                         CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
                     }
                     CGEventSetFlags(ev, flags | FLAG_NON_COALESCED);
-                    if let Some(ch) = unicode_char {
-                        let mut buf = [0u16; 2];
-                        let slice = ch.encode_utf16(&mut buf);
-                        CGEventKeyboardSetUnicodeString(ev, slice.len(), slice.as_ptr());
+                    if pressed {
+                        if let Some(ch) = unicode_char {
+                            let mut buf = [0u16; 2];
+                            let slice = ch.encode_utf16(&mut buf);
+                            CGEventKeyboardSetUnicodeString(ev, slice.len(), slice.as_ptr());
+                        }
                     }
                     CGEventPost(K_CG_HID_EVENT_TAP, ev);
                     CFRelease(ev.cast());
@@ -1431,26 +1724,67 @@ mod macos_input {
             }
         }
 
-        fn post_vk(&self, vk: u16, pressed: bool, is_modifier: bool) {
-            self.post_vk_with_flags(vk, pressed, is_modifier, self.flags, None);
+        fn post_vk(&mut self, vk: u16, pressed: bool, is_modifier: bool) {
+            let flags = self.flags;
+            self.post_vk_with_flags(vk, pressed, is_modifier, flags, None);
         }
 
         fn rebuild_modifier_flags(&mut self) {
             let caps = self.flags & FLAG_CAPS;
             let mut next = caps;
-            if self.held_mods.shift() {
+            if self.held_mods.shift() || self.held_mods.synth_shift {
                 next |= FLAG_SHIFT;
             }
-            if self.held_mods.ctrl() {
+            if self.held_mods.ctrl() || self.held_mods.synth_ctrl {
                 next |= FLAG_CTRL;
             }
-            if self.held_mods.alt() {
+            if self.held_mods.alt() || self.held_mods.synth_alt {
                 next |= FLAG_ALT;
             }
-            if self.held_mods.meta() {
+            if self.held_mods.meta() || self.held_mods.synth_meta {
                 next |= FLAG_CMD;
             }
             self.flags = next;
+        }
+
+        fn release_synth_modifiers(&mut self) {
+            if self.held_mods.synth_meta {
+                self.held_mods.synth_meta = false;
+                self.rebuild_modifier_flags();
+                self.post_vk(0x37, false, true);
+            }
+            if self.held_mods.synth_shift {
+                self.held_mods.synth_shift = false;
+                self.rebuild_modifier_flags();
+                self.post_vk(0x38, false, true);
+            }
+            if self.held_mods.synth_alt {
+                self.held_mods.synth_alt = false;
+                self.rebuild_modifier_flags();
+                self.post_vk(0x3A, false, true);
+            }
+            if self.held_mods.synth_ctrl {
+                self.held_mods.synth_ctrl = false;
+                self.rebuild_modifier_flags();
+                self.post_vk(0x3B, false, true);
+            }
+        }
+
+        fn tap_physical_vk(&mut self, vk: u16, needs_shift: bool) {
+            let synth_shift = needs_shift && !self.held_mods.shift() && !self.held_mods.synth_shift;
+            if synth_shift {
+                self.held_mods.synth_shift = true;
+                self.rebuild_modifier_flags();
+                self.post_vk(0x38, true, true);
+            }
+            let flags = self.flags;
+            self.post_vk_with_flags(vk, true, false, flags, None);
+            self.post_vk_with_flags(vk, false, false, flags, None);
+            if synth_shift {
+                self.held_mods.synth_shift = false;
+                self.rebuild_modifier_flags();
+                self.post_vk(0x38, false, true);
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1481,59 +1815,139 @@ mod macos_input {
                 return;
             }
 
-            // Sync effective CGEvent modifier flags with the browser's live modifier state so
-            // Shift+/ ('?'), sticky mobile modifiers, or focus-switch presses never drop Shift.
-            let mut effective_flags = self.flags & FLAG_CAPS;
-            if shift {
-                effective_flags |= FLAG_SHIFT;
-            }
-            if ctrl {
-                effective_flags |= FLAG_CTRL;
-            }
-            if alt {
-                effective_flags |= FLAG_ALT;
-            }
-            if meta {
-                effective_flags |= FLAG_CMD;
-            }
-
-            // On macOS, CGEventCreateKeyboardEvent translates keycodes against the physical HID
-            // state unless CGEventKeyboardSetUnicodeString is explicitly populated for printable chars.
-            let unicode_override = if !ctrl && !alt && !meta {
-                printable_single_char(key)
-            } else {
-                None
-            };
-
             if let Some(vk) = dom_code_to_macos_vk(code) {
+                if pressed {
+                    // Heal any lingering synthetic modifiers no longer reported active.
+                    if !ctrl && self.held_mods.synth_ctrl {
+                        self.held_mods.synth_ctrl = false;
+                        self.rebuild_modifier_flags();
+                        self.post_vk(0x3B, false, true);
+                    }
+                    if !alt && self.held_mods.synth_alt {
+                        self.held_mods.synth_alt = false;
+                        self.rebuild_modifier_flags();
+                        self.post_vk(0x3A, false, true);
+                    }
+                    if !shift && self.held_mods.synth_shift {
+                        self.held_mods.synth_shift = false;
+                        self.rebuild_modifier_flags();
+                        self.post_vk(0x38, false, true);
+                    }
+                    if !meta && self.held_mods.synth_meta {
+                        self.held_mods.synth_meta = false;
+                        self.rebuild_modifier_flags();
+                        self.post_vk(0x37, false, true);
+                    }
+                    // Emit real FLAGS_CHANGED presses for missing active modifiers so LoginWindow
+                    // and Secure Event Input see true hardware modifier state (uppercase/symbols/Cmd+V).
+                    if ctrl && !self.held_mods.ctrl() && !self.held_mods.synth_ctrl {
+                        self.held_mods.synth_ctrl = true;
+                        self.rebuild_modifier_flags();
+                        self.post_vk(0x3B, true, true);
+                    }
+                    if alt && !self.held_mods.alt() && !self.held_mods.synth_alt {
+                        self.held_mods.synth_alt = true;
+                        self.rebuild_modifier_flags();
+                        self.post_vk(0x3A, true, true);
+                    }
+                    if shift && !self.held_mods.shift() && !self.held_mods.synth_shift {
+                        self.held_mods.synth_shift = true;
+                        self.rebuild_modifier_flags();
+                        self.post_vk(0x38, true, true);
+                    }
+                    if meta && !self.held_mods.meta() && !self.held_mods.synth_meta {
+                        self.held_mods.synth_meta = true;
+                        self.rebuild_modifier_flags();
+                        self.post_vk(0x37, true, true);
+                    }
+                }
+
+                let mut effective_flags = self.flags & FLAG_CAPS;
+                if shift || self.held_mods.shift() || self.held_mods.synth_shift {
+                    effective_flags |= FLAG_SHIFT;
+                }
+                if ctrl || self.held_mods.ctrl() || self.held_mods.synth_ctrl {
+                    effective_flags |= FLAG_CTRL;
+                }
+                if alt || self.held_mods.alt() || self.held_mods.synth_alt {
+                    effective_flags |= FLAG_ALT;
+                }
+                if meta || self.held_mods.meta() || self.held_mods.synth_meta {
+                    effective_flags |= FLAG_CMD;
+                }
+
+                let login_or_secure = is_login_or_secure_input();
+                let unicode_override = macos_unicode_override(
+                    code,
+                    key,
+                    pressed,
+                    ctrl,
+                    alt,
+                    shift,
+                    meta,
+                    true,
+                    login_or_secure,
+                );
                 self.post_vk_with_flags(vk, pressed, false, effective_flags, unicode_override);
+
+                if !pressed {
+                    self.release_synth_modifiers();
+                }
             } else if pressed {
                 if let Some(ch) = printable_single_char(key) {
-                    let mut utf8 = [0u8; 4];
-                    self.type_unicode(ch.encode_utf8(&mut utf8));
+                    if let Some((vk, needs_shift)) = ascii_char_to_macos_vk(ch) {
+                        self.tap_physical_vk(vk, needs_shift);
+                    } else {
+                        let mut utf8 = [0u8; 4];
+                        self.type_unicode(ch.encode_utf8(&mut utf8));
+                    }
                 }
             }
         }
 
-        fn type_unicode(&self, text: &str) {
-            let utf16: Vec<u16> = text.encode_utf16().collect();
+        fn post_unicode_utf16_chunks(&mut self, utf16: &[u16]) {
+            if utf16.is_empty() {
+                return;
+            }
+            let src = self.ensure_source();
             for chunk in utf16.chunks(20) {
                 unsafe {
-                    let down = CGEventCreateKeyboardEvent(self.source, 0, true);
+                    let down = CGEventCreateKeyboardEvent(src, 0, true);
                     if !down.is_null() {
                         CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
                         CGEventSetFlags(down, FLAG_NON_COALESCED);
                         CGEventPost(K_CG_HID_EVENT_TAP, down);
                         CFRelease(down.cast());
                     }
-                    let up = CGEventCreateKeyboardEvent(self.source, 0, false);
+                    let up = CGEventCreateKeyboardEvent(src, 0, false);
                     if !up.is_null() {
-                        CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
                         CGEventSetFlags(up, FLAG_NON_COALESCED);
                         CGEventPost(K_CG_HID_EVENT_TAP, up);
                         CFRelease(up.cast());
                     }
                 }
+            }
+        }
+
+        fn type_unicode(&mut self, text: &str) {
+            let mut non_ascii_utf16: Vec<u16> = Vec::new();
+            for ch in text.chars() {
+                if ch == '\r' || ch == '\0' {
+                    continue;
+                }
+                if let Some((vk, needs_shift)) = ascii_char_to_macos_vk(ch) {
+                    if !non_ascii_utf16.is_empty() {
+                        self.post_unicode_utf16_chunks(&non_ascii_utf16);
+                        non_ascii_utf16.clear();
+                    }
+                    self.tap_physical_vk(vk, needs_shift);
+                } else {
+                    let mut buf = [0u16; 2];
+                    non_ascii_utf16.extend_from_slice(ch.encode_utf16(&mut buf));
+                }
+            }
+            if !non_ascii_utf16.is_empty() {
+                self.post_unicode_utf16_chunks(&non_ascii_utf16);
             }
         }
 
@@ -1605,6 +2019,7 @@ mod macos_input {
             };
             let btns = self.pressed_buttons;
             self.pressed_buttons = 0;
+            let src = self.ensure_source();
             for (mask, ev_type, cg_btn) in [
                 (1u8, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
                 (2u8, K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
@@ -1612,7 +2027,7 @@ mod macos_input {
             ] {
                 if btns & mask != 0 {
                     unsafe {
-                        let ev = CGEventCreateMouseEvent(self.source, ev_type, pt, cg_btn);
+                        let ev = CGEventCreateMouseEvent(src, ev_type, pt, cg_btn);
                         if !ev.is_null() {
                             CGEventPost(K_CG_HID_EVENT_TAP, ev);
                             CFRelease(ev.cast());
@@ -1634,9 +2049,7 @@ mod macos_input {
                     None => break,
                 },
             };
-            if !state.ensure_allowed() {
-                continue;
-            }
+            state.warn_if_untrusted();
             match first {
                 InputCommand::MouseMove {
                     mut monitor_idx,
@@ -1820,5 +2233,59 @@ mod tests {
             WinKeyAction::Vk(vec![(0xA2, false), (b'A' as u16, true)])
         );
         assert!(!mods.synth_ctrl);
+    }
+
+    #[test]
+    fn macos_login_window_uses_pure_hid_keycodes_and_maps_all_printable_ascii() {
+        // Every printable ASCII character (32..=126), plus Tab & Enter, must map to a valid
+        // physical macOS HID virtual keycode so passwords work at LoginWindow & mobile keyboards.
+        for b in 32u8..=126u8 {
+            let ch = b as char;
+            let mapped = ascii_char_to_macos_vk(ch);
+            assert!(
+                mapped.is_some(),
+                "missing macOS physical keycode mapping for ASCII {:?}",
+                ch
+            );
+        }
+        assert_eq!(ascii_char_to_macos_vk('\n'), Some((0x24, false)));
+        assert_eq!(ascii_char_to_macos_vk('\t'), Some((0x30, false)));
+        assert_eq!(ascii_char_to_macos_vk('?'), Some((0x2C, true)));
+        assert_eq!(ascii_char_to_macos_vk('A'), Some((0x00, true)));
+        assert_eq!(ascii_char_to_macos_vk('a'), Some((0x00, false)));
+
+        // Standard US ANSI keys & LoginWindow/Secure Input must NEVER attach Unicode overrides
+        assert_eq!(
+            macos_unicode_override("KeyA", "a", true, false, false, false, false, true, false),
+            None
+        );
+        assert_eq!(
+            macos_unicode_override("KeyA", "A", true, false, false, true, false, true, false),
+            None
+        );
+        assert_eq!(
+            macos_unicode_override("Slash", "?", true, false, false, true, false, true, false),
+            None
+        );
+        // Keyup NEVER attaches a Unicode override
+        assert_eq!(
+            macos_unicode_override("KeyE", "é", false, false, false, false, false, true, false),
+            None
+        );
+        // LoginWindow / Secure Event Input suppresses Unicode override even for layout-divergent keys
+        assert_eq!(
+            macos_unicode_override("KeyE", "é", true, false, false, false, false, true, true),
+            None
+        );
+        // Aqua desktop session still overrides non-ASCII / layout-divergent characters on keydown
+        assert_eq!(
+            macos_unicode_override("KeyE", "é", true, false, false, false, false, true, false),
+            Some('é')
+        );
+        // Shortcuts (Cmd+V, Ctrl+C) NEVER attach a Unicode override
+        assert_eq!(
+            macos_unicode_override("KeyV", "v", true, false, false, false, true, true, false),
+            None
+        );
     }
 }

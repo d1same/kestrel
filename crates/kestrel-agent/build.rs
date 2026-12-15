@@ -18,6 +18,20 @@ fn main() {
         })
         .unwrap_or_else(|| "dev".to_string());
     println!("cargo:rustc-env=KESTREL_GIT_SHA={}", git_sha);
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        // Embed Apple's __CGPreLoginApp,__cgpreloginapp Mach-O section into the kestrel-agent binary
+        // so WindowServer / IOHIDFamily authorizes CGEventPost keyboard & mouse injection at the
+        // macOS pre-login LoginWindow screen after reboot.
+        if let Ok(out_dir) = std::env::var("OUT_DIR") {
+            let marker = std::path::PathBuf::from(out_dir).join("cgpreloginapp.bin");
+            if std::fs::write(&marker, [0u8; 1]).is_ok() {
+                println!(
+                    "cargo:rustc-link-arg-bin=kestrel-agent=-Wl,-sectcreate,__CGPreLoginApp,__cgpreloginapp,{}",
+                    marker.display()
+                );
+            }
+        }
+    }
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();

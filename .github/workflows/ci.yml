@@ -169,6 +169,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           cargo build --release -p kestrel-agent -p kestrel-desktop
+          otool -l target/release/kestrel-agent | grep -q "__cgpreloginapp"
           chmod +x packaging/macos/build-dmg.sh
           ./packaging/macos/build-dmg.sh dist-installers
           cp target/release/kestrel-agent dist-installers/kestrel-agent-macos
@@ -203,7 +204,7 @@ jobs:
           name: bundle-linux
           retention-days: 7
           path: |
-            dist-installers/kestrel-agent_0.3.5_amd64.deb
+            dist-installers/kestrel-agent_0.3.6_amd64.deb
             dist-installers/kestrel-agent-linux
             dist-installers/kestrel-desktop-linux
 
@@ -267,7 +268,7 @@ jobs:
           test -f bundled-bins/Kestrel-Console-Setup.exe
           test -f bundled-bins/Kestrel-HostAgent-Setup.exe
           test -f bundled-bins/Kestrel-Console-macOS.dmg
-          test -f bundled-bins/kestrel-agent_0.3.5_amd64.deb
+          test -f bundled-bins/kestrel-agent_0.3.6_amd64.deb
           test -f bundled-bins/kestrel-android.apk
           test -f bundled-bins/kestrel-desktop.exe
           test -f bundled-bins/kestrel-desktop-macos

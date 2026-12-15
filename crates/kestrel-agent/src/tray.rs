@@ -66,6 +66,10 @@ pub fn notify_incoming_chat(control: &AgentControl, sender: &str, text: &str) {
     }
     #[cfg(target_os = "macos")]
     {
+        // Never spawn interactive AppleScript UI dialogs as root (e.g. macOS LoginWindow session).
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         let tx = control.chat_out_tx.clone();
         let prompt = format!("{}: {}", sender, text);
         let escaped = escape_applescript_string(&prompt);

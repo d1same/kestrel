@@ -108,7 +108,14 @@ pub fn clipboard_staging_root() -> PathBuf {
     {
         let euid = unsafe { libc::geteuid() };
         if euid == 0 {
-            return PathBuf::from("/run/kestrel/clipboard-staging");
+            #[cfg(target_os = "macos")]
+            {
+                return PathBuf::from("/Library/Application Support/Kestrel/clipboard-staging");
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return PathBuf::from("/run/kestrel/clipboard-staging");
+            }
         }
         if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
             if !xdg.trim().is_empty() {

@@ -116,6 +116,10 @@ mod imp {
         let _ = std::process::Command::new("open").arg(url).status();
     }
 
+    pub fn has_post_event_access() -> bool {
+        has_accessibility()
+    }
+
     pub fn check_permissions() -> MacPermissions {
         MacPermissions {
             screen_recording: has_screen_recording(),
@@ -157,6 +161,10 @@ mod imp {
 mod imp {
     use super::MacPermissions;
 
+    pub fn has_post_event_access() -> bool {
+        true
+    }
+
     pub fn check_permissions() -> MacPermissions {
         MacPermissions {
             screen_recording: true,
@@ -168,6 +176,10 @@ mod imp {
     pub fn request_missing_permissions(_open_settings_panes: bool) -> MacPermissions {
         check_permissions()
     }
+}
+
+pub fn has_post_event_access() -> bool {
+    imp::has_post_event_access()
 }
 
 pub fn check_permissions() -> MacPermissions {

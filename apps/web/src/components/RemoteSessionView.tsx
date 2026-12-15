@@ -468,6 +468,25 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     };
   }, [keyboardOpen]);
 
+  // Auto-focus remote desktop canvas upon connect / post-reboot reconnect so typing
+  // (e.g. macOS LoginWindow or Windows logon password) works immediately without an extra click.
+  useEffect(() => {
+    if (status !== 'connected' || isTouchDevice) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (
+      active &&
+      (active.tagName === 'INPUT' ||
+        active.tagName === 'TEXTAREA' ||
+        active.isContentEditable)
+    ) {
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      canvasRef.current?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [status, isTouchDevice]);
+
   // Auto-focus mobile keyboard text field when opened and keep zoomed remote cursor visible above keyboard
   useEffect(() => {
     if (!keyboardOpen) return;

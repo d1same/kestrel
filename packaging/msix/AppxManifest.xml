@@ -9,7 +9,7 @@
   <Identity
     Name="Kestrel.RemoteDesktop"
     Publisher="CN=KestrelOpenSource"
-    Version="0.3.5.0"
+    Version="0.3.6.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
