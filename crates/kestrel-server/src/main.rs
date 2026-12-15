@@ -136,7 +136,7 @@ impl Default for FleetPolicies {
             default_capabilities: Capabilities::full(),
             system_inspector_enabled: true,
             require_6digit_for_quick_support: true,
-            idle_lock_minutes: 15,
+            idle_lock_minutes: 0,
         }
     }
 }
@@ -1178,7 +1178,7 @@ async fn api_put_policies(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(policies): Json<FleetPolicies>,
+    Json(mut policies): Json<FleetPolicies>,
 ) -> Response {
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -1186,6 +1186,7 @@ async fn api_put_policies(
     if let Err(resp) = rmm_extended_api::require_admin(&auth) {
         return resp;
     }
+    policies.idle_lock_minutes = policies.idle_lock_minutes.min(1440);
     let user = auth.username;
     let Ok(json) = serde_json::to_string(&policies) else {
         return StatusCode::BAD_REQUEST.into_response();

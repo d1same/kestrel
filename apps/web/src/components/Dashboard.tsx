@@ -434,9 +434,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
     if (!mins || mins <= 0) return;
     let lastActivity = Date.now();
     const bump = () => {
-      lastActivity = Date.now();
+      const now = Date.now();
+      if (now - lastActivity > 1000) lastActivity = now;
     };
-    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'wheel', 'touchstart'];
+    const events: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'pointermove',
+      'keydown',
+      'wheel',
+      'touchstart',
+    ];
     events.forEach((ev) => window.addEventListener(ev, bump, { passive: true }));
     const timer = window.setInterval(() => {
       if (Date.now() - lastActivity >= mins * 60_000) {
@@ -2344,9 +2351,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
                     <div className="px-4 py-3 flex items-center justify-between gap-4">
                       <div>
-                        <div className="text-[13px] font-medium">Console Idle Auto-Lock</div>
+                        <div className="text-[13px] font-medium">Lock Screen (Idle Auto-Lock)</div>
                         <div className="text-xs text-[var(--k-text-muted)]">
-                          Automatically sign out inactive dashboard sessions.
+                          Automatically lock inactive dashboard sessions and require sign-in.
                         </div>
                       </div>
                       <select
@@ -2354,13 +2361,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         onChange={(e) =>
                           void savePolicyPatch({ idle_lock_minutes: Number(e.target.value) })
                         }
-                        className="px-2.5 py-1 rounded-md k-input text-xs"
+                        className="px-2.5 py-1.5 rounded-md k-input text-xs min-w-[122px]"
                       >
-                        <option value={0}>Off</option>
-                        <option value={5}>5 min</option>
-                        <option value={15}>15 min</option>
-                        <option value={30}>30 min</option>
-                        <option value={60}>60 min</option>
+                        <option value={0}>Never</option>
+                        <option value={10}>10 minutes</option>
+                        <option value={20}>20 minutes</option>
+                        <option value={30}>30 minutes</option>
+                        <option value={60}>1 hour</option>
+                        <option value={120}>2 hours</option>
+                        <option value={240}>4 hours</option>
+                        {![0, 10, 20, 30, 60, 120, 240].includes(policies.idle_lock_minutes) && (
+                          <option value={policies.idle_lock_minutes}>
+                            {policies.idle_lock_minutes} minutes
+                          </option>
+                        )}
                       </select>
                     </div>
                   </div>
@@ -2381,6 +2395,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 enrollToken={enrollToken}
                 publicUrl={publicUrl}
                 totpEnabled={totpEnabled}
+                idleLockMinutes={policies?.idle_lock_minutes ?? 0}
+                onIdleLockChange={(mins) => void savePolicyPatch({ idle_lock_minutes: mins })}
                 onTotpChange={onTotpChange}
                 onEnrollTokenRotated={onEnrollTokenChange}
                 onBrandingUpdated={onBrandingUpdated}

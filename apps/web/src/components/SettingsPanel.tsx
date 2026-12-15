@@ -3,6 +3,7 @@ import {
   ShieldCheck,
   KeyRound,
   Lock,
+  Timer,
   MonitorSmartphone,
   RefreshCw,
   Copy,
@@ -17,12 +18,24 @@ import { buildAgentWsUrl, copyText } from '../lib/clipboard';
 import { AuthSessionView, BrandingConfig, UserRole, WebhookConfig } from '../lib/types';
 import { TeamAndBrandingSection } from './settings/TeamAndBrandingSection';
 
+export const IDLE_LOCK_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 0, label: 'Never' },
+  { value: 10, label: '10 minutes' },
+  { value: 20, label: '20 minutes' },
+  { value: 30, label: '30 minutes' },
+  { value: 60, label: '1 hour' },
+  { value: 120, label: '2 hours' },
+  { value: 240, label: '4 hours' },
+];
+
 interface SettingsPanelProps {
   username?: string;
   role?: UserRole;
   enrollToken: string | null;
   publicUrl?: string | null;
   totpEnabled: boolean;
+  idleLockMinutes: number;
+  onIdleLockChange: (minutes: number) => void;
   onTotpChange: (enabled: boolean) => void;
   onEnrollTokenRotated: (next: string) => void;
   onBrandingUpdated?: (cfg: BrandingConfig) => void;
@@ -35,11 +48,19 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   enrollToken,
   publicUrl,
   totpEnabled,
+  idleLockMinutes,
+  onIdleLockChange,
   onTotpChange,
   onEnrollTokenRotated,
   onBrandingUpdated,
   onToast,
 }) => {
+  const [lastActiveLockMins, setLastActiveLockMins] = useState<number>(
+    idleLockMinutes > 0 ? idleLockMinutes : 10
+  );
+  useEffect(() => {
+    if (idleLockMinutes > 0) setLastActiveLockMins(idleLockMinutes);
+  }, [idleLockMinutes]);
   // Change Password
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
@@ -367,6 +388,58 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   Disable 2FA
                 </button>
               </form>
+            )}
+          </div>
+
+          {/* Lock Screen (Idle Auto-Lock) */}
+          <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Timer className="w-4 h-4 text-[var(--k-text-muted)] shrink-0" />
+              <div>
+                <div className="text-[13px] font-medium">Lock Screen (Idle Auto-Lock)</div>
+                <div className="text-xs text-[var(--k-text-muted)]">
+                  Automatically lock the console and require sign-in after inactivity.
+                </div>
+              </div>
+            </div>
+            {role === 'admin' ? (
+              <div className="flex items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={idleLockMinutes > 0}
+                  aria-label="Enable idle lock screen"
+                  onClick={() =>
+                    onIdleLockChange(idleLockMinutes > 0 ? 0 : lastActiveLockMins || 10)
+                  }
+                  data-checked={idleLockMinutes > 0 ? 'true' : 'false'}
+                  className="k-switch"
+                >
+                  <span className="k-switch-thumb" />
+                </button>
+                <select
+                  aria-label="Lock screen timeout"
+                  value={idleLockMinutes}
+                  onChange={(e) => onIdleLockChange(Number(e.target.value))}
+                  className="px-2.5 py-1.5 rounded-md k-input text-xs min-w-[122px]"
+                >
+                  {IDLE_LOCK_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  {!IDLE_LOCK_OPTIONS.some((opt) => opt.value === idleLockMinutes) && (
+                    <option value={idleLockMinutes}>{idleLockMinutes} minutes</option>
+                  )}
+                </select>
+              </div>
+            ) : (
+              <span className="text-xs text-[var(--k-text-muted)]">
+                {idleLockMinutes <= 0
+                  ? 'Never'
+                  : IDLE_LOCK_OPTIONS.find((o) => o.value === idleLockMinutes)?.label ??
+                    `${idleLockMinutes} minutes`}
+              </span>
             )}
           </div>
 
