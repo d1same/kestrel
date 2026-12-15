@@ -2,6 +2,24 @@
 
 All notable releases of **Kestrel Remote Desktop** are documented here.
 
+## [0.3.3] - 2026-12-15
+
+### Fixed — Remote Keyboard Input (`?` / Shifted Symbols) & Modifier Sync
+- **End-to-End Modifier Sync**: Propagated `ctrl`, `alt`, `shift`, and `meta` state from `E2eePayload::KeyEvent` to `InputController`, tracking Left/Right modifiers independently so overlapping Shifts or focus changes never drop Shift.
+- **Cross-Platform Shifted Punctuation (`?`, `!`, `@`, `:`, `"`, etc.)**: Replaced Windows `enigo::Key::Unicode` (which dropped Shift on `VkKeyScanExW`) with native Win32 `SendInput(KEYEVENTF_UNICODE)` for non-shortcut printable symbols and side-specific `VK_LSHIFT`/`VK_RSHIFT` + hardware scan codes for shortcuts; synced `CGEvent` flags + `CGEventKeyboardSetUnicodeString` on macOS; routed non-shortcut mobile typing through direct `TextInput`.
+
+### Changed — Uniform Fleet Cards, Labeled List View & Calm Polling
+- **Zero Idle Thumbnail Capture**: Disabled background thumbnail screen captures in `kestrel-agent` and stripped legacy `preview_jpeg_b64` in `kestrel-server`, eliminating uneven card heights and idle CPU/bandwidth overhead.
+- **Cards / List View & Calm Updates**: Added a clearly labeled **`Cards` / `List`** toggle, deduplicated device state updates at an 8s poll interval, trimmed commit hashes from List View version labels, and added Reboot parity.
+
+### Added — 2-Way Native Host Support Chat
+- **Cross-Platform Host Chat UI**: Added a native Win32 **Kestrel Support Chat** window (topmost, Enter-to-send, tray balloon & menu action), macOS `osascript` reply dialog, and Linux `zenity`/`kdialog`/`notify-send` support.
+- **Console Chat UX**: Added unread message count badges on the HUD drawer button and Chat tab, incoming message toasts, auto-scroll, timestamps, connection send guard, and Obsidian Graphite + Vermilion styling.
+
+### Fixed — Playback-Only Audio & Meeting Recorder (Granola) Isolation
+- **No Unwanted Local Mic Activation**: Moved browser Speech-to-Text (`SpeechRecognition`) out of the top HUD bar into **Controls → `Voice Dictation (Type)`** so the top audio bar stays strictly playback-only and never triggers local meeting recorders like Granola.
+- **macOS Loopback-Only Audio Capture**: Updated `kestrel-agent` audio capture on macOS to discover real virtual loopback devices (`BlackHole`, `Soundflower`, `Loopback`, `VB-Cable`, `Background Music`) instead of opening the remote Mac's physical microphone (`:0`).
+
 ## [0.3.2] - 2026-12-14
 
 ### Changed — Complete Console UI Overhaul (Obsidian Graphite & Kestrel Vermilion)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${KESTREL_VERSION:-0.3.2}"
+VERSION="${KESTREL_VERSION:-0.3.3}"
 ARCH="${DEB_ARCH:-amd64}"
 OUT_DIR="${1:-dist-installers}"
 STAGE="$(mktemp -d)"

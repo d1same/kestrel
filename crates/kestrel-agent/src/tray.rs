@@ -34,6 +34,119 @@ pub fn close_tray() {
 #[cfg(not(windows))]
 pub fn close_tray() {}
 
+pub fn format_chat_transcript(messages: &[(String, String)]) -> String {
+    if messages.is_empty() {
+        return "End-to-end encrypted support chat.\r\nType a message below and press Enter to send.".to_string();
+    }
+    let mut out = String::new();
+    for (sender, text) in messages {
+        out.push_str(sender);
+        out.push_str(": ");
+        out.push_str(&text.replace('\r', "").replace('\n', "\r\n"));
+        out.push_str("\r\n\r\n");
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn escape_applescript_string(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "")
+        .replace('\n', "\\n")
+}
+
+/// Alerts the local desktop user of an incoming encrypted support chat message and provides
+/// a lightweight native reply UI across Windows, macOS, and Linux.
+pub fn notify_incoming_chat(control: &AgentControl, sender: &str, text: &str) {
+    #[cfg(windows)]
+    {
+        let _ = control;
+        win32_tray::on_incoming_chat(sender, text);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let tx = control.chat_out_tx.clone();
+        let prompt = format!("{}: {}", sender, text);
+        let escaped = escape_applescript_string(&prompt);
+        std::thread::spawn(move || {
+            let script = format!(
+                "set r to display dialog \"{}\" default answer \"\" with title \"Kestrel Support Chat\" buttons {{\"Dismiss\", \"Reply\"}} default button \"Reply\"\nif button returned of r is \"Reply\" then\nreturn text returned of r\nend if",
+                escaped
+            );
+            if let Ok(out) = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .output()
+            {
+                if out.status.success() {
+                    let reply = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !reply.is_empty() {
+                        let _ = tx.send(reply);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Only spawn desktop dialogs if a graphical session is active (never on headless servers)
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let tx = control.chat_out_tx.clone();
+        let title = format!("Kestrel Chat — {}", sender);
+        let body = text.to_string();
+        std::thread::spawn(move || {
+            if let Ok(out) = std::process::Command::new("zenity")
+                .args([
+                    "--entry",
+                    "--title",
+                    &title,
+                    "--text",
+                    &body,
+                    "--ok-label",
+                    "Reply",
+                    "--cancel-label",
+                    "Dismiss",
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let reply = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !reply.is_empty() {
+                        let _ = tx.send(reply);
+                    }
+                }
+                return;
+            }
+            if let Ok(out) = std::process::Command::new("kdialog")
+                .args(["--title", &title, "--inputbox", &body])
+                .output()
+            {
+                if out.status.success() {
+                    let reply = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !reply.is_empty() {
+                        let _ = tx.send(reply);
+                    }
+                }
+                return;
+            }
+            let _ = std::process::Command::new("notify-send")
+                .args([&title, &body])
+                .status();
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (control, sender, text);
+    }
+}
+
+pub fn refresh_chat_window() {
+    #[cfg(windows)]
+    win32_tray::refresh_chat_window();
+}
+
 #[cfg(windows)]
 mod win32_tray {
     use crate::{normalize_ws_url, ws_url_to_display_http, AgentControl};
@@ -47,24 +160,31 @@ mod win32_tray {
         DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
         NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowTextLengthW,
-        GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
-        RegisterClassW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
-        ShowWindow, TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW,
-        CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MB_ICONERROR, MB_OK, MF_DISABLED, MF_GRAYED,
-        MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-        WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPED,
-        WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+        GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, LoadCursorW, LoadIconW,
+        MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+        SendMessageW, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu,
+        TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
+        ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, IDC_ARROW, MB_ICONERROR, MB_OK, MF_DISABLED,
+        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD,
+        WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        WS_VSCROLL,
     };
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
+    const WM_OPEN_CHAT: u32 = WM_APP + 2;
+    const WM_REFRESH_CHAT: u32 = WM_APP + 3;
+    const EM_SETSEL: u32 = 0x00B1;
+    const EM_SCROLLCARET: u32 = 0x00B7;
     const TRAY_UID: u32 = 1001;
     const TIMER_TIP_UPDATE: usize = 1;
 
@@ -73,6 +193,7 @@ mod win32_tray {
     const ID_MENU_PAUSE: usize = 2003;
     const ID_MENU_RECONNECT: usize = 2004;
     const ID_MENU_UPDATE: usize = 2007;
+    const ID_MENU_CHAT: usize = 2008;
     const ID_MENU_OPEN_DIR: usize = 2005;
     const ID_MENU_QUIT: usize = 2006;
 
@@ -81,6 +202,10 @@ mod win32_tray {
     const ID_EDIT_NAME: isize = 3003;
     const ID_BTN_SAVE: isize = 3004;
     const ID_BTN_CANCEL: isize = 3005;
+
+    const ID_CHAT_HISTORY: isize = 4001;
+    const ID_CHAT_INPUT: isize = 4002;
+    const ID_BTN_CHAT_SEND: isize = 4003;
 
     struct TrayContext {
         control: AgentControl,
@@ -95,6 +220,9 @@ mod win32_tray {
     static mut EDIT_SERVER_HWND: HWND = null_mut();
     static mut EDIT_TOKEN_HWND: HWND = null_mut();
     static mut EDIT_NAME_HWND: HWND = null_mut();
+    static mut CHAT_HWND: HWND = null_mut();
+    static mut CHAT_HISTORY_HWND: HWND = null_mut();
+    static mut CHAT_INPUT_HWND: HWND = null_mut();
     static mut UI_FONT: HFONT = null_mut();
     static mut APP_ICON: windows_sys::Win32::UI::WindowsAndMessaging::HICON = null_mut();
 
@@ -196,6 +324,178 @@ mod win32_tray {
         if !UI_FONT.is_null() {
             SendMessageW(hwnd, WM_SETFONT, UI_FONT as WPARAM, 1);
         }
+    }
+
+    pub fn on_incoming_chat(sender: &str, text: &str) {
+        let hwnd = TRAY_HWND.load(Ordering::Acquire);
+        if hwnd.is_null() {
+            return;
+        }
+        let preview: String = text.chars().take(180).collect();
+        show_balloon(&format!("Kestrel Chat — {}", sender), &preview, false);
+        unsafe {
+            PostMessageW(hwnd, WM_OPEN_CHAT, 0, 0);
+        }
+    }
+
+    pub fn refresh_chat_window() {
+        let hwnd = TRAY_HWND.load(Ordering::Acquire);
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_REFRESH_CHAT, 0, 0);
+            }
+        }
+    }
+
+    unsafe fn sync_chat_history_control() {
+        if CHAT_HISTORY_HWND.is_null() {
+            return;
+        }
+        let Some(ctx) = TRAY_CTX.get() else { return };
+        let msgs = ctx.control.status.lock().unwrap().chat_messages.clone();
+        let text = super::format_chat_transcript(&msgs);
+        let w = wide(&text);
+        SetWindowTextW(CHAT_HISTORY_HWND, w.as_ptr());
+        let end_pos = w.len().saturating_sub(1);
+        SendMessageW(CHAT_HISTORY_HWND, EM_SETSEL, end_pos as WPARAM, end_pos as LPARAM);
+        SendMessageW(CHAT_HISTORY_HWND, EM_SCROLLCARET, 0, 0);
+    }
+
+    unsafe fn open_chat_window(hinstance: HINSTANCE) {
+        if !CHAT_HWND.is_null() {
+            sync_chat_history_control();
+            ShowWindow(CHAT_HWND, SW_SHOW);
+            if GetForegroundWindow() != CHAT_HWND {
+                SetForegroundWindow(CHAT_HWND);
+            }
+            if !CHAT_INPUT_HWND.is_null() {
+                SetFocus(CHAT_INPUT_HWND);
+            }
+            return;
+        }
+
+        let cls = wide("KestrelAgentChatWnd");
+        let title = wide("Kestrel Support Chat");
+        let width = 440;
+        let height = 380;
+        let x = (GetSystemMetrics(SM_CXSCREEN) - width - 32).max(20);
+        let y = (GetSystemMetrics(SM_CYSCREEN) - height - 72).max(20);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST,
+            cls.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            x,
+            y,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        CHAT_HWND = hwnd;
+
+        let edit_cls = wide("EDIT");
+        let btn_cls = wide("BUTTON");
+
+        CHAT_HISTORY_HWND = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            edit_cls.as_ptr(),
+            wide("").as_ptr(),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_VSCROLL
+                | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32
+                | ES_READONLY as u32,
+            14,
+            14,
+            396,
+            274,
+            hwnd,
+            ID_CHAT_HISTORY as _,
+            hinstance,
+            null(),
+        );
+        set_font(CHAT_HISTORY_HWND);
+
+        CHAT_INPUT_HWND = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            edit_cls.as_ptr(),
+            wide("").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            14,
+            298,
+            306,
+            28,
+            hwnd,
+            ID_CHAT_INPUT as _,
+            hinstance,
+            null(),
+        );
+        set_font(CHAT_INPUT_HWND);
+
+        let send_btn = CreateWindowExW(
+            0,
+            btn_cls.as_ptr(),
+            wide("Send").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            328,
+            298,
+            82,
+            28,
+            hwnd,
+            ID_BTN_CHAT_SEND as _,
+            hinstance,
+            null(),
+        );
+        set_font(send_btn);
+
+        sync_chat_history_control();
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(CHAT_INPUT_HWND);
+    }
+
+    unsafe extern "system" fn chat_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_COMMAND => {
+                let id = (wparam & 0xFFFF) as isize;
+                if id == ID_BTN_CHAT_SEND {
+                    let text = get_edit_text(CHAT_INPUT_HWND).trim().to_string();
+                    if !text.is_empty() {
+                        if let Some(ctx) = TRAY_CTX.get() {
+                            let _ = ctx.control.chat_out_tx.send(text);
+                        }
+                        SetWindowTextW(CHAT_INPUT_HWND, wide("").as_ptr());
+                        SetFocus(CHAT_INPUT_HWND);
+                    }
+                    return 0;
+                }
+            }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            WM_DESTROY => {
+                CHAT_HWND = null_mut();
+                CHAT_HISTORY_HWND = null_mut();
+                CHAT_INPUT_HWND = null_mut();
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
     unsafe fn open_settings_window(hinstance: HINSTANCE) {
@@ -478,6 +778,9 @@ mod win32_tray {
             AppendMenuW(menu, MF_STRING, ID_MENU_PAUSE, pause_txt.as_ptr());
         }
 
+        let chat_txt = wide("Open Support Chat...");
+        AppendMenuW(menu, MF_STRING, ID_MENU_CHAT, chat_txt.as_ptr());
+
         let reconn_txt = wide("Reconnect Now");
         AppendMenuW(menu, MF_STRING, ID_MENU_RECONNECT, reconn_txt.as_ptr());
 
@@ -534,6 +837,15 @@ mod win32_tray {
                     return 0;
                 }
             }
+            WM_OPEN_CHAT => {
+                let hinst = GetModuleHandleW(null());
+                open_chat_window(hinst);
+                return 0;
+            }
+            WM_REFRESH_CHAT => {
+                sync_chat_history_control();
+                return 0;
+            }
             WM_TIMER => {
                 if wparam == TIMER_TIP_UPDATE {
                     update_tray_tooltip(hwnd);
@@ -563,6 +875,11 @@ mod win32_tray {
                                 update_tray_tooltip(hwnd);
                             }
                         }
+                        return 0;
+                    }
+                    ID_MENU_CHAT => {
+                        let hinst = GetModuleHandleW(null());
+                        open_chat_window(hinst);
                         return 0;
                     }
                     ID_MENU_RECONNECT => {
@@ -681,6 +998,21 @@ mod win32_tray {
             };
             RegisterClassW(&settings_wc);
 
+            let chat_cls_name = wide("KestrelAgentChatWnd");
+            let chat_wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(chat_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: APP_ICON,
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: (COLOR_WINDOW + 1) as _,
+                lpszMenuName: null(),
+                lpszClassName: chat_cls_name.as_ptr(),
+            };
+            RegisterClassW(&chat_wc);
+
             let hwnd = CreateWindowExW(
                 0,
                 tray_cls_name.as_ptr(),
@@ -705,9 +1037,32 @@ mod win32_tray {
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if !CHAT_HWND.is_null() && IsDialogMessageW(CHAT_HWND, &msg) != 0 {
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_transcript_and_applescript_escape_handle_special_chars() {
+        let empty = format_chat_transcript(&[]);
+        assert!(empty.contains("End-to-end encrypted"));
+        let formatted = format_chat_transcript(&[
+            ("admin".into(), "Hello\nthere".into()),
+            ("You".into(), "Got it!".into()),
+        ]);
+        assert!(formatted.contains("admin: Hello\r\nthere"));
+        assert!(formatted.contains("You: Got it!"));
+
+        let escaped = escape_applescript_string("Say \"hi\" \\ now\nline2");
+        assert_eq!(escaped, "Say \\\"hi\\\" \\\\ now\\nline2");
     }
 }

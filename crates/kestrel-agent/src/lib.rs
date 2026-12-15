@@ -285,7 +285,7 @@ pub fn agent_build_label() -> String {
     }
 }
 
-fn collect_telemetry(sys: &mut System, include_preview: bool) -> DeviceTelemetry {
+fn collect_telemetry(sys: &mut System) -> DeviceTelemetry {
     sys.refresh_cpu_usage();
     sys.refresh_memory();
     let cpu = sys.global_cpu_usage();
@@ -298,11 +298,6 @@ fn collect_telemetry(sys: &mut System, include_preview: bool) -> DeviceTelemetry
         .map(|n| n.mac_address().to_string())
         .filter(|m| m != "00:00:00:00:00:00")
         .collect();
-    let preview = if include_preview {
-        capture::capture_thumbnail_b64()
-    } else {
-        None
-    };
     let perms = macos_permissions::check_permissions();
     DeviceTelemetry {
         cpu_percent: (cpu * 10.0).round() / 10.0,
@@ -311,7 +306,8 @@ fn collect_telemetry(sys: &mut System, include_preview: bool) -> DeviceTelemetry
         uptime_secs: uptime,
         monitors: capture::list_monitors(),
         mac_addresses: macs,
-        preview_jpeg_b64: preview,
+        // Never wake up screen capture or JPEG-encode desktop thumbnails while idle
+        preview_jpeg_b64: None,
         agent_build: Some(agent_build_label()),
         input_ready: Some(perms.accessibility),
         screen_ready: Some(perms.screen_recording),
@@ -682,7 +678,6 @@ async fn run_connection_once(
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_server_activity = Instant::now();
     let mut ping_nonce = 0u64;
-    let mut heartbeat_count = 0u64;
 
     let mut sessions: HashMap<String, PeerSession> = HashMap::new();
     let input_ctrl = input::InputController::new();
@@ -763,24 +758,18 @@ async fn run_connection_once(
                     "You".into(),
                     chat_text,
                 );
+                tray::refresh_chat_window();
             }
 
             _ = heartbeat_tick.tick() => {
-                heartbeat_count += 1;
                 let live_caps = *control.capabilities.lock().unwrap();
-                // Skip preview thumbnails during active remote sessions so heartbeats never contend with
-                // CAPTURE_LOCK, and offload telemetry collection off the WebSocket input/control loop!
-                let include_preview = sessions.is_empty()
-                    && live_caps.view_screen
-                    && config.access_mode == AccessMode::Permanent
-                    && (heartbeat_count == 1 || heartbeat_count.is_multiple_of(3));
                 let sys_bg = Arc::clone(&sys);
                 let out_bg = out_tx.clone();
                 let dev_id_bg = device_id.clone();
                 tokio::task::spawn_blocking(move || {
                     let telemetry = {
                         let mut guard = sys_bg.lock().unwrap();
-                        collect_telemetry(&mut guard, include_preview)
+                        collect_telemetry(&mut guard)
                     };
                     let _ = out_bg.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
                         device_id: dev_id_bg,
@@ -816,15 +805,13 @@ async fn run_connection_once(
                             st.status_text = "Encrypted & Ready (0 open ports)".into();
                         }
                         let live_caps = *control.capabilities.lock().unwrap();
-                        let include_preview =
-                            live_caps.view_screen && config.access_mode == AccessMode::Permanent;
                         let sys_bg = Arc::clone(&sys);
                         let out_bg = out_tx.clone();
                         let dev_id_bg = device_id.clone();
                         tokio::task::spawn_blocking(move || {
                             let telemetry = {
                                 let mut guard = sys_bg.lock().unwrap();
-                                collect_telemetry(&mut guard, include_preview)
+                                collect_telemetry(&mut guard)
                             };
                             let _ = out_bg.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
                                 device_id: dev_id_bg,
@@ -1818,9 +1805,12 @@ fn handle_e2ee_payload(
             code,
             key,
             pressed,
-            ..
+            ctrl,
+            alt,
+            shift,
+            meta,
         } if caps.input_control => {
-            input_ctrl.key_event(&code, &key, pressed);
+            input_ctrl.key_event(&code, &key, pressed, ctrl, alt, shift, meta);
             wake_capture(&sess.input_wake);
         }
         E2eePayload::TextInput { text } if caps.input_control => {
@@ -1979,9 +1969,10 @@ fn handle_e2ee_payload(
         E2eePayload::ChatMessage { sender, text, .. } => {
             push_chat_capped(
                 &mut control.status.lock().unwrap().chat_messages,
-                sender,
-                text,
+                sender.clone(),
+                text.clone(),
             );
+            tray::notify_incoming_chat(control, &sender, &text);
         }
         E2eePayload::PluginMessage {
             plugin_id,

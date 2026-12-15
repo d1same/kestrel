@@ -563,8 +563,22 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [dragActive, setDragActive] = useState<boolean>(false);
 
   // Chat state
-  const [chatMessages, setChatMessages] = useState<Array<{ sender: string; text: string }>>([]);
+  const [chatMessages, setChatMessages] = useState<Array<{ sender: string; text: string; ts: number }>>([]);
   const [chatInput, setChatInput] = useState<string>('');
+  const [unreadChatCount, setUnreadChatCount] = useState<number>(0);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const drawerViewRef = useRef<{ open: boolean; tab: string }>({
+    open: drawerOpen,
+    tab: drawerTab,
+  });
+  drawerViewRef.current = { open: drawerOpen, tab: drawerTab };
+
+  useEffect(() => {
+    if (drawerOpen && drawerTab === 'chat') {
+      setUnreadChatCount(0);
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [drawerOpen, drawerTab, chatMessages.length]);
 
   // Mobile trackpad cursor & zero-jank frame/input coalescing refs
   const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
@@ -1530,7 +1544,13 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         break;
       }
       case 'chat_message': {
-        setChatMessages((prev) => [...prev, { sender: payload.sender, text: payload.text }]);
+        const senderName = payload.sender || device.name;
+        const msgText = payload.text || '';
+        setChatMessages((prev) => [...prev, { sender: senderName, text: msgText, ts: Date.now() }]);
+        if (!(drawerViewRef.current.open && drawerViewRef.current.tab === 'chat')) {
+          setUnreadChatCount((n) => n + 1);
+          flashFeedback(`Chat from ${senderName}: ${msgText.slice(0, 80)}`);
+        }
         break;
       }
       case 'plugin_message': {
@@ -2369,15 +2389,19 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   const sendChat = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!chatInput.trim()) return;
     const text = chatInput.trim();
-    sessionRef.current?.sendPayload(ChannelId.Chat, {
+    if (!text) return;
+    if (status !== 'connected' || !sessionRef.current) {
+      flashFeedback('Not connected — wait for session to reconnect before sending chat');
+      return;
+    }
+    sessionRef.current.sendPayload(ChannelId.Chat, {
       kind: 'chat_message',
       sender: username,
       text,
       timestamp: Math.floor(Date.now() / 1000),
     });
-    setChatMessages((prev) => [...prev, { sender: 'You', text }]);
+    setChatMessages((prev) => [...prev, { sender: 'You', text, ts: Date.now() }]);
     setChatInput('');
   };
 
@@ -2783,6 +2807,16 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const sendMobileText = (text: string, pressEnter = false) => {
     if (viewOnly || !grantedCaps.input_control) return;
     let mods = stickyMods;
+    if (text.length > 0 && !mods.ctrl && !mods.alt && !mods.meta && !mods.shift) {
+      sessionRef.current?.sendPayload(ChannelId.Input, {
+        kind: 'text_input',
+        text,
+      });
+      if (pressEnter) {
+        sendMobileQuickKey('Enter', 'Enter');
+      }
+      return;
+    }
     let consumedMods = false;
     for (const ch of text) {
       const upper = ch >= 'A' && ch <= 'Z';
@@ -3010,23 +3044,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
                 : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
             }`}
-            title={audioEnabled ? 'Mute Remote Audio' : 'Remote Audio'}
-            aria-label="Toggle remote audio"
+            title={audioEnabled ? 'Mute Remote Speaker Audio' : 'Play Remote Speaker Audio (playback only)'}
+            aria-label="Toggle remote speaker audio"
           >
             {audioEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
-          </button>
-
-          <button
-            onClick={toggleVoiceDictation}
-            className={`hidden sm:inline-flex p-1.5 rounded-lg border shrink-0 transition ${
-              dictating
-                ? 'bg-red-500/20 border-red-500/50 text-red-400 animate-pulse'
-                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
-            }`}
-            title={dictating ? 'Stop Voice Dictation' : 'Mic Speech-to-Text'}
-            aria-label="Toggle voice dictation"
-          >
-            {dictating ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
           </button>
 
           {/* Controls & Security Dropdown (Privacy, Capture, Monitors, Shortcuts) */}
@@ -3132,17 +3153,31 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           <button
             onClick={() => {
               setHudMenu('none');
-              setDrawerOpen((v) => !v);
+              if (!drawerOpen && unreadChatCount > 0) {
+                setDrawerTab('chat');
+                setDrawerOpen(true);
+              } else {
+                setDrawerOpen((v) => !v);
+              }
             }}
-            className={`p-1.5 rounded-lg border shrink-0 transition ${
+            className={`relative p-1.5 rounded-lg border shrink-0 transition ${
               drawerOpen
-                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                ? 'bg-[var(--k-accent-soft)] border-[var(--k-accent-border)] text-[var(--k-accent)]'
                 : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
             }`}
-            title="Info, Files, Shell & Tools"
+            title={
+              unreadChatCount > 0
+                ? `${unreadChatCount} unread chat message(s)`
+                : 'Info, Files, Shell, Tools & Chat'
+            }
             aria-label="Toggle side panel"
           >
             <PanelRight className="w-3.5 h-3.5" />
+            {unreadChatCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-[var(--k-accent)] text-white text-[9px] font-mono font-semibold flex items-center justify-center">
+                {unreadChatCount > 9 ? '9+' : unreadChatCount}
+              </span>
+            )}
           </button>
 
           <button
@@ -3531,6 +3566,28 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
             <button
               type="button"
+              onClick={() => {
+                setHudMenu('none');
+                toggleVoiceDictation();
+              }}
+              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+              title="Uses local microphone for browser speech-to-text typing onto remote PC"
+            >
+              <span className="inline-flex items-center gap-2">
+                {dictating ? (
+                  <Mic className="w-3.5 h-3.5 text-red-400 animate-pulse" />
+                ) : (
+                  <MicOff className="w-3.5 h-3.5 text-slate-400" />
+                )}
+                Voice Dictation (Type)
+              </span>
+              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${dictating ? 'bg-red-500/20 text-red-300' : 'text-slate-500'}`}>
+                {dictating ? 'ON' : 'OFF'}
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={toggleGrabSystemKeys}
               className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
               title="Send Alt+Tab, Win, Win+E, Win+D straight to remote PC in Fullscreen"
@@ -3914,7 +3971,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 <button
                   key={id}
                   onClick={() => setDrawerTab(id)}
-                  className={`flex flex-col items-center gap-1 py-1.5 rounded-lg text-[10px] font-medium transition ${
+                  className={`relative flex flex-col items-center gap-1 py-1.5 rounded-lg text-[10px] font-medium transition ${
                     drawerTab === id
                       ? 'bg-zinc-800 text-zinc-100 border border-zinc-700'
                       : 'text-zinc-400 hover:text-white'
@@ -3922,6 +3979,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 >
                   <Icon className="w-3.5 h-3.5" />
                   {label}
+                  {id === 'chat' && unreadChatCount > 0 && drawerTab !== 'chat' && (
+                    <span className="absolute top-1 right-1.5 min-w-[14px] h-[14px] px-1 rounded-full bg-[var(--k-accent)] text-white text-[9px] font-mono flex items-center justify-center">
+                      {unreadChatCount > 9 ? '9+' : unreadChatCount}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
@@ -4337,39 +4399,48 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               )}
 
               {drawerTab === 'chat' && (
-                <div className="h-full flex flex-col justify-between gap-2">
-                  <div className="space-y-2 overflow-y-auto max-h-96">
+                <div className="h-full flex flex-col gap-2.5 min-h-[260px]">
+                  <div className="flex-1 min-h-0 space-y-2 overflow-y-auto pr-0.5">
                     {chatMessages.length === 0 && (
-                      <div className="text-xs text-slate-500 text-center py-6">
-                        End-to-end encrypted support chat with {device.name}.
+                      <div className="text-xs text-[var(--k-text-muted)] text-center py-8 px-3">
+                        End-to-end encrypted support chat with <strong className="text-[var(--k-text)]">{device.name}</strong>. Messages pop open a native chat window on the remote computer.
                       </div>
                     )}
                     {chatMessages.map((m, idx) => (
                       <div
                         key={idx}
-                        className={`p-2.5 rounded-xl text-xs ${
+                        className={`px-3 py-2 rounded-lg text-xs ${
                           m.sender === 'You'
-                            ? 'bg-cyan-500/15 border border-cyan-500/30 text-cyan-100 ml-6'
-                            : 'bg-[#0B0E14] border border-[#1F2937] text-slate-200 mr-6'
+                            ? 'bg-[var(--k-accent-soft)] border border-[var(--k-accent-border)] text-[var(--k-text)] ml-6'
+                            : 'bg-[var(--k-bg)] border border-[var(--k-border)] text-[var(--k-text)] mr-6'
                         }`}
                       >
-                        <div className="text-[10px] text-slate-400 mb-0.5">{m.sender}</div>
-                        <div>{m.text}</div>
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--k-text-muted)] mb-0.5">
+                          <span className="font-medium">{m.sender}</span>
+                          <span className="font-mono tabular-nums">
+                            {new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                        </div>
+                        <div className="whitespace-pre-wrap break-words">{m.text}</div>
                       </div>
                     ))}
+                    <div ref={chatEndRef} />
                   </div>
-                  <form onSubmit={sendChat} className="flex gap-1.5">
+                  <form onSubmit={sendChat} className="flex gap-1.5 pt-2 border-t border-[var(--k-border)] shrink-0">
                     <input
                       value={chatInput}
                       onChange={(e) => setChatInput(e.target.value)}
-                      placeholder="Message remote user..."
-                      className="flex-1 px-3 py-2 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-xs text-white focus:outline-none focus:border-cyan-400"
+                      placeholder={status === 'connected' ? `Message ${device.name}…` : 'Reconnecting…'}
+                      disabled={status !== 'connected'}
+                      className="flex-1 px-3 py-2 rounded-md k-input text-xs disabled:opacity-50"
                     />
                     <button
                       type="submit"
-                      className="p-2 rounded-xl bg-cyan-400 text-[#0B0E14] hover:bg-cyan-300"
+                      disabled={status !== 'connected' || !chatInput.trim()}
+                      aria-label="Send chat message"
+                      className="px-3 py-2 rounded-md k-btn-primary disabled:opacity-40"
                     >
-                      <Send className="w-4 h-4" />
+                      <Send className="w-3.5 h-3.5" />
                     </button>
                   </form>
                 </div>

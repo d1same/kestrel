@@ -1114,7 +1114,8 @@ pub fn encode_tile_delta(
     })
 }
 
-/// Capture a tiny dashboard preview thumbnail (~12-20 KB).
+/// Capture a tiny dashboard preview thumbnail (~12-20 KB), kept for optional diagnostics.
+#[allow(dead_code)]
 pub fn capture_thumbnail_b64() -> Option<String> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
     match capture_monitor_raw(0, 0.5, Some(400)).and_then(|r| encode_jpeg(&r, 62)) {

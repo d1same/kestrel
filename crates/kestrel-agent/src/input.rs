@@ -25,10 +25,107 @@ enum InputCommand {
     MouseMove { monitor_idx: u32, nx: f32, ny: f32 },
     MouseButton { monitor_idx: u32, button: MouseBtn, pressed: bool, nx: f32, ny: f32 },
     MouseWheel { dx: i32, dy: i32 },
-    KeyEvent { code: String, key: String, pressed: bool },
+    KeyEvent {
+        code: String,
+        key: String,
+        pressed: bool,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    },
     TextInput { text: String },
     SpecialAction { action: SpecialActionKind },
     ReleaseAllModifiers,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldModifiers {
+    lshift: bool,
+    rshift: bool,
+    lctrl: bool,
+    rctrl: bool,
+    lalt: bool,
+    ralt: bool,
+    lmeta: bool,
+    rmeta: bool,
+}
+
+impl HeldModifiers {
+    fn shift(&self) -> bool {
+        self.lshift || self.rshift
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    fn ctrl(&self) -> bool {
+        self.lctrl || self.rctrl
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    fn alt(&self) -> bool {
+        self.lalt || self.ralt
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    fn meta(&self) -> bool {
+        self.lmeta || self.rmeta
+    }
+
+    fn update_from_code(&mut self, code: &str, pressed: bool) -> bool {
+        match code {
+            "ShiftLeft" => self.lshift = pressed,
+            "ShiftRight" => self.rshift = pressed,
+            "ControlLeft" => self.lctrl = pressed,
+            "ControlRight" => self.rctrl = pressed,
+            "AltLeft" => self.lalt = pressed,
+            "AltRight" => self.ralt = pressed,
+            "MetaLeft" => self.lmeta = pressed,
+            "MetaRight" => self.rmeta = pressed,
+            _ => return false,
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn printable_single_char(key: &str) -> Option<char> {
+    let mut it = key.chars();
+    let ch = it.next()?;
+    if it.next().is_some() || ch.is_control() || ch == ' ' {
+        return None;
+    }
+    Some(ch)
+}
+
+/// Decide whether a non-shortcut printable key should be injected as an exact Unicode character
+/// rather than a physical virtual key.
+/// - Shortcuts (`ctrl`/`alt`/`meta`) and navigation/function/whitespace keys ALWAYS use physical VKs.
+/// - Printable punctuation/symbols (like `?`, `/`, `!`, `@`, `:`, `"`, etc.) and non-ASCII/unmapped
+///   keys use Unicode injection so Shift state or keyboard-layout mismatches can never turn `?` into `/`.
+fn prefer_unicode_char_injection(
+    code: &str,
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+    has_physical_vk: bool,
+) -> Option<char> {
+    if ctrl || alt || meta {
+        return None;
+    }
+    let ch = printable_single_char(key)?;
+    if !has_physical_vk || !ch.is_ascii_alphanumeric() {
+        return Some(ch);
+    }
+    // Physical KeyA..Z / Digit0..9 normally match, unless local/remote layouts diverge (e.g. Digit key typing a symbol)
+    if code.starts_with("Key") || code.starts_with("Digit") || code.starts_with("Numpad") {
+        None
+    } else {
+        Some(ch)
+    }
 }
 
 /// Thread-safe, `Send + Sync` input controller handle backed by a dedicated OS thread.
@@ -72,11 +169,25 @@ impl InputController {
         let _ = self.tx.send(InputCommand::MouseWheel { dx, dy });
     }
 
-    pub fn key_event(&self, code: &str, key: &str, pressed: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn key_event(
+        &self,
+        code: &str,
+        key: &str,
+        pressed: bool,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    ) {
         let _ = self.tx.send(InputCommand::KeyEvent {
             code: code.to_string(),
             key: key.to_string(),
             pressed,
+            ctrl,
+            alt,
+            shift,
+            meta,
         });
     }
 
@@ -103,6 +214,7 @@ fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
     let mut last_init_retry = Instant::now();
     let mut last_desk_sync = Instant::now();
     let mut deferred: Option<InputCommand> = None;
+    let mut held_mods = HeldModifiers::default();
     loop {
         let first = match deferred.take() {
             Some(cmd) => cmd,
@@ -178,27 +290,86 @@ fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
                     let _ = e.scroll(dx.clamp(-10, 10), Axis::Horizontal);
                 }
             }
-            InputCommand::KeyEvent { code, key, pressed } => {
-                let dir = if pressed {
-                    Direction::Press
-                } else {
-                    Direction::Release
-                };
-                if let Some(mapped) = map_dom_key(&code, &key) {
-                    let _ = e.key(mapped, dir);
-                } else if pressed && key.chars().count() == 1 {
-                    let _ = e.text(&key);
+            InputCommand::KeyEvent {
+                code,
+                key,
+                pressed,
+                ctrl,
+                alt,
+                shift,
+                meta,
+            } => {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = e;
+                    win_handle_key_event(&mut held_mods, &code, &key, pressed, ctrl, alt, shift, meta);
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let dir = if pressed {
+                        Direction::Press
+                    } else {
+                        Direction::Release
+                    };
+                    if held_mods.update_from_code(&code, pressed) {
+                        if let Some(mapped) = map_dom_key(&code, &key) {
+                            let _ = e.key(mapped, dir);
+                        }
+                    } else if let Some(ch) =
+                        prefer_unicode_char_injection(&code, &key, ctrl, alt, meta, map_dom_key(&code, &key).is_some())
+                    {
+                        if pressed {
+                            let mut buf = [0u8; 4];
+                            let _ = e.text(ch.encode_utf8(&mut buf));
+                        }
+                    } else if let Some(mapped) = map_dom_key(&code, &key) {
+                        let synth_shift = pressed && shift && !held_mods.shift();
+                        if synth_shift {
+                            let _ = e.key(Key::LShift, Direction::Press);
+                        }
+                        let _ = e.key(mapped, dir);
+                        if synth_shift {
+                            let _ = e.key(Key::LShift, Direction::Release);
+                        }
+                    } else if pressed && key.chars().count() == 1 {
+                        let _ = e.text(&key);
+                    }
                 }
             }
             InputCommand::TextInput { text } => {
-                let _ = e.text(&text);
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = e;
+                    win_send_unicode_str(&text);
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = e.text(&text);
+                }
             }
             InputCommand::SpecialAction { action } => {
                 run_special_action(e, action);
             }
             InputCommand::ReleaseAllModifiers => {
-                for k in [Key::Control, Key::Shift, Key::Alt, Key::Meta] {
-                    let _ = e.key(k, Direction::Release);
+                held_mods.clear();
+                #[cfg(target_os = "windows")]
+                {
+                    win_release_all_modifiers();
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    for k in [
+                        Key::LControl,
+                        Key::RControl,
+                        Key::Control,
+                        Key::LShift,
+                        Key::RShift,
+                        Key::Shift,
+                        Key::Alt,
+                        Key::Meta,
+                    ] {
+                        let _ = e.key(k, Direction::Release);
+                    }
                 }
                 for b in [Button::Left, Button::Right, Button::Middle] {
                     let _ = e.button(b, Direction::Release);
@@ -348,7 +519,7 @@ fn run_special_action(enigo: &mut Enigo, action: SpecialActionKind) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn map_dom_key(code: &str, key: &str) -> Option<Key> {
     match code {
         "Enter" | "NumpadEnter" => Some(Key::Return),
@@ -365,8 +536,10 @@ fn map_dom_key(code: &str, key: &str) -> Option<Key> {
         "ArrowDown" => Some(Key::DownArrow),
         "ArrowLeft" => Some(Key::LeftArrow),
         "ArrowRight" => Some(Key::RightArrow),
-        "ControlLeft" | "ControlRight" => Some(Key::Control),
-        "ShiftLeft" | "ShiftRight" => Some(Key::Shift),
+        "ControlLeft" => Some(Key::LControl),
+        "ControlRight" => Some(Key::RControl),
+        "ShiftLeft" => Some(Key::LShift),
+        "ShiftRight" => Some(Key::RShift),
         "AltLeft" | "AltRight" => Some(Key::Alt),
         "MetaLeft" | "MetaRight" => Some(Key::Meta),
         "CapsLock" => Some(Key::CapsLock),
@@ -383,10 +556,6 @@ fn map_dom_key(code: &str, key: &str) -> Option<Key> {
         "F11" => Some(Key::F11),
         "F12" => Some(Key::F12),
         _ => {
-            #[cfg(target_os = "windows")]
-            if let Some(vk) = dom_code_to_windows_vk(code) {
-                return Some(Key::Other(vk));
-            }
             if key.chars().count() == 1 {
                 key.chars().next().map(Key::Unicode)
             } else {
@@ -396,16 +565,16 @@ fn map_dom_key(code: &str, key: &str) -> Option<Key> {
     }
 }
 
-/// Map physical DOM `KeyboardEvent.code` to Win32 Virtual-Key codes (`VK_*`) so that
-/// `Shift+C`, `Ctrl+C`, `Ctrl+V`, `Alt+...`, punctuation, and numpad keys work natively
-/// in every Windows app instead of getting eaten by `KEYEVENTF_UNICODE` while Shift/Ctrl is held.
-#[cfg(target_os = "windows")]
-fn dom_code_to_windows_vk(code: &str) -> Option<u32> {
+/// Map physical DOM `KeyboardEvent.code` to Win32 Virtual-Key codes (`VK_*`) with distinct
+/// left/right modifiers so shortcuts (`Ctrl+C`, `Ctrl+/`, `Shift+ArrowLeft`, `Win+R`) and
+/// physical keys work natively on every Windows desktop (Default, UAC, Login Screen).
+#[cfg(any(target_os = "windows", test))]
+fn dom_code_to_windows_vk(code: &str) -> Option<u16> {
     if let Some(rest) = code.strip_prefix("Key") {
         if rest.len() == 1 {
             let b = rest.as_bytes()[0];
             if b.is_ascii_uppercase() {
-                return Some(b as u32); // VK_A (0x41) .. VK_Z (0x5A)
+                return Some(b as u16); // VK_A (0x41) .. VK_Z (0x5A)
             }
         }
     }
@@ -413,7 +582,7 @@ fn dom_code_to_windows_vk(code: &str) -> Option<u32> {
         if rest.len() == 1 {
             let b = rest.as_bytes()[0];
             if b.is_ascii_digit() {
-                return Some(b as u32); // VK_0 (0x30) .. VK_9 (0x39)
+                return Some(b as u16); // VK_0 (0x30) .. VK_9 (0x39)
             }
         }
     }
@@ -421,26 +590,61 @@ fn dom_code_to_windows_vk(code: &str) -> Option<u32> {
         if rest.len() == 1 {
             let b = rest.as_bytes()[0];
             if b.is_ascii_digit() {
-                return Some(0x60 + (b - b'0') as u32); // VK_NUMPAD0..9
+                return Some(0x60 + (b - b'0') as u16); // VK_NUMPAD0..9
             }
         }
     }
     match code {
-        "Insert" => Some(0x2D),
-        "PrintScreen" => Some(0x2C),
+        "Enter" | "NumpadEnter" => Some(0x0D), // VK_RETURN
+        "Backspace" => Some(0x08),             // VK_BACK
+        "Tab" => Some(0x09),                   // VK_TAB
+        "Space" => Some(0x20),                 // VK_SPACE
+        "Escape" => Some(0x1B),                // VK_ESCAPE
+        "CapsLock" => Some(0x14),              // VK_CAPITAL
+        "ShiftLeft" => Some(0xA0),             // VK_LSHIFT
+        "ShiftRight" => Some(0xA1),            // VK_RSHIFT
+        "ControlLeft" => Some(0xA2),           // VK_LCONTROL
+        "ControlRight" => Some(0xA3),          // VK_RCONTROL
+        "AltLeft" => Some(0xA4),               // VK_LMENU
+        "AltRight" => Some(0xA5),              // VK_RMENU
+        "MetaLeft" => Some(0x5B),              // VK_LWIN
+        "MetaRight" => Some(0x5C),             // VK_RWIN
+        "PageUp" => Some(0x21),                // VK_PRIOR
+        "PageDown" => Some(0x22),              // VK_NEXT
+        "End" => Some(0x23),                   // VK_END
+        "Home" => Some(0x24),                  // VK_HOME
+        "ArrowLeft" => Some(0x25),             // VK_LEFT
+        "ArrowUp" => Some(0x26),               // VK_UP
+        "ArrowRight" => Some(0x27),            // VK_RIGHT
+        "ArrowDown" => Some(0x28),             // VK_DOWN
+        "PrintScreen" => Some(0x2C),           // VK_SNAPSHOT
+        "Insert" => Some(0x2D),                // VK_INSERT
+        "Delete" => Some(0x2E),                // VK_DELETE
+        "F1" => Some(0x70),
+        "F2" => Some(0x71),
+        "F3" => Some(0x72),
+        "F4" => Some(0x73),
+        "F5" => Some(0x74),
+        "F6" => Some(0x75),
+        "F7" => Some(0x76),
+        "F8" => Some(0x77),
+        "F9" => Some(0x78),
+        "F10" => Some(0x79),
+        "F11" => Some(0x7A),
+        "F12" => Some(0x7B),
         "NumLock" => Some(0x90),
         "ScrollLock" => Some(0x91),
-        "Semicolon" => Some(0xBA),     // VK_OEM_1 (;:)
-        "Equal" => Some(0xBB),         // VK_OEM_PLUS (=+)
-        "Comma" => Some(0xBC),         // VK_OEM_COMMA (,<)
-        "Minus" => Some(0xBD),         // VK_OEM_MINUS (-_)
-        "Period" => Some(0xBE),        // VK_OEM_PERIOD (.>)
-        "Slash" => Some(0xBF),         // VK_OEM_2 (/?)
-        "Backquote" => Some(0xC0),     // VK_OEM_3 (`~)
-        "BracketLeft" => Some(0xDB),   // VK_OEM_4 ([{)
-        "Backslash" => Some(0xDC),     // VK_OEM_5 (\|)
-        "BracketRight" => Some(0xDD),  // VK_OEM_6 (]})
-        "Quote" => Some(0xDE),         // VK_OEM_7 ('")
+        "Semicolon" => Some(0xBA),    // VK_OEM_1 (;:)
+        "Equal" => Some(0xBB),        // VK_OEM_PLUS (=+)
+        "Comma" => Some(0xBC),        // VK_OEM_COMMA (,<)
+        "Minus" => Some(0xBD),        // VK_OEM_MINUS (-_)
+        "Period" => Some(0xBE),       // VK_OEM_PERIOD (.>)
+        "Slash" => Some(0xBF),        // VK_OEM_2 (/?)
+        "Backquote" => Some(0xC0),    // VK_OEM_3 (`~)
+        "BracketLeft" => Some(0xDB),  // VK_OEM_4 ([{)
+        "Backslash" => Some(0xDC),    // VK_OEM_5 (\|)
+        "BracketRight" => Some(0xDD), // VK_OEM_6 (]})
+        "Quote" => Some(0xDE),        // VK_OEM_7 ('")
         "NumpadMultiply" => Some(0x6A),
         "NumpadAdd" => Some(0x6B),
         "NumpadSubtract" => Some(0x6D),
@@ -448,6 +652,256 @@ fn dom_code_to_windows_vk(code: &str) -> Option<u32> {
         "NumpadDivide" => Some(0x6F),
         _ => None,
     }
+}
+
+#[cfg(target_os = "windows")]
+fn win_is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x21 | 0x22
+            | 0x23
+            | 0x24
+            | 0x25
+            | 0x26
+            | 0x27
+            | 0x28
+            | 0x2C
+            | 0x2D
+            | 0x2E
+            | 0x5B
+            | 0x5C
+            | 0x6F
+            | 0x90
+            | 0xA3
+            | 0xA5
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn win_send_vk_inputs(events: &[(u16, bool)]) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MapVirtualKeyExW, MapVirtualKeyW, SendInput, INPUT, INPUT_0,
+        INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    if events.is_empty() {
+        return;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        let tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let hkl = GetKeyboardLayout(tid);
+        let mut batch = Vec::with_capacity(events.len());
+        for &(vk, pressed) in events {
+            let mut scan = if !hkl.is_null() {
+                MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, hkl) as u16
+            } else {
+                0
+            };
+            if scan == 0 {
+                scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16;
+            }
+            let mut flags = 0u32;
+            if win_is_extended_vk(vk) {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !pressed {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: scan,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+        SendInput(
+            batch.len() as u32,
+            batch.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win_send_unicode_str(text: &str) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    };
+    if text.is_empty() {
+        return;
+    }
+    let mut batch: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+    let flush = |b: &mut Vec<INPUT>| {
+        if !b.is_empty() {
+            unsafe {
+                SendInput(
+                    b.len() as u32,
+                    b.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            }
+            b.clear();
+        }
+    };
+    for ch in text.chars() {
+        match ch {
+            '\n' => {
+                flush(&mut batch);
+                win_send_vk_inputs(&[(0x0D, true), (0x0D, false)]);
+                continue;
+            }
+            '\r' => continue,
+            '\t' => {
+                flush(&mut batch);
+                win_send_vk_inputs(&[(0x09, true), (0x09, false)]);
+                continue;
+            }
+            '\0' => continue,
+            _ => {}
+        }
+        let mut buf = [0u16; 2];
+        for unit in ch.encode_utf16(&mut buf).iter().copied() {
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+    }
+    flush(&mut batch);
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn win_handle_key_event(
+    mods: &mut HeldModifiers,
+    code: &str,
+    key: &str,
+    pressed: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+) {
+    if mods.update_from_code(code, pressed) {
+        if let Some(vk) = dom_code_to_windows_vk(code) {
+            win_send_vk_inputs(&[(vk, pressed)]);
+        }
+        return;
+    }
+
+    let physical_vk = dom_code_to_windows_vk(code);
+    if let Some(ch) =
+        prefer_unicode_char_injection(code, key, ctrl, alt, meta, physical_vk.is_some())
+    {
+        if pressed {
+            let mut utf8 = [0u8; 4];
+            win_send_unicode_str(ch.encode_utf8(&mut utf8));
+        }
+        return;
+    }
+
+    if let Some(vk) = physical_vk {
+        if pressed {
+            let mut seq: Vec<(u16, bool)> = Vec::with_capacity(6);
+            // If browser reports a modifier is active (e.g. Shift held before focus, or mobile
+            // sticky modifier) but we haven't seen its keydown, synthesize it around this press.
+            let synth_ctrl = ctrl && !mods.ctrl();
+            let synth_alt = alt && !mods.alt();
+            let synth_shift = shift && !mods.shift();
+            let synth_meta = meta && !mods.meta();
+            // If a stale Shift is still held when the browser explicitly says Shift is UP, heal it.
+            if !shift && mods.shift() {
+                if mods.lshift {
+                    seq.push((0xA0, false));
+                    mods.lshift = false;
+                }
+                if mods.rshift {
+                    seq.push((0xA1, false));
+                    mods.rshift = false;
+                }
+            }
+            if synth_ctrl {
+                seq.push((0xA2, true));
+            }
+            if synth_alt {
+                seq.push((0xA4, true));
+            }
+            if synth_shift {
+                seq.push((0xA0, true));
+            }
+            if synth_meta {
+                seq.push((0x5B, true));
+            }
+            seq.push((vk, true));
+            if synth_meta {
+                seq.push((0x5B, false));
+            }
+            if synth_shift {
+                seq.push((0xA0, false));
+            }
+            if synth_alt {
+                seq.push((0xA4, false));
+            }
+            if synth_ctrl {
+                seq.push((0xA2, false));
+            }
+            win_send_vk_inputs(&seq);
+        } else {
+            win_send_vk_inputs(&[(vk, false)]);
+        }
+    } else if pressed {
+        if let Some(ch) = printable_single_char(key) {
+            let mut utf8 = [0u8; 4];
+            win_send_unicode_str(ch.encode_utf8(&mut utf8));
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win_release_all_modifiers() {
+    win_send_vk_inputs(&[
+        (0xA0, false), // VK_LSHIFT
+        (0xA1, false), // VK_RSHIFT
+        (0xA2, false), // VK_LCONTROL
+        (0xA3, false), // VK_RCONTROL
+        (0xA4, false), // VK_LMENU
+        (0xA5, false), // VK_RMENU
+        (0x5B, false), // VK_LWIN
+        (0x5C, false), // VK_RWIN
+    ]);
 }
 
 /// Map physical DOM `KeyboardEvent.code` to macOS ANSI virtual keycodes (`kVK_*`).
@@ -563,7 +1017,9 @@ pub fn dom_code_to_macos_vk(code: &str) -> Option<u16> {
 /// Unicode text cleanly at both `LoginWindow` and `Aqua`.
 #[cfg(target_os = "macos")]
 mod macos_input {
-    use super::{dom_code_to_macos_vk, monitor_bounds, InputCommand};
+    use super::{
+        dom_code_to_macos_vk, monitor_bounds, printable_single_char, HeldModifiers, InputCommand,
+    };
     use kestrel_proto::{MouseBtn, SpecialActionKind};
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
@@ -649,6 +1105,7 @@ mod macos_input {
     struct MacInputState {
         source: *const c_void,
         flags: u64,
+        held_mods: HeldModifiers,
         pressed_buttons: u8,
         last_x: f64,
         last_y: f64,
@@ -672,6 +1129,7 @@ mod macos_input {
             Self {
                 source,
                 flags: 0,
+                held_mods: HeldModifiers::default(),
                 pressed_buttons: 0,
                 last_x: 0.0,
                 last_y: 0.0,
@@ -832,49 +1290,113 @@ mod macos_input {
             }
         }
 
-        fn post_vk(&self, vk: u16, pressed: bool, is_modifier: bool) {
+        fn post_vk_with_flags(
+            &self,
+            vk: u16,
+            pressed: bool,
+            is_modifier: bool,
+            flags: u64,
+            unicode_char: Option<char>,
+        ) {
             unsafe {
                 let ev = CGEventCreateKeyboardEvent(self.source, vk, pressed);
                 if !ev.is_null() {
                     if is_modifier {
                         CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
                     }
-                    CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
+                    CGEventSetFlags(ev, flags | FLAG_NON_COALESCED);
+                    if let Some(ch) = unicode_char {
+                        let mut buf = [0u16; 2];
+                        let slice = ch.encode_utf16(&mut buf);
+                        CGEventKeyboardSetUnicodeString(ev, slice.len(), slice.as_ptr());
+                    }
                     CGEventPost(K_CG_HID_EVENT_TAP, ev);
                     CFRelease(ev.cast());
                 }
             }
         }
 
-        fn key_event(&mut self, code: &str, key: &str, pressed: bool) {
-            let mod_flag = match code {
-                "ShiftLeft" | "ShiftRight" => Some(FLAG_SHIFT),
-                "ControlLeft" | "ControlRight" => Some(FLAG_CTRL),
-                "AltLeft" | "AltRight" => Some(FLAG_ALT),
-                "MetaLeft" | "MetaRight" => Some(FLAG_CMD),
-                "CapsLock" => Some(FLAG_CAPS),
-                _ => None,
-            };
-            if let Some(flag) = mod_flag {
-                if flag == FLAG_CAPS {
-                    if pressed {
-                        self.flags ^= FLAG_CAPS;
-                    }
-                } else if pressed {
-                    self.flags |= flag;
-                } else {
-                    self.flags &= !flag;
+        fn post_vk(&self, vk: u16, pressed: bool, is_modifier: bool) {
+            self.post_vk_with_flags(vk, pressed, is_modifier, self.flags, None);
+        }
+
+        fn rebuild_modifier_flags(&mut self) {
+            let caps = self.flags & FLAG_CAPS;
+            let mut next = caps;
+            if self.held_mods.shift() {
+                next |= FLAG_SHIFT;
+            }
+            if self.held_mods.ctrl() {
+                next |= FLAG_CTRL;
+            }
+            if self.held_mods.alt() {
+                next |= FLAG_ALT;
+            }
+            if self.held_mods.meta() {
+                next |= FLAG_CMD;
+            }
+            self.flags = next;
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn key_event(
+            &mut self,
+            code: &str,
+            key: &str,
+            pressed: bool,
+            ctrl: bool,
+            alt: bool,
+            shift: bool,
+            meta: bool,
+        ) {
+            if code == "CapsLock" {
+                if pressed {
+                    self.flags ^= FLAG_CAPS;
                 }
                 if let Some(vk) = dom_code_to_macos_vk(code) {
                     self.post_vk(vk, pressed, true);
                 }
                 return;
             }
+            if self.held_mods.update_from_code(code, pressed) {
+                self.rebuild_modifier_flags();
+                if let Some(vk) = dom_code_to_macos_vk(code) {
+                    self.post_vk(vk, pressed, true);
+                }
+                return;
+            }
+
+            // Sync effective CGEvent modifier flags with the browser's live modifier state so
+            // Shift+/ ('?'), sticky mobile modifiers, or focus-switch presses never drop Shift.
+            let mut effective_flags = self.flags & FLAG_CAPS;
+            if shift {
+                effective_flags |= FLAG_SHIFT;
+            }
+            if ctrl {
+                effective_flags |= FLAG_CTRL;
+            }
+            if alt {
+                effective_flags |= FLAG_ALT;
+            }
+            if meta {
+                effective_flags |= FLAG_CMD;
+            }
+
+            // On macOS, CGEventCreateKeyboardEvent translates keycodes against the physical HID
+            // state unless CGEventKeyboardSetUnicodeString is explicitly populated for printable chars.
+            let unicode_override = if !ctrl && !alt && !meta {
+                printable_single_char(key)
+            } else {
+                None
+            };
 
             if let Some(vk) = dom_code_to_macos_vk(code) {
-                self.post_vk(vk, pressed, false);
-            } else if pressed && key.chars().count() == 1 {
-                self.type_unicode(key);
+                self.post_vk_with_flags(vk, pressed, false, effective_flags, unicode_override);
+            } else if pressed {
+                if let Some(ch) = printable_single_char(key) {
+                    let mut utf8 = [0u8; 4];
+                    self.type_unicode(ch.encode_utf8(&mut utf8));
+                }
             }
         }
 
@@ -945,17 +1467,22 @@ mod macos_input {
         fn release_all(&mut self) {
             let had_flags = self.flags;
             self.flags = 0;
+            self.held_mods.clear();
             if had_flags & FLAG_SHIFT != 0 {
                 self.post_vk(0x38, false, true);
+                self.post_vk(0x3C, false, true);
             }
             if had_flags & FLAG_CTRL != 0 {
                 self.post_vk(0x3B, false, true);
+                self.post_vk(0x3E, false, true);
             }
             if had_flags & FLAG_ALT != 0 {
                 self.post_vk(0x3A, false, true);
+                self.post_vk(0x3D, false, true);
             }
             if had_flags & FLAG_CMD != 0 {
                 self.post_vk(0x37, false, true);
+                self.post_vk(0x36, false, true);
             }
             let pt = CGPoint {
                 x: self.last_x,
@@ -1028,9 +1555,15 @@ mod macos_input {
                     ny,
                 } => state.mouse_button(monitor_idx, button, pressed, nx, ny),
                 InputCommand::MouseWheel { dx, dy } => state.scroll(dx, dy),
-                InputCommand::KeyEvent { code, key, pressed } => {
-                    state.key_event(&code, &key, pressed)
-                }
+                InputCommand::KeyEvent {
+                    code,
+                    key,
+                    pressed,
+                    ctrl,
+                    alt,
+                    shift,
+                    meta,
+                } => state.key_event(&code, &key, pressed, ctrl, alt, shift, meta),
                 InputCommand::TextInput { text } => state.type_unicode(&text),
                 InputCommand::SpecialAction { action } => state.special_action(action),
                 InputCommand::ReleaseAllModifiers => state.release_all(),
@@ -1047,27 +1580,85 @@ mod tests {
     fn maps_shifted_letters_and_shortcuts_consistently() {
         assert_eq!(dom_code_to_macos_vk("KeyA"), Some(0x00));
         assert_eq!(dom_code_to_macos_vk("KeyC"), Some(0x08));
+        assert_eq!(dom_code_to_macos_vk("Slash"), Some(0x2C));
         assert_eq!(dom_code_to_macos_vk("Enter"), Some(0x24));
         assert_eq!(dom_code_to_macos_vk("MetaLeft"), Some(0x37));
         assert_eq!(dom_code_to_macos_vk("ArrowUp"), Some(0x7E));
 
-        #[cfg(not(target_os = "macos"))]
-        {
-            let upper_c = map_dom_key("KeyC", "C");
-            let lower_c = map_dom_key("KeyC", "c");
-            assert!(upper_c.is_some());
-            #[cfg(target_os = "windows")]
-            {
-                assert_eq!(upper_c, Some(Key::Other(b'C' as u32)));
-                assert_eq!(lower_c, Some(Key::Other(b'C' as u32)));
-                assert_eq!(map_dom_key("Digit5", "%"), Some(Key::Other(b'5' as u32)));
-                assert_eq!(map_dom_key("Slash", "?"), Some(Key::Other(0xBF)));
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                assert_eq!(upper_c, Some(Key::Unicode('C')));
-                assert_eq!(lower_c, Some(Key::Unicode('c')));
-            }
+        assert_eq!(dom_code_to_windows_vk("KeyC"), Some(b'C' as u16));
+        assert_eq!(dom_code_to_windows_vk("Digit5"), Some(b'5' as u16));
+        assert_eq!(dom_code_to_windows_vk("Slash"), Some(0xBF));
+        assert_eq!(dom_code_to_windows_vk("ShiftLeft"), Some(0xA0));
+        assert_eq!(dom_code_to_windows_vk("ShiftRight"), Some(0xA1));
+        assert_eq!(dom_code_to_windows_vk("ControlLeft"), Some(0xA2));
+        assert_eq!(dom_code_to_windows_vk("ControlRight"), Some(0xA3));
+    }
+
+    #[test]
+    fn question_mark_and_shifted_symbols_never_fall_back_to_unshifted_slash() {
+        // Shift + Slash ('?') without Ctrl/Alt/Meta routes to exact Unicode '?' injection
+        assert_eq!(
+            prefer_unicode_char_injection("Slash", "?", false, false, false, true),
+            Some('?')
+        );
+        // Unshifted Slash ('/') routes to exact Unicode '/' injection
+        assert_eq!(
+            prefer_unicode_char_injection("Slash", "/", false, false, false, true),
+            Some('/')
+        );
+        // Other shifted punctuation symbols route to exact Unicode characters
+        for (code, key, expected) in [
+            ("Digit1", "!", '!'),
+            ("Digit2", "@", '@'),
+            ("Semicolon", ":", ':'),
+            ("Quote", "\"", '"'),
+            ("Comma", "<", '<'),
+            ("Period", ">", '>'),
+            ("", "?", '?'),
+        ] {
+            assert_eq!(
+                prefer_unicode_char_injection(code, key, false, false, false, !code.is_empty()),
+                Some(expected),
+                "expected exact Unicode injection for {code} -> {key}"
+            );
         }
+        // Shortcuts (Ctrl+/, Ctrl+C, Cmd+C) and navigation/alphanumeric keys stay on physical VK path
+        assert_eq!(
+            prefer_unicode_char_injection("Slash", "/", true, false, false, true),
+            None
+        );
+        assert_eq!(
+            prefer_unicode_char_injection("KeyC", "c", true, false, false, true),
+            None
+        );
+        assert_eq!(
+            prefer_unicode_char_injection("KeyA", "A", false, false, false, true),
+            None
+        );
+        assert_eq!(
+            prefer_unicode_char_injection("Space", " ", false, false, false, true),
+            None
+        );
+        assert_eq!(
+            prefer_unicode_char_injection("ArrowLeft", "ArrowLeft", false, false, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn held_modifiers_track_left_and_right_independently() {
+        let mut mods = HeldModifiers::default();
+        assert!(mods.update_from_code("ShiftLeft", true));
+        assert!(mods.update_from_code("ShiftRight", true));
+        assert!(mods.shift());
+        // Releasing ShiftRight while ShiftLeft is still held must keep Shift active
+        assert!(mods.update_from_code("ShiftRight", false));
+        assert!(mods.shift());
+        assert!(mods.update_from_code("ShiftLeft", false));
+        assert!(!mods.shift());
+        assert!(!mods.update_from_code("Slash", true));
+        assert!(!mods.ctrl());
+        assert!(!mods.alt());
+        assert!(!mods.meta());
     }
 }

@@ -15,8 +15,6 @@ use tracing::{info, warn};
 static NEXT_AGENT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CLIENT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
-const MAX_TELEMETRY_PREVIEW_B64: usize = 256 * 1024;
-
 fn sanitize_str(s: String, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -30,11 +28,8 @@ fn sanitize_telemetry(mut t: DeviceTelemetry) -> DeviceTelemetry {
     for mac in &mut t.mac_addresses {
         *mac = sanitize_str(std::mem::take(mac), 32);
     }
-    if let Some(ref b64) = t.preview_jpeg_b64 {
-        if b64.len() > MAX_TELEMETRY_PREVIEW_B64 {
-            t.preview_jpeg_b64 = None;
-        }
-    }
+    // Strip legacy idle thumbnails so /api/devices stays lightweight even for older agents
+    t.preview_jpeg_b64 = None;
     if let Some(ref mut b) = t.agent_build {
         *b = sanitize_str(std::mem::take(b), 64);
     }

@@ -8,9 +8,52 @@ use tracing::debug;
 
 use crate::AgentOutbound;
 
+#[cfg(target_os = "macos")]
+fn find_macos_loopback_audio_index() -> Option<String> {
+    // Never blindly open `:0` on macOS — index 0 is normally the physical microphone,
+    // which triggers macOS's orange mic indicator and meeting recorders (e.g. Granola).
+    // Only capture system playback when a real loopback device (BlackHole / Soundflower / Loopback) exists.
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut in_audio = false;
+    for line in stderr.lines() {
+        if line.contains("AVFoundation audio devices:") {
+            in_audio = true;
+            continue;
+        }
+        if !in_audio {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("blackhole")
+            || lower.contains("soundflower")
+            || lower.contains("loopback")
+            || lower.contains("vb-cable")
+            || lower.contains("background music")
+        {
+            // Line looks like: `[AVFoundation indev @ ...] [1] BlackHole 2ch`
+            if let Some(after_tag) = line.rsplit('[').next() {
+                if let Some(idx) = after_tag.split(']').next() {
+                    let idx = idx.trim();
+                    if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) {
+                        return Some(format!(":{}", idx));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Low-latency stereo 48kHz Int16 PCM audio loopback streamer over Raw Binary E2EE Channel `0x06`.
-/// Uses OS loopback via `ffmpeg` when available (WASAPI/dshow on Windows, PulseAudio/PipeWire on Linux,
-/// AVFoundation on macOS) and degrades silently if no audio capture device or ffmpeg is present.
+/// Strictly captures system speaker loopback (never physical microphones) via `ffmpeg` when available,
+/// and degrades silently if no loopback device or ffmpeg is present.
 pub fn spawn_audio_streamer(
     session_id: String,
     cipher: Arc<Mutex<SessionCipher>>,
@@ -18,6 +61,12 @@ pub fn spawn_audio_streamer(
     stop_rx: watch::Receiver<bool>,
 ) {
     std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let Some(macos_loopback) = find_macos_loopback_audio_index() else {
+            debug!("macOS speaker loopback skipped (no BlackHole/Loopback virtual device; refusing to open physical mic)");
+            return;
+        };
+
         let mut cmd = Command::new("ffmpeg");
         #[cfg(windows)]
         {
@@ -31,7 +80,7 @@ pub fn spawn_audio_streamer(
         #[cfg(target_os = "windows")]
         cmd.args(["-f", "dshow", "-i", "audio=virtual-audio-capturer"]);
         #[cfg(target_os = "macos")]
-        cmd.args(["-f", "avfoundation", "-i", ":0"]);
+        cmd.args(["-f", "avfoundation", "-i", &macos_loopback]);
 
         cmd.args([
             "-ac",

@@ -318,7 +318,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
     if (manual) setRefreshing(true);
     try {
       const list = await api.listDevices();
-      setDevices(list);
+      setDevices((prev) =>
+        JSON.stringify(prev) === JSON.stringify(list) ? prev : list
+      );
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setAuthToken(null, true);
@@ -336,7 +338,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       if (!activeSessionRef.current && !document.hidden) {
         refreshDevices(false);
       }
-    }, 4000);
+    }, 8000);
     return () => clearInterval(t);
   }, []);
 
@@ -1066,35 +1068,39 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <div className="h-4 w-px bg-[var(--k-border)] mx-0.5 hidden sm:block" />
 
                   <div
-                    className="inline-flex items-center p-0.5 rounded-md bg-[var(--k-surface)] border border-[var(--k-border)]"
+                    className="inline-flex items-center p-0.5 rounded-md bg-[var(--k-surface)] border border-[var(--k-border)] text-xs"
                     role="group"
                     aria-label="Device layout view"
                   >
                     <button
                       type="button"
                       onClick={() => setAndSaveDevicesView('grid')}
-                      aria-label="Grid view"
-                      title="Grid view"
-                      className={`p-1 rounded transition-colors ${
+                      aria-label="Cards view"
+                      aria-pressed={devicesView === 'grid'}
+                      title="Cards view"
+                      className={`px-2 py-1 rounded inline-flex items-center gap-1.5 font-medium transition-colors ${
                         devicesView === 'grid'
                           ? 'bg-[var(--k-surface-2)] text-[var(--k-text)]'
-                          : 'text-[var(--k-text-subtle)] hover:text-[var(--k-text)]'
+                          : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
                       }`}
                     >
                       <LayoutGrid className="w-3.5 h-3.5" />
+                      <span>Cards</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setAndSaveDevicesView('list')}
                       aria-label="List view"
+                      aria-pressed={devicesView === 'list'}
                       title="List view"
-                      className={`p-1 rounded transition-colors ${
+                      className={`px-2 py-1 rounded inline-flex items-center gap-1.5 font-medium transition-colors ${
                         devicesView === 'list'
                           ? 'bg-[var(--k-surface-2)] text-[var(--k-text)]'
-                          : 'text-[var(--k-text-subtle)] hover:text-[var(--k-text)]'
+                          : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
                       }`}
                     >
                       <List className="w-3.5 h-3.5" />
+                      <span>List</span>
                     </button>
                   </div>
 
@@ -1347,9 +1353,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             </td>
 
                             <td className="px-4 py-3 whitespace-nowrap">
-                              <div className="font-mono text-[11px] text-[var(--k-text-muted)] tabular-nums">
+                              <div
+                                className="font-mono text-[11px] text-[var(--k-text-muted)] tabular-nums"
+                                title={d.telemetry?.agent_build ? `Agent v${d.telemetry.agent_build}` : undefined}
+                              >
                                 {d.online ? (d.latency_ms != null ? `${d.latency_ms} ms` : 'Online') : 'Offline'}
-                                {d.telemetry?.agent_build ? ` · v${d.telemetry.agent_build}` : ''}
+                                {d.telemetry?.agent_build
+                                  ? ` · v${d.telemetry.agent_build.split('-')[0]}`
+                                  : ''}
                               </div>
                               {patchInfo && (patchInfo.pending_count > 0 || patchInfo.reboot_required) && (
                                 <button
@@ -1463,20 +1474,30 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                       </button>
                                     )}
                                     {d.access_mode === 'permanent' && (
-                                      <button
-                                        onClick={() => {
-                                          setRmmFocus((prev) => ({
-                                            deviceId: d.device_id,
-                                            nonce: prev.nonce + 1,
-                                          }));
-                                          setNav('rmm');
-                                        }}
-                                        aria-label={`Manage patches, services and scripts on ${d.name}`}
-                                        title="Patches, Services & Scripts (RMM)"
-                                        className="p-1.5 rounded-md k-btn-ghost"
-                                      >
-                                        <Wrench className="w-3.5 h-3.5" />
-                                      </button>
+                                      <>
+                                        <button
+                                          onClick={() => {
+                                            setRmmFocus((prev) => ({
+                                              deviceId: d.device_id,
+                                              nonce: prev.nonce + 1,
+                                            }));
+                                            setNav('rmm');
+                                          }}
+                                          aria-label={`Manage patches, services and scripts on ${d.name}`}
+                                          title="Patches, Services & Scripts (RMM)"
+                                          className="p-1.5 rounded-md k-btn-ghost"
+                                        >
+                                          <Wrench className="w-3.5 h-3.5" />
+                                        </button>
+                                        <button
+                                          onClick={() => void handleRebootDevice(d)}
+                                          aria-label={`Reboot ${d.name}`}
+                                          title="Force Reboot Computer"
+                                          className="p-1.5 rounded-md text-[var(--k-text-subtle)] hover:text-amber-400 hover:bg-amber-500/10"
+                                        >
+                                          <RotateCw className="w-3.5 h-3.5" />
+                                        </button>
+                                      </>
                                     )}
                                   </>
                                 ) : (
@@ -1556,17 +1577,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             : 'opacity-70'
                         }`}
                       >
-                        {/* Only render live preview if an actual JPEG frame exists — never an empty black void */}
-                        {d.telemetry?.preview_jpeg_b64 && (
-                          <div className="h-36 bg-[var(--k-bg)] border-b border-[var(--k-border)] overflow-hidden relative">
-                            <img
-                              src={`data:image/jpeg;base64,${d.telemetry.preview_jpeg_b64}`}
-                              alt={`${d.name} preview`}
-                              className="w-full h-full object-cover"
-                            />
-                          </div>
-                        )}
-
                         <div className="p-4 flex-1 flex flex-col gap-3">
                           {/* Machine Identity & Quiet Utility Icons */}
                           <div className="flex items-start justify-between gap-2">
