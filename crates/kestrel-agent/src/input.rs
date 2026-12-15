@@ -105,6 +105,7 @@ fn printable_single_char(key: &str) -> Option<char> {
 /// - Shortcuts (`ctrl`/`alt`/`meta`) and navigation/function/whitespace keys ALWAYS use physical VKs.
 /// - Printable punctuation/symbols (like `?`, `/`, `!`, `@`, `:`, `"`, etc.) and non-ASCII/unmapped
 ///   keys use Unicode injection so Shift state or keyboard-layout mismatches can never turn `?` into `/`.
+#[cfg(any(not(target_os = "macos"), test))]
 fn prefer_unicode_char_injection(
     code: &str,
     key: &str,
