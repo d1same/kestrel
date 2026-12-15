@@ -178,7 +178,7 @@ const MANAGED_BINS: &[&str] = &[
     "kestrel-quicksupport.exe",
     "Kestrel-Console-Setup.exe",
     "Kestrel-Console-macOS.dmg",
-    "kestrel-agent_0.3.4_amd64.deb",
+    "kestrel-agent_0.3.5_amd64.deb",
     "kestrel-android.apk",
     "kestrel-desktop.exe",
     "kestrel-desktop-macos",
@@ -1680,7 +1680,7 @@ async fn api_list_downloads(
             "agent-linux-deb",
             "Kestrel Host Agent — Linux Package (.deb)",
             "Debian / Ubuntu x64",
-            "kestrel-agent_0.3.4_amd64.deb",
+            "kestrel-agent_0.3.5_amd64.deb",
             "Installs kestrel-agent + systemd background auto-start service on Linux desktops or servers you want to reach anytime.",
         ),
         (
@@ -1894,7 +1894,7 @@ async fn api_download_helper(
         "Kestrel-HostAgent-Setup.exe",
         "Kestrel-Console-macOS.dmg",
         "Kestrel-macOS.dmg",
-        "kestrel-agent_0.3.4_amd64.deb",
+        "kestrel-agent_0.3.5_amd64.deb",
         "kestrel-desktop.exe",
         "kestrel-desktop-macos",
         "kestrel-desktop-linux",
@@ -2512,8 +2512,8 @@ fn render_macos_install_script(
             "  <key>CFBundleName</key><string>Kestrel Host Agent</string>\n",
             "  <key>CFBundleDisplayName</key><string>Kestrel Host Agent</string>\n",
             "  <key>CFBundleIdentifier</key><string>io.kestrel.agent</string>\n",
-            "  <key>CFBundleVersion</key><string>0.3.4</string>\n",
-            "  <key>CFBundleShortVersionString</key><string>0.3.4</string>\n",
+            "  <key>CFBundleVersion</key><string>0.3.5</string>\n",
+            "  <key>CFBundleShortVersionString</key><string>0.3.5</string>\n",
             "  <key>CFBundleExecutable</key><string>kestrel-agent</string>\n",
             "  <key>CFBundlePackageType</key><string>APPL</string>\n",
             "  <key>LSUIElement</key><true/>\n",
@@ -2527,14 +2527,22 @@ fn render_macos_install_script(
             "    sudo install -o root -g wheel -m 600 \"$OLD_ID\" \"$SYS_DATA/agent-identity.json\"\n",
             "  fi\n",
             "done\n",
-            "# Lock .app and system data strictly to root:wheel so LoginWindow (root) and Aqua LaunchAgents cannot be hijacked by unprivileged users\n",
-            "sudo chown -R root:wheel \"$APP_DIR\" \"$SYS_DATA\"\n",
+            "# Lock .app strictly to root:wheel so the LoginWindow (root) LaunchAgent can never run a user-replaceable binary\n",
+            "sudo chown -R root:wheel \"$APP_DIR\"\n",
             "sudo chmod -R go-w \"$APP_DIR\"\n",
-            "sudo chmod 700 \"$SYS_DATA\"\n",
-            "[ -f \"$SYS_DATA/agent-identity.json\" ] && sudo chmod 600 \"$SYS_DATA/agent-identity.json\" || true\n",
             "sudo xattr -dr com.apple.quarantine \"$APP_DIR\" 2>/dev/null || true\n",
-            "# Write server URL and fleet enroll token into root-only 0600 agent-config.json (never in world-readable plist ProgramArguments!)\n",
-            "sudo sh -c 'umask 077; printf '\''{{\"server\":\"%s\",\"token\":\"%s\",\"name\":\"\"}}\\n'\'' \"$1\" \"$2\" > \"$3/agent-config.json\" && chown root:wheel \"$3/agent-config.json\" && chmod 600 \"$3/agent-config.json\"' _ '{}' '{}' \"$SYS_DATA\"\n",
+            "# System data dir is root-owned and not writable by any non-root user\n",
+            "sudo chown root:wheel \"$SYS_DATA\"\n",
+            "sudo chmod 755 \"$SYS_DATA\"\n",
+            "# Write server URL and fleet enroll token into root-owned 0600 agent-config.json (never in world-readable plist ProgramArguments!)\n",
+            "sudo sh -c 'umask 077; printf '\\''{{\"server\":\"%s\",\"token\":\"%s\",\"name\":\"\"}}\\n'\\'' \"$1\" \"$2\" > \"$3/agent-config.json\" && chown root:wheel \"$3/agent-config.json\" && chmod 600 \"$3/agent-config.json\"' _ '{}' '{}' \"$SYS_DATA\"\n",
+            "# Pre-create the host identity as root so LoginWindow (root) and the user session share ONE device\n",
+            "sudo \"$BIN\" --init-identity --identity \"$SYS_DATA/agent-identity.json\"\n",
+            "sudo chown root:wheel \"$SYS_DATA/agent-identity.json\" \"$SYS_DATA/agent-config.json\"\n",
+            "sudo chmod 600 \"$SYS_DATA/agent-identity.json\" \"$SYS_DATA/agent-config.json\"\n",
+            "# Grant ONLY the installing user read access (macOS ACL) so the logged-in Aqua agent can load identity & config\n",
+            "sudo chmod -N \"$SYS_DATA/agent-identity.json\" \"$SYS_DATA/agent-config.json\" 2>/dev/null || true\n",
+            "sudo chmod +a \"user:$CUR_USER allow read,readattr,readextattr,readsecurity\" \"$SYS_DATA/agent-identity.json\" \"$SYS_DATA/agent-config.json\"\n",
             "# Provision a persistent root-only local code-signing identity so macOS TCC permissions survive future updates without exposing the private key to non-root processes\n",
             "CERT_CREATED=0\n",
             "HAS_SIGN_CERT=0\n",
@@ -2562,15 +2570,12 @@ fn render_macos_install_script(
             "keyUsage = critical,digitalSignature\n",
             "extendedKeyUsage = critical,codeSigning\n",
             "EOF\n",
-            "  if sudo sh -c 'umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -keyout \"$1/k.key\" -out \"$1/k.crt\" -config \"$1/cert.cnf\" 2>/dev/null && (openssl pkcs12 -export -legacy -in \"$1/k.crt\" -inkey \"$1/k.key\" -out \"$1/k.p12\" -passout \"env:KC_PASS\" 2>/dev/null || openssl pkcs12 -export -in \"$1/k.crt\" -inkey \"$1/k.key\" -out \"$1/k.p12\" -passout \"env:KC_PASS\" 2>/dev/null)' _ \"$TMP_SIGN\" <<<\"\" && \\\n",
-            "     sudo rm -f \"$SIGN_KC\" \"$SIGN_PASS\" && \\\n",
-            "     sudo security delete-certificate -c \"$CERT_CN\" /Library/Keychains/System.keychain 2>/dev/null || true; then\n",
-            "    if sudo KC_PASS=\"$KC_PASS\" sh -c 'umask 077; security create-keychain -p \"$KC_PASS\" \"$1\" && security set-keychain-settings \"$1\" && security unlock-keychain -p \"$KC_PASS\" \"$1\" && security import \"$2/k.p12\" -k \"$1\" -f pkcs12 -P \"$KC_PASS\" -T /usr/bin/codesign >/dev/null && security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain \"$2/k.crt\" && printf \"%s\" \"$KC_PASS\" > \"$3\" && chown root:wheel \"$1\" \"$3\" && chmod 600 \"$1\" \"$3\"' _ \"$SIGN_KC\" \"$TMP_SIGN\" \"$SIGN_PASS\"; then\n",
-            "      sudo KC_PASS=\"$KC_PASS\" sh -c 'security set-key-partition-list -S apple-tool:,apple: -s -k \"$KC_PASS\" \"$1\" >/dev/null 2>&1 || true' _ \"$SIGN_KC\"\n",
-            "      HAS_SIGN_CERT=1\n",
-            "      CERT_CREATED=1\n",
-            "    fi\n",
+            "  # Keychain passphrase reaches the root shell via stdin only (never sudo argv or environment)\n",
+            "  if printf '%s' \"$KC_PASS\" | sudo sh -c 'set -e; KC_PASS=\"$(cat)\"; export KC_PASS; umask 077; T=\"$1\"; K=\"$2\"; P=\"$3\"; openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -keyout \"$T/k.key\" -out \"$T/k.crt\" -config \"$T/cert.cnf\" 2>/dev/null; openssl pkcs12 -export -legacy -in \"$T/k.crt\" -inkey \"$T/k.key\" -out \"$T/k.p12\" -passout env:KC_PASS 2>/dev/null || openssl pkcs12 -export -in \"$T/k.crt\" -inkey \"$T/k.key\" -out \"$T/k.p12\" -passout env:KC_PASS; rm -f \"$K\" \"$P\"; security delete-certificate -c \"Kestrel Local Signing\" /Library/Keychains/System.keychain 2>/dev/null || true; security create-keychain -p \"$KC_PASS\" \"$K\"; security set-keychain-settings \"$K\"; security unlock-keychain -p \"$KC_PASS\" \"$K\"; security import \"$T/k.p12\" -k \"$K\" -f pkcs12 -P \"$KC_PASS\" -T /usr/bin/codesign >/dev/null; security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain \"$T/k.crt\"; security set-key-partition-list -S apple-tool:,apple: -s -k \"$KC_PASS\" \"$K\" >/dev/null 2>&1 || true; printf \"%s\" \"$KC_PASS\" > \"$P\"; chown root:wheel \"$K\" \"$P\"; chmod 600 \"$K\" \"$P\"' _ \"$TMP_SIGN\" \"$SIGN_KC\" \"$SIGN_PASS\"; then\n",
+            "    HAS_SIGN_CERT=1\n",
+            "    CERT_CREATED=1\n",
             "  fi\n",
+            "  KC_PASS=\"\"\n",
             "  sudo rm -rf \"$TMP_SIGN\"\n",
             "fi\n",
             "SIGNED_OK=0\n",
@@ -2882,8 +2887,12 @@ mod tests {
         assert!(script.contains("AssociatedBundleIdentifiers"));
         assert!(script.contains("signing.keychain-db"));
         assert!(script.contains("open -W -n \"$APP_DIR\" --args --check-permissions"));
-        assert!(script.contains("sudo chown -R root:wheel \"$APP_DIR\" \"$SYS_DATA\""));
-        assert!(script.contains("sudo chmod 700 \"$SYS_DATA\""));
+        assert!(script.contains("sudo chown -R root:wheel \"$APP_DIR\""));
+        assert!(script.contains("sudo chown root:wheel \"$SYS_DATA\""));
+        assert!(script.contains("--init-identity --identity \"$SYS_DATA/agent-identity.json\""));
+        assert!(script.contains("chmod +a \"user:$CUR_USER allow read"));
+        assert!(script.contains("printf '%s' \"$KC_PASS\" | sudo sh -c"));
+        assert!(!script.contains("sudo KC_PASS="));
         assert!(!script.contains("chmod 775"));
         assert!(!script.contains("chmod 660"));
         assert!(!script.contains(" -A "));

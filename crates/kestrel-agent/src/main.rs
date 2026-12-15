@@ -77,6 +77,10 @@ struct Cli {
     /// Internal flag: active-console child process managed by the Windows boot service
     #[arg(long, hide = true)]
     service_child: bool,
+
+    /// Create the persistent host identity at `--identity <path>` (if missing) and exit (used by installers)
+    #[arg(long, hide = true)]
+    init_identity: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -186,6 +190,14 @@ fn main() -> anyhow::Result<()> {
     }
     if cli.uninstall_service {
         return win_service::uninstall_windows_service();
+    }
+    if cli.init_identity {
+        let Some(ref id_path) = cli.identity else {
+            anyhow::bail!("--init-identity requires --identity <path>");
+        };
+        let id = load_or_create_identity(Some(id_path), false)?;
+        println!("{}", id.device_id());
+        return Ok(());
     }
 
     if cli.check_permissions {

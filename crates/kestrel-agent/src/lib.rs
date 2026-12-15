@@ -196,27 +196,44 @@ pub fn harden_windows_service_path_acl(path: &std::path::Path, is_dir: bool) -> 
     if !lower.contains("\\programdata\\kestrel") {
         return true;
     }
+    let grant_sys = if is_dir { "*S-1-5-18:(OI)(CI)F" } else { "*S-1-5-18:F" };
+    let grant_adm = if is_dir { "*S-1-5-32-544:(OI)(CI)F" } else { "*S-1-5-32-544:F" };
+    run_windows_icacls(path, &[grant_sys, grant_adm])
+}
+
+/// Clipboard staging under `C:\ProgramData\Kestrel\clipboard-staging`: writable only by SYSTEM and
+/// Administrators, but readable by the INTERACTIVE logon user so Explorer can paste staged files.
+#[cfg(windows)]
+pub fn harden_windows_clipboard_staging_acl(path: &std::path::Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if !lower.contains("\\programdata\\kestrel") {
+        return true;
+    }
+    run_windows_icacls(
+        path,
+        &[
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-4:(OI)(CI)RX",
+        ],
+    )
+}
+
+#[cfg(windows)]
+fn run_windows_icacls(path: &std::path::Path, grants: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
     let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let icacls = std::path::PathBuf::from(sys_root)
         .join("System32")
         .join("icacls.exe");
-    use std::os::windows::process::CommandExt;
-    let grant_sys = if is_dir { "*S-1-5-18:(OI)(CI)F" } else { "*S-1-5-18:F" };
-    let grant_adm = if is_dir { "*S-1-5-32-544:(OI)(CI)F" } else { "*S-1-5-32-544:F" };
-    std::process::Command::new(icacls)
-        .creation_flags(0x0800_0000)
-        .args([
-            path.to_string_lossy().as_ref(),
-            "/inheritance:r",
-            "/grant:r",
-            grant_sys,
-            grant_adm,
-        ])
+    let mut cmd = std::process::Command::new(icacls);
+    cmd.creation_flags(0x0800_0000)
+        .arg(path.as_os_str())
+        .args(["/inheritance:r", "/grant:r"])
+        .args(grants)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .stderr(std::process::Stdio::null());
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 fn write_public_device_id_hint(identity_file: &std::path::Path, device_id: &str) {

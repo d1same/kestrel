@@ -162,13 +162,13 @@ fn is_ipc_from_launcher(req_uri: &str, launcher_active: bool) -> bool {
     if !launcher_active {
         return false;
     }
-    let u = req_uri.trim();
-    u.is_empty()
-        || u == "about:blank"
-        || u.starts_with("data:text/html")
-        || u.starts_with("http://wry.localhost")
-        || u.starts_with("https://wry.localhost")
-        || u.starts_with("wry://localhost")
+    // The built-in launcher is loaded via `with_html`/`load_html`, which each WebView engine reports
+    // differently (about:blank, data:, wry custom scheme, or http://localhost). Accept any local or
+    // non-network document, but NEVER a real remote http(s) origin.
+    match origin_parts(req_uri) {
+        None => true,
+        Some((_, host, _)) => host == "localhost" || host.ends_with(".localhost"),
+    }
 }
 
 /// Common multi-label public suffixes where matching only the final 2 labels would permit

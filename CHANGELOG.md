@@ -2,6 +2,14 @@
 
 All notable releases of **Kestrel Remote Desktop** are documented here.
 
+## [0.3.5] - 2026-12-15
+
+### Fixed — Install Regressions From v0.3.4 Hardening
+- **macOS Host Agent**: The logged-in user's agent can read its identity and config again. Installer pre-creates the identity as root (`--init-identity`), keeps files `root:wheel 0600`, and grants read access only to the installing user via a macOS ACL. Signing-keychain setup now passes its passphrase to root over stdin, so the persistent signing cert is created again and macOS permissions survive updates.
+- **Windows File Paste (Service Mode)**: Clipboard staging under `C:\ProgramData\Kestrel\clipboard-staging` is readable by the interactive user again, so copied remote files paste in Explorer. Only SYSTEM and Administrators can write to it.
+- **Desktop Console Launcher**: Entering a server URL works on every WebView engine. The launcher check accepts any local document but still rejects remote http(s) origins.
+- **Clear Update Messages**: When an update can't install because the app is root-owned, the message is now specific to macOS or Linux.
+
 ## [0.3.4] - 2026-12-15
 
 ### Fixed — Voice-to-Text (`Whisper`) Paste Key Ordering (`Ctrl+V` → `v`)

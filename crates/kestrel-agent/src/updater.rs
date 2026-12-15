@@ -225,8 +225,15 @@ fn friendly_update_reason(reason: &str) -> String {
     } else if lower.contains("access is denied")
         || lower.contains("permission denied")
         || lower.contains("os error 5")
+        || lower.contains("os error 13")
     {
-        "Install folder is read-only (e.g. Program Files). Re-run Kestrel-HostAgent-Setup.exe as Administrator to update.".into()
+        if cfg!(target_os = "macos") {
+            "App bundle is root-owned for security. Re-run the macOS install command from Kestrel -> Installers to update.".into()
+        } else if cfg!(target_os = "linux") {
+            "Agent binary is root-owned for security. Re-run the Linux install command from Kestrel -> Installers to update.".into()
+        } else {
+            "Install folder is read-only (e.g. Program Files). Re-run Kestrel-HostAgent-Setup.exe as Administrator to update.".into()
+        }
     } else if lower.contains("non-https") {
         "Server URL uses http:// — switch Settings to your https:// URL to allow verified updates.".into()
     } else if lower.contains("http 301") || lower.contains("http 302") || lower.contains("http 307") || lower.contains("http 401") || lower.contains("http 403") {
@@ -922,7 +929,13 @@ mod tests {
         assert!(relaunch.contains("Access is denied"));
 
         let readonly = friendly_update_reason("failed moving staged binary into place: Access is denied. (os error 5)");
-        assert!(readonly.contains("Program Files"));
+        if cfg!(target_os = "macos") {
+            assert!(readonly.contains("macOS install command"), "{}", readonly);
+        } else if cfg!(target_os = "linux") {
+            assert!(readonly.contains("Linux install command"), "{}", readonly);
+        } else {
+            assert!(readonly.contains("Program Files"), "{}", readonly);
+        }
     }
 
     #[test]

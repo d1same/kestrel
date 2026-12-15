@@ -161,7 +161,7 @@ pub fn clipboard_staging_dir(batch_id: &str) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let _ = crate::harden_windows_service_path_acl(&root, true);
+        let _ = crate::harden_windows_clipboard_staging_acl(&root);
     }
     #[cfg(unix)]
     {
