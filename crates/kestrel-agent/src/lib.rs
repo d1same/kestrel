@@ -67,11 +67,19 @@ pub struct AgentRuntimeStatus {
     pub chat_messages: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PairingState {
+    pub code: Option<String>,
+    pub expires_at: Instant,
+    pub attempts: u8,
+}
+
 #[derive(Clone)]
 pub struct AgentControl {
     pub capabilities: Arc<Mutex<Capabilities>>,
     pub status: Arc<Mutex<AgentRuntimeStatus>>,
     pub live_config: Arc<Mutex<AgentConfig>>,
+    pub pairing_state: Arc<Mutex<PairingState>>,
     pub paused: Arc<AtomicBool>,
     pub disconnect_tx: watch::Sender<bool>,
     pub reload_tx: watch::Sender<u64>,
@@ -182,16 +190,66 @@ pub fn current_os() -> DeviceOs {
     }
 }
 
+#[cfg(windows)]
+pub fn harden_windows_service_path_acl(path: &std::path::Path, is_dir: bool) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if !lower.contains("\\programdata\\kestrel") {
+        return true;
+    }
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let icacls = std::path::PathBuf::from(sys_root)
+        .join("System32")
+        .join("icacls.exe");
+    use std::os::windows::process::CommandExt;
+    let grant_sys = if is_dir { "*S-1-5-18:(OI)(CI)F" } else { "*S-1-5-18:F" };
+    let grant_adm = if is_dir { "*S-1-5-32-544:(OI)(CI)F" } else { "*S-1-5-32-544:F" };
+    std::process::Command::new(icacls)
+        .creation_flags(0x0800_0000)
+        .args([
+            path.to_string_lossy().as_ref(),
+            "/inheritance:r",
+            "/grant:r",
+            grant_sys,
+            grant_adm,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn write_public_device_id_hint(identity_file: &std::path::Path, device_id: &str) {
     let Some(parent) = identity_file.parent() else {
         return;
     };
     let hint_path = parent.join("device-id.txt");
-    let _ = std::fs::write(&hint_path, format!("{}\n", device_id));
+    // Never follow symlinks when writing or chmodding device-id.txt (defends against symlink
+    // redirection in shared/root-executed directories such as macOS LoginWindow).
+    if let Ok(sm) = std::fs::symlink_metadata(&hint_path) {
+        if sm.file_type().is_symlink() {
+            return;
+        }
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&hint_path, std::fs::Permissions::from_mode(0o644));
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&hint_path)
+        {
+            let _ = f.write_all(format!("{}\n", device_id).as_bytes());
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o644));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(&hint_path, format!("{}\n", device_id));
     }
 }
 
@@ -209,10 +267,36 @@ pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Resul
             dirs.join("identity.json")
         }
     };
+    if let Some(parent) = file_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        #[cfg(windows)]
+        {
+            let _ = harden_windows_service_path_acl(parent, true);
+        }
+    }
     if let Ok(raw) = std::fs::read_to_string(&file_path) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(sec) = v.get("secret_b64").and_then(|s| s.as_str()) {
                 if let Ok(id) = DeviceIdentity::from_secret_b64(sec) {
+                    // Always enforce strict permissions on pre-existing or installer-migrated identity files!
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Some(parent) = file_path.parent() {
+                            let _ = std::fs::set_permissions(
+                                parent,
+                                std::fs::Permissions::from_mode(0o700),
+                            );
+                        }
+                        let _ = std::fs::set_permissions(
+                            &file_path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                    #[cfg(windows)]
+                    {
+                        let _ = harden_windows_service_path_acl(&file_path, false);
+                    }
                     write_public_device_id_hint(&file_path, &id.device_id());
                     return Ok(id);
                 }
@@ -226,6 +310,10 @@ pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Resul
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(windows)]
+        {
+            let _ = harden_windows_service_path_acl(parent, true);
         }
     }
     let payload = serde_json::json!({
@@ -251,24 +339,7 @@ pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Resul
         std::fs::write(&file_path, json_bytes)?;
         #[cfg(windows)]
         {
-            // Restrict C:\ProgramData\Kestrel\agent-identity.json to SYSTEM + Administrators only
-            // so standard non-admin local users cannot read the Ed25519 private key.
-            let lower = file_path.to_string_lossy().to_ascii_lowercase();
-            if lower.contains("\\programdata\\kestrel\\") {
-                use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new("icacls")
-                    .creation_flags(0x0800_0000)
-                    .args([
-                        file_path.to_string_lossy().as_ref(),
-                        "/inheritance:r",
-                        "/grant:r",
-                        "*S-1-5-18:F",
-                        "*S-1-5-32-544:F",
-                    ])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
+            let _ = harden_windows_service_path_acl(&file_path, false);
         }
     }
     write_public_device_id_hint(&file_path, &id.device_id());
@@ -433,6 +504,11 @@ pub fn create_control(
             chat_messages: Vec::new(),
         })),
         live_config: Arc::new(Mutex::new(config.clone())),
+        pairing_state: Arc::new(Mutex::new(PairingState {
+            code: config.pairing_code.clone(),
+            expires_at: Instant::now() + Duration::from_secs(10 * 60),
+            attempts: 0,
+        })),
         paused: Arc::new(AtomicBool::new(false)),
         disconnect_tx,
         reload_tx,
@@ -474,7 +550,11 @@ pub async fn run_agent(
     if config.access_mode == AccessMode::QuickOneTime && config.pairing_code.is_none() {
         let code = generate_pairing_code();
         config.pairing_code = Some(code.clone());
-        control.status.lock().unwrap().pairing_code = Some(code);
+        control.status.lock().unwrap().pairing_code = Some(code.clone());
+        let mut ps = control.pairing_state.lock().unwrap();
+        ps.code = Some(code);
+        ps.expires_at = Instant::now() + Duration::from_secs(10 * 60);
+        ps.attempts = 0;
     }
     *control.live_config.lock().unwrap() = config.clone();
     let mut reload_rx = control.reload_tx.subscribe();
@@ -655,6 +735,22 @@ async fn run_connection_once(
     let sign_msg = format!("{}|{}", device_id, timestamp);
     let signature_b64 = identity.sign_b64(sign_msg.as_bytes());
     let caps = *control.capabilities.lock().unwrap();
+    // Never transmit the secret 6-digit Quick-Support pairing code in plaintext to the blind relay!
+    // Advertise the non-secret `"blind"` sentinel only while the agent-lifetime pairing code is
+    // still active (unconsumed, unlocked, and unexpired).
+    let hello_pairing = if config.access_mode == AccessMode::QuickOneTime {
+        let mut ps = control.pairing_state.lock().unwrap();
+        if Instant::now() > ps.expires_at || ps.attempts >= 5 {
+            ps.code = None;
+        }
+        if ps.code.is_some() {
+            Some("blind".to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::AgentHello {
         protocol_version: PROTOCOL_VERSION,
@@ -666,7 +762,7 @@ async fn run_connection_once(
         public_key_b64: identity.public_key_b64(),
         access_mode: config.access_mode,
         enroll_token: config.enroll_token.clone(),
-        pairing_code: config.pairing_code.clone(),
+        pairing_code: hello_pairing,
         capabilities: caps,
         timestamp,
         signature_b64,
@@ -682,10 +778,6 @@ async fn run_connection_once(
     let mut sessions: HashMap<String, PeerSession> = HashMap::new();
     let input_ctrl = input::InputController::new();
     let rmm_sem = Arc::new(tokio::sync::Semaphore::new(4));
-
-    let mut local_pairing_code = config.pairing_code.clone();
-    let local_pairing_expires_at = Instant::now() + Duration::from_secs(10 * 60);
-    let mut local_pairing_attempts: u8 = 0;
 
     let mut should_exit = false;
 
@@ -899,26 +991,39 @@ async fn run_connection_once(
                         pairing_code: req_pairing_code,
                         ..
                     } => {
-                        // Local host-side enforcement of Quick-Support 6-digit pairing code (defends against compromised relay!)
+                        // Agent-lifetime host-side enforcement of Quick-Support 6-digit pairing code:
+                        // survives WebSocket reconnects and verifies transcript-bound v2 BLAKE3 proofs
+                        // so a compromised blind relay cannot forge or MITM SessionRequest!
                         if config.access_mode == AccessMode::QuickOneTime {
-                            if Instant::now() > local_pairing_expires_at {
-                                local_pairing_code = None;
+                            let mut ps = control.pairing_state.lock().unwrap();
+                            if Instant::now() > ps.expires_at || ps.attempts >= 5 {
+                                ps.code = None;
                             }
-                            let Some(ref expected) = local_pairing_code else {
+                            let Some(expected) = ps.code.clone() else {
                                 let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::SessionReject {
                                     session_id,
                                     reason: "host pairing code expired or already used".into(),
                                 }));
                                 continue;
                             };
-                            let provided = req_pairing_code
-                                .as_deref()
-                                .unwrap_or("")
-                                .replace([' ', '-'], "");
-                            if !constant_time_str_eq(&provided, expected) {
-                                local_pairing_attempts = local_pairing_attempts.saturating_add(1);
-                                if local_pairing_attempts >= 5 {
-                                    local_pairing_code = None;
+                            let raw_provided = req_pairing_code.as_deref().unwrap_or("").trim();
+                            let expected_v2 = {
+                                let msg = format!(
+                                    "kestrel-pairing-v2:{}:{}:{}:{}",
+                                    session_id, device_id, client_eph_pub_b64, expected
+                                );
+                                format!("v2:{}", blake3::hash(msg.as_bytes()).to_hex())
+                            };
+                            let matched = if raw_provided.starts_with("v2:") {
+                                constant_time_str_eq(raw_provided, &expected_v2)
+                            } else {
+                                let clean = raw_provided.replace([' ', '-'], "");
+                                constant_time_str_eq(&clean, &expected)
+                            };
+                            if !matched {
+                                ps.attempts = ps.attempts.saturating_add(1);
+                                if ps.attempts >= 5 {
+                                    ps.code = None;
                                 }
                                 let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::SessionReject {
                                     session_id,
@@ -926,8 +1031,8 @@ async fn run_connection_once(
                                 }));
                                 continue;
                             }
-                            // Consume single-use pairing code locally
-                            local_pairing_code = None;
+                            // Consume single-use pairing code permanently across reconnects
+                            ps.code = None;
                         }
 
                         if sessions.contains_key(&session_id) {
@@ -1770,6 +1875,8 @@ fn handle_e2ee_payload(
                     Arc::clone(&sess.cipher),
                     out_tx.clone(),
                     arx,
+                    Arc::clone(&control.capabilities),
+                    Arc::clone(&sess.granted_caps),
                 );
                 *audio_slot = Some(atx);
             } else if (!audio_enabled || !caps.audio) && audio_slot.is_some() {
@@ -1869,15 +1976,31 @@ fn handle_e2ee_payload(
             let bulk = Arc::clone(pending_bulk);
             let sid = session_id.to_string();
             let stop_rx = sess.stop_tx.subscribe();
+            let live_caps_ref = Arc::clone(&control.capabilities);
+            let granted_caps_ref = Arc::clone(&sess.granted_caps);
             std::thread::spawn(move || {
                 let res = files::FileManager::stream_file_chunks(
                     transfer_id.clone(),
                     &path,
                     confined,
                     |chunk| {
+                        let allowed = granted_caps_ref
+                            .lock()
+                            .unwrap()
+                            .intersect(*live_caps_ref.lock().unwrap())
+                            .file_transfer;
+                        if !allowed {
+                            return false;
+                        }
                         // Pace bulk file chunks so downloads never head-of-line block live video or PTY shell!
                         while bulk.load(Ordering::Relaxed) >= 4 {
-                            if *stop_rx.borrow() {
+                            if *stop_rx.borrow()
+                                || !granted_caps_ref
+                                    .lock()
+                                    .unwrap()
+                                    .intersect(*live_caps_ref.lock().unwrap())
+                                    .file_transfer
+                            {
                                 return false;
                             }
                             std::thread::sleep(Duration::from_millis(4));
@@ -1904,6 +2027,17 @@ fn handle_e2ee_payload(
             filename,
             ..
         } if caps.file_transfer => {
+            // Clipboard staging uploads require BOTH clipboard AND file_transfer capabilities;
+            // prevents bypassing confined upload mode when host disabled Clipboard Sync!
+            if dest_dir.starts_with("__kestrel_clipboard__/") && !caps.clipboard {
+                let ack = E2eePayload::FileTransferAck {
+                    transfer_id,
+                    ok: false,
+                    message: "clipboard capability is disabled on this host".into(),
+                };
+                send_encrypted_payload(session_id, ChannelId::Files, &ack, &sess.cipher, out_tx);
+                return;
+            }
             let confined = !caps.shell;
             let ack = sess
                 .file_mgr
@@ -1944,8 +2078,18 @@ fn handle_e2ee_payload(
                 let sid = session_id.to_string();
                 let cipher = Arc::clone(&sess.cipher);
                 let out = out_tx.clone();
+                let live_caps_ref = Arc::clone(&control.capabilities);
+                let granted_caps_ref = Arc::clone(&sess.granted_caps);
                 tokio::spawn(async move {
                     while let Some(ev) = sh_rx.recv().await {
+                        let shell_allowed = granted_caps_ref
+                            .lock()
+                            .unwrap()
+                            .intersect(*live_caps_ref.lock().unwrap())
+                            .shell;
+                        if !shell_allowed {
+                            break;
+                        }
                         if !send_encrypted_payload(&sid, ChannelId::Shell, &ev, &cipher, &out) {
                             break;
                         }

@@ -97,9 +97,27 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(30));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_activity = std::time::Instant::now();
+    // Hard wall-clock deadline (10s) for unauthenticated sockets to complete AgentHello;
+    // Ping/Pong or malformed frames CANNOT extend this deadline.
+    let auth_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut unauth_permit = Some(match Arc::clone(&state.unauth_agent_sem).try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                message: "server busy: too many pending agent handshakes".into(),
+            }));
+            drop(tx);
+            let _ = writer.await;
+            return;
+        }
+    });
 
     loop {
         let maybe_frame = tokio::select! {
+            _ = tokio::time::sleep_until(auth_deadline), if registered_device_id.is_none() => {
+                warn!(conn_id, remote_ip = %remote_ip, "closing unauthenticated /ws/agent socket after 10s handshake timeout");
+                break;
+            }
             _ = keepalive.tick() => {
                 if last_activity.elapsed() > std::time::Duration::from_secs(90) {
                     tracing::warn!(
@@ -119,7 +137,10 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
         let Some(Ok(frame)) = maybe_frame else {
             break;
         };
-        last_activity = std::time::Instant::now();
+        // Only refresh idle timer once authenticated; pre-auth sockets are strictly bounded by auth_deadline.
+        if registered_device_id.is_some() {
+            last_activity = std::time::Instant::now();
+        }
         match frame {
             Message::Pong(_) | Message::Ping(_) => continue,
             // Zero-copy fast-path: relay opaque binary E2EE frames ONLY from authenticated, session-owning agents.
@@ -144,11 +165,18 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
             }
             Message::Close(_) => break,
             Message::Text(t) => {
+                if registered_device_id.is_none() && t.len() > 64 * 1024 {
+                    warn!(conn_id, bytes = t.len(), "closing unauthenticated /ws/agent socket exceeding 64 KiB pre-auth frame cap");
+                    break;
+                }
                 let text = t.to_string();
                 let Ok(msg) = serde_json::from_str::<SignalMessage>(&text) else {
                     let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
                         message: "malformed signal message".into(),
                     }));
+                    if registered_device_id.is_none() {
+                        break;
+                    }
                     continue;
                 };
 
@@ -284,13 +312,23 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             break;
                         }
 
-                        let clean_code = pairing_code.and_then(|c| {
-                            let d: String = c.chars().filter(|ch| ch.is_ascii_digit()).collect();
-                            if d.len() == 6 { Some(d) } else { None }
-                        });
-                        let pairing_expires_at = clean_code
-                            .as_ref()
-                            .map(|_| Utc::now() + Duration::minutes(10));
+                        let pairing_blind = matches!(
+                            pairing_code.as_deref(),
+                            Some("blind") | Some("host-verified")
+                        );
+                        let clean_code = if pairing_blind {
+                            None
+                        } else {
+                            pairing_code.and_then(|c| {
+                                let d: String = c.chars().filter(|ch| ch.is_ascii_digit()).collect();
+                                if d.len() == 6 { Some(d) } else { None }
+                            })
+                        };
+                        let pairing_expires_at = if pairing_blind || clean_code.is_some() {
+                            Some(Utc::now() + Duration::minutes(10))
+                        } else {
+                            None
+                        };
 
                         let clean_name = sanitize_str(name, 120);
                         let clean_os_ver = sanitize_str(os_version, 120);
@@ -307,6 +345,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             access_mode,
                             capabilities,
                             pairing_code: clean_code,
+                            pairing_blind,
                             pairing_attempts: 0,
                             pairing_expires_at,
                             telemetry: None,
@@ -318,6 +357,9 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         state.persist_connected_agent(&agent);
                         state.agents.insert(device_id.clone(), agent);
                         registered_device_id = Some(device_id.clone());
+                        // Release pre-auth concurrency slot now that AgentHello is authenticated.
+                        unauth_permit.take();
+                        last_activity = std::time::Instant::now();
 
                         let _ = state.db.append_audit(
                             &clean_name,
@@ -389,6 +431,12 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         });
 
                         if let Some(client_tx) = forward {
+                            if matches!(msg, SignalMessage::SessionAccept { .. }) {
+                                if let Some(mut ag) = state.agents.get_mut(my_dev_id) {
+                                    ag.pairing_blind = false;
+                                    ag.pairing_code = None;
+                                }
+                            }
                             let is_terminal = matches!(
                                 msg,
                                 SignalMessage::SessionReject { .. }
@@ -655,6 +703,7 @@ pub async fn handle_client_ws(
                             if agent.access_mode == AccessMode::QuickOneTime
                                 && require_6digit_qs
                                 && agent.pairing_code.is_none()
+                                && !agent.pairing_blind
                             {
                                 let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
                                     session_id,
@@ -663,7 +712,31 @@ pub async fn handle_client_ws(
                                 continue;
                             }
 
-                            if let Some(ref expected_code) = agent.pairing_code.clone() {
+                            if agent.pairing_blind {
+                                if agent
+                                    .pairing_expires_at
+                                    .map(|e| Utc::now() > e)
+                                    .unwrap_or(false)
+                                {
+                                    agent.pairing_blind = false;
+                                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                        session_id,
+                                        reason: "Quick Support 6-digit pairing code has expired".into(),
+                                    }));
+                                    continue;
+                                }
+                                if agent.pairing_attempts >= 5 {
+                                    agent.pairing_blind = false;
+                                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                        session_id,
+                                        reason: "too many invalid pairing attempts; code locked".into(),
+                                    }));
+                                    continue;
+                                }
+                                // Blind-relay verification: host agent validates the pairing proof
+                                // end-to-end; relay counts attempts (max 5) to bound forwarding.
+                                agent.pairing_attempts = agent.pairing_attempts.saturating_add(1);
+                            } else if let Some(ref expected_code) = agent.pairing_code.clone() {
                                 if agent
                                     .pairing_expires_at
                                     .map(|e| Utc::now() > e)

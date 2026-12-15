@@ -528,6 +528,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const clipboardSyncRef = useRef<boolean>(true);
   const lastSyncedClipboardRef = useRef<string>('');
   const pasteDispatchChainRef = useRef<Promise<void>>(Promise.resolve());
+  const pasteInFlightRef = useRef<number>(0);
   const clipboardFileUploadRef = useRef<Promise<void> | null>(null);
   const clipDownloadsRef = useRef<
     Map<
@@ -536,11 +537,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         batchId: string;
         expectedCount: number;
         totalBytes: number;
+        receivedBytes: number;
+        expectedTransfers: Map<string, string>;
         completedNames: string[];
         seenTransfers: Set<string>;
       }
     >
   >(new Map());
+  const initiatedDownloadsRef = useRef<Set<string>>(new Set());
+  const tileDeltaInFlightRef = useRef<number>(0);
   const speechRecRef = useRef<{ stop: () => void } | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
 
@@ -1179,10 +1184,24 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     frameH: number,
     bytes: Uint8Array<ArrayBuffer>
   ) => {
-    if (bytes.byteLength < 2) return;
+    const MAX_FRAME_DIM = 8192;
+    const MAX_TILE_RECTS = 64;
+    if (
+      bytes.byteLength < 2 ||
+      frameW <= 0 ||
+      frameH <= 0 ||
+      frameW > MAX_FRAME_DIM ||
+      frameH > MAX_FRAME_DIM
+    ) {
+      return;
+    }
+    // Bound queued tile deltas so an untrusted peer cannot accumulate unbounded paintChain promises
+    if (tileDeltaInFlightRef.current >= 3) {
+      return;
+    }
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const rectCount = view.getUint16(0, false);
-    if (rectCount === 0) return;
+    if (rectCount === 0 || rectCount > MAX_TILE_RECTS) return;
 
     const rects: Array<{ x: number; y: number; mime: string; slice: Uint8Array<ArrayBuffer> }> = [];
     let off = 2;
@@ -1192,7 +1211,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       const fmt = bytes[off + 8];
       const len = view.getUint32(off + 9, false);
       off += 13;
-      if (off + len > bytes.byteLength) break;
+      if (len === 0 || off + len > bytes.byteLength) break;
+      if (x >= frameW || y >= frameH) {
+        off += len;
+        continue;
+      }
       rects.push({
         x,
         y,
@@ -1213,31 +1236,41 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       paintChainRef.current = paintChainRef.current
         .then(async () => {
           const bmp = await basePromise;
-          if (frameEpochRef.current === baseEpoch) {
-            const canvas = canvasRef.current;
-            if (canvas) {
-              if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-                canvas.width = bmp.width;
-                canvas.height = bmp.height;
-                canvasCtxRef.current = null;
+          try {
+            if (
+              frameEpochRef.current === baseEpoch &&
+              bmp.width > 0 &&
+              bmp.height > 0 &&
+              bmp.width <= MAX_FRAME_DIM &&
+              bmp.height <= MAX_FRAME_DIM
+            ) {
+              const canvas = canvasRef.current;
+              if (canvas) {
+                if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+                  canvas.width = bmp.width;
+                  canvas.height = bmp.height;
+                  canvasCtxRef.current = null;
+                }
+                const ctx =
+                  canvasCtxRef.current ||
+                  (canvasCtxRef.current = canvas.getContext('2d', {
+                    alpha: false,
+                    desynchronized: true,
+                  }));
+                ctx?.drawImage(bmp, 0, 0);
               }
-              const ctx =
-                canvasCtxRef.current ||
-                (canvasCtxRef.current = canvas.getContext('2d', {
-                  alpha: false,
-                  desynchronized: true,
-                }));
-              ctx?.drawImage(bmp, 0, 0);
             }
+          } finally {
+            bmp.close();
           }
-          bmp.close();
         })
         .catch(() => {});
     }
 
-    // Decode all dirty rects in parallel, then paint onto the canvas in strict arrival order
+    // Decode all dirty rects with allSettled so every resolved ImageBitmap is ALWAYS closed even if one tile fails!
     const deltaEpoch = frameEpochRef.current;
-    const decodedPromise = Promise.all(
+    tileDeltaInFlightRef.current += 1;
+    const decodedPromise = Promise.allSettled(
       rects.map(async (r) => ({
         x: r.x,
         y: r.y,
@@ -1247,34 +1280,45 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
     paintChainRef.current = paintChainRef.current
       .then(async () => {
-        const items = await decodedPromise;
-        // Skip painting stale tiles if a newer full keyframe superseded this epoch
-        if (frameEpochRef.current === deltaEpoch) {
-          const canvas = canvasRef.current;
-          if (canvas) {
-            if (canvas.width !== frameW || canvas.height !== frameH) {
-              canvas.width = frameW;
-              canvas.height = frameH;
-              canvasCtxRef.current = null;
-            }
-            const ctx =
-              canvasCtxRef.current ||
-              (canvasCtxRef.current = canvas.getContext('2d', {
-                alpha: false,
-                desynchronized: true,
-              }));
-            if (ctx) {
-              for (const item of items) {
-                ctx.drawImage(item.bmp, item.x, item.y);
+        const settled = await decodedPromise;
+        const okItems: Array<{ x: number; y: number; bmp: ImageBitmap }> = [];
+        for (const s of settled) {
+          if (s.status === 'fulfilled') okItems.push(s.value);
+        }
+        try {
+          if (frameEpochRef.current === deltaEpoch && okItems.length === rects.length) {
+            const canvas = canvasRef.current;
+            if (canvas) {
+              if (canvas.width !== frameW || canvas.height !== frameH) {
+                canvas.width = frameW;
+                canvas.height = frameH;
+                canvasCtxRef.current = null;
+              }
+              const ctx =
+                canvasCtxRef.current ||
+                (canvasCtxRef.current = canvas.getContext('2d', {
+                  alpha: false,
+                  desynchronized: true,
+                }));
+              if (ctx) {
+                for (const item of okItems) {
+                  if (item.bmp.width <= MAX_FRAME_DIM && item.bmp.height <= MAX_FRAME_DIM) {
+                    ctx.drawImage(item.bmp, item.x, item.y);
+                  }
+                }
               }
             }
           }
-        }
-        for (const item of items) {
-          item.bmp.close();
+        } finally {
+          for (const item of okItems) {
+            item.bmp.close();
+          }
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        tileDeltaInFlightRef.current = Math.max(0, tileDeltaInFlightRef.current - 1);
+      });
   };
 
   const drainImageDecoder = () => {
@@ -1388,18 +1432,31 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         break;
       }
       case 'file_chunk': {
+        if (!grantedCaps.file_transfer) break;
+        const MAX_CLIP_BATCH_BYTES = 100 * 1024 * 1024;
+        const MAX_MANUAL_DOWNLOAD_BYTES = 256 * 1024 * 1024;
         if (payload.transfer_id.startsWith('cbdl_')) {
           const rest = payload.transfer_id.slice('cbdl_'.length);
           const sep = rest.lastIndexOf('_');
           const batchId = sep > 0 ? rest.slice(0, sep) : rest;
           const batch = clipDownloadsRef.current.get(batchId);
-          if (batch) {
+          // Only accept chunks for transfer_ids we explicitly requested for this batch and matching offered filename
+          const expectedName = batch?.expectedTransfers.get(payload.transfer_id);
+          if (batch && expectedName) {
+            const b64 = payload.data_b64 || '';
+            const approxBytes = Math.ceil((b64.length * 3) / 4);
+            batch.receivedBytes += approxBytes;
+            if (batch.receivedBytes > MAX_CLIP_BATCH_BYTES) {
+              clipDownloadsRef.current.delete(batchId);
+              break;
+            }
             const isFirst = !batch.seenTransfers.has(payload.transfer_id);
             if (isFirst) batch.seenTransfers.add(payload.transfer_id);
-            stageNativeClipboardChunk(batchId, payload.filename, isFirst, payload.data_b64 || '');
+            stageNativeClipboardChunk(batchId, expectedName, isFirst, b64);
             if (payload.is_last) {
-              if (!batch.completedNames.includes(payload.filename)) {
-                batch.completedNames.push(payload.filename);
+              batch.expectedTransfers.delete(payload.transfer_id);
+              if (!batch.completedNames.includes(expectedName)) {
+                batch.completedNames.push(expectedName);
               }
               if (batch.completedNames.length >= batch.expectedCount) {
                 commitNativeClipboardFiles(batchId, batch.completedNames);
@@ -1414,6 +1471,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           }
           break;
         }
+        // Reject unsolicited remote-host file downloads (prevents drive-by a.click() drops and RAM exhaustion!)
+        if (!initiatedDownloadsRef.current.has(payload.transfer_id)) {
+          break;
+        }
         const map = downloadsRef.current;
         let rec = map.get(payload.transfer_id);
         if (!rec) {
@@ -1421,8 +1482,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           map.set(payload.transfer_id, rec);
         }
         const chunkBytes = payload.data_b64 ? fromBase64(payload.data_b64) : new Uint8Array(0);
+        const currentBytes = rec.chunks.reduce((acc, c) => acc + c.length, 0);
+        if (currentBytes + chunkBytes.length > MAX_MANUAL_DOWNLOAD_BYTES) {
+          map.delete(payload.transfer_id);
+          initiatedDownloadsRef.current.delete(payload.transfer_id);
+          setFileStatus(`Download aborted: ${rec.filename} exceeded 256 MiB safety cap`);
+          break;
+        }
         rec.chunks.push(chunkBytes);
-        setFileStatus(`Downloading ${payload.filename}...`);
+        setFileStatus(`Downloading ${rec.filename}...`);
         if (payload.is_last) {
           const totalLen = rec.chunks.reduce((acc, c) => acc + c.length, 0);
           const merged = new Uint8Array(totalLen);
@@ -1431,10 +1499,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             merged.set(c, off);
             off += c.length;
           }
-          const verified = !payload.blake3_hex || blake3Hex(merged) === payload.blake3_hex;
+          // Require a valid BLAKE3 digest on completed downloads (reject omitted/null hashes)
+          const verified = Boolean(payload.blake3_hex) && blake3Hex(merged) === payload.blake3_hex;
           map.delete(payload.transfer_id);
+          initiatedDownloadsRef.current.delete(payload.transfer_id);
           if (!verified) {
-            setFileStatus(`Integrity error (BLAKE3 mismatch) on ${payload.filename}`);
+            setFileStatus(`Integrity error (BLAKE3 mismatch) on ${rec.filename}`);
             return;
           }
           const url = URL.createObjectURL(new Blob([merged]));
@@ -1509,16 +1579,38 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         break;
       }
       case 'clipboard_files_offer': {
-        if (clipboardSyncRef.current && grantedCaps.file_transfer && payload.files?.length) {
+        if (
+          clipboardSyncRef.current &&
+          grantedCaps.clipboard &&
+          grantedCaps.file_transfer &&
+          payload.files?.length &&
+          payload.files.length <= 25
+        ) {
           const sig = clipboardSignature({ kind: 'files', files: payload.files });
           if (sig !== lastSyncedClipboardRef.current) {
-            lastSyncedClipboardRef.current = sig;
             const totalBytes = payload.files.reduce((sum, f) => sum + (f.size || 0), 0);
-            if (hasNativeDesktopClipboard() && sessionRef.current) {
+            if (totalBytes <= 0 || totalBytes > 100 * 1024 * 1024) {
+              break;
+            }
+            lastSyncedClipboardRef.current = sig;
+            if (
+              hasNativeDesktopClipboard() &&
+              sessionRef.current &&
+              device.access_mode === 'permanent'
+            ) {
+              if (clipDownloadsRef.current.size >= 4) {
+                clipDownloadsRef.current.clear();
+              }
+              const expectedTransfers = new Map<string, string>();
+              payload.files.forEach((f, idx) => {
+                expectedTransfers.set(`cbdl_${payload.batch_id}_${idx}`, f.name);
+              });
               clipDownloadsRef.current.set(payload.batch_id, {
                 batchId: payload.batch_id,
                 expectedCount: payload.files.length,
                 totalBytes,
+                receivedBytes: 0,
+                expectedTransfers,
                 completedNames: [],
                 seenTransfers: new Set(),
               });
@@ -1536,7 +1628,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               });
             } else {
               flashFeedback(
-                `Remote copied ${payload.files.length} file(s) — use Desktop Console for Ctrl+V or open Files tab`
+                `Remote copied ${payload.files.length} file(s) — open Files tab to download`
               );
             }
           }
@@ -1789,38 +1881,44 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       shift: e.shiftKey,
       meta: e.metaKey,
     };
-    // Before sending Ctrl+V / Cmd+V to the remote PC, sync any updated local text OR image
-    // clipboard FIRST and sequence keydown/keyup cleanly so paste works on the very first press!
-    if (
-      (e.ctrlKey || e.metaKey) &&
-      e.key.toLowerCase() === 'v' &&
-      clipboardSyncRef.current &&
-      grantedCaps.clipboard
-    ) {
-      if (pressed) {
-        pasteDispatchChainRef.current = pasteDispatchChainRef.current
-          .then(async () => {
-            const pushed = await syncLocalClipboardToRemote(false);
-            if (clipboardFileUploadRef.current) {
-              // Wait cleanly for copied local file(s) to finish staging onto remote OS clipboard before Ctrl+V!
-              await Promise.race([
-                clipboardFileUploadRef.current,
-                new Promise((r) => window.setTimeout(r, 8000)),
-              ]);
-            }
-            if (pushed) {
-              await new Promise((r) => window.setTimeout(r, 45));
-            }
-            sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
-          })
-          .catch(() => {
-            sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
-          });
-      } else {
-        pasteDispatchChainRef.current = pasteDispatchChainRef.current.finally(() => {
+    // Before sending Ctrl+V / Cmd+V / Shift+Insert to the remote PC, sync any updated local text OR
+    // image clipboard FIRST and serialize ALL subsequent key events (including KeyV up, Control/Meta
+    // up, and trailing Enter) behind the paste chain so rapid synthetic dictation tools (e.g. Whisper)
+    // never let Ctrl UP overtake the delayed V DOWN and type a bare 'v'!
+    const isPasteShortcut =
+      ((e.ctrlKey || e.metaKey) && (e.code === 'KeyV' || e.key.toLowerCase() === 'v')) ||
+      (e.shiftKey && e.code === 'Insert');
+    if (pressed && isPasteShortcut && clipboardSyncRef.current && grantedCaps.clipboard) {
+      pasteInFlightRef.current += 1;
+      pasteDispatchChainRef.current = pasteDispatchChainRef.current
+        .then(async () => {
+          const pushed = await syncLocalClipboardToRemote(false);
+          if (clipboardFileUploadRef.current) {
+            // Wait cleanly for copied local file(s) to finish staging onto remote OS clipboard before Ctrl+V!
+            await Promise.race([
+              clipboardFileUploadRef.current,
+              new Promise((r) => window.setTimeout(r, 8000)),
+            ]);
+          }
+          if (pushed) {
+            await new Promise((r) => window.setTimeout(r, 45));
+          }
           sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
+        })
+        .catch(() => {
+          sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
+        })
+        .finally(() => {
+          pasteInFlightRef.current = Math.max(0, pasteInFlightRef.current - 1);
         });
-      }
+      return;
+    }
+    if (pasteInFlightRef.current > 0) {
+      pasteInFlightRef.current += 1;
+      pasteDispatchChainRef.current = pasteDispatchChainRef.current.finally(() => {
+        sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
+        pasteInFlightRef.current = Math.max(0, pasteInFlightRef.current - 1);
+      });
       return;
     }
     sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
@@ -4124,13 +4222,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                         </button>
                         {!f.is_dir && (
                           <button
-                            onClick={() =>
+                            onClick={() => {
+                              const transferId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                              initiatedDownloadsRef.current.add(transferId);
                               sessionRef.current?.sendPayload(ChannelId.Files, {
                                 kind: 'file_download_req',
-                                transfer_id: `dl_${Date.now()}`,
+                                transfer_id: transferId,
                                 path: f.path,
-                              })
-                            }
+                              });
+                            }}
                             className="p-1 rounded text-cyan-400 hover:bg-cyan-500/15 shrink-0"
                             title="Download Encrypted"
                           >

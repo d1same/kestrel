@@ -1,5 +1,5 @@
 use kestrel_crypto::SessionCipher;
-use kestrel_proto::ChannelId;
+use kestrel_proto::{Capabilities, ChannelId};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,8 @@ fn find_macos_loopback_audio_index() -> Option<String> {
     // Never blindly open `:0` on macOS — index 0 is normally the physical microphone,
     // which triggers macOS's orange mic indicator and meeting recorders (e.g. Granola).
     // Only capture system playback when a real loopback device (BlackHole / Soundflower / Loopback) exists.
-    let out = Command::new("ffmpeg")
+    let ffmpeg_bin = crate::video_hw::resolve_trusted_ffmpeg()?;
+    let out = Command::new(&ffmpeg_bin)
         .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -59,6 +60,8 @@ pub fn spawn_audio_streamer(
     cipher: Arc<Mutex<SessionCipher>>,
     out_tx: mpsc::UnboundedSender<AgentOutbound>,
     stop_rx: watch::Receiver<bool>,
+    live_caps: Arc<Mutex<Capabilities>>,
+    granted_caps: Arc<Mutex<Capabilities>>,
 ) {
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
@@ -67,7 +70,11 @@ pub fn spawn_audio_streamer(
             return;
         };
 
-        let mut cmd = Command::new("ffmpeg");
+        let Some(ffmpeg_bin) = crate::video_hw::resolve_trusted_ffmpeg() else {
+            debug!("audio loopback unavailable (trusted ffmpeg not found)");
+            return;
+        };
+        let mut cmd = Command::new(&ffmpeg_bin);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -96,7 +103,7 @@ pub fn spawn_audio_streamer(
         .stderr(Stdio::null());
 
         let Ok(mut child) = cmd.spawn() else {
-            debug!("audio loopback unavailable (ffmpeg not installed)");
+            debug!("audio loopback unavailable (ffmpeg failed to spawn)");
             return;
         };
         let Some(mut stdout) = child.stdout.take() else {
@@ -113,7 +120,23 @@ pub fn spawn_audio_streamer(
         }
 
         while !*stop_rx.borrow() {
+            if !granted_caps
+                .lock()
+                .unwrap()
+                .intersect(*live_caps.lock().unwrap())
+                .audio
+            {
+                break;
+            }
             if stdout.read_exact(&mut pcm_buf).is_err() {
+                break;
+            }
+            if !granted_caps
+                .lock()
+                .unwrap()
+                .intersect(*live_caps.lock().unwrap())
+                .audio
+            {
                 break;
             }
             // Binary audio payload header: [sample_rate_u32_be (4)][channels_u8 (1)][format_u8=0 s16le (1)] + PCM bytes

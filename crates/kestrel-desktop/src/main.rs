@@ -116,35 +116,28 @@ fn webview_data_dir() -> PathBuf {
 }
 
 fn origin_parts(url: &str) -> Option<(String, String, u16)> {
-    let (scheme, rest) = url
-        .strip_prefix("https://")
-        .map(|r| ("https", r))
-        .or_else(|| url.strip_prefix("http://").map(|r| ("http", r)))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() {
+    // Use WHATWG-compliant URL parser and reject backslashes/userinfo in the authority so
+    // backslash authority differentials (`https://evil.org\@rm.example.com` or `\@`) are always blocked.
+    let trimmed = url.trim();
+    if let Some((_, rest)) = trimmed.split_once("://") {
+        let raw_auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if raw_auth.contains('\\') || raw_auth.contains('@') {
+            return None;
+        }
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
         return None;
     }
-    // Strip optional userinfo if ever present
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    let (host, port) = if let Some(stripped) = host_port.strip_prefix('[') {
-        // IPv6 literal [::1]:8443
-        let end = stripped.find(']')?;
-        let h = &host_port[..=end + 1];
-        let p = host_port[end + 2..]
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(default_port);
-        (h.to_ascii_lowercase(), p)
-    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
-        let p = p_str.parse::<u16>().ok()?;
-        (h.to_ascii_lowercase(), p)
-    } else {
-        (host_port.to_ascii_lowercase(), default_port)
-    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
     if host.is_empty() {
         return None;
     }
+    let port = parsed.port_or_known_default()?;
     Some((scheme.to_string(), host, port))
 }
 
@@ -156,6 +149,26 @@ fn origin_key(url: &str) -> Option<String> {
     } else {
         Some(format!("{}://{}:{}", scheme, host, port))
     }
+}
+
+fn is_ipc_from_pinned_origin(req_uri: &str, allowed_origin: Option<&str>) -> bool {
+    match (origin_key(req_uri), allowed_origin.and_then(origin_key)) {
+        (Some(caller), Some(pinned)) => caller == pinned,
+        _ => false,
+    }
+}
+
+fn is_ipc_from_launcher(req_uri: &str, launcher_active: bool) -> bool {
+    if !launcher_active {
+        return false;
+    }
+    let u = req_uri.trim();
+    u.is_empty()
+        || u == "about:blank"
+        || u.starts_with("data:text/html")
+        || u.starts_with("http://wry.localhost")
+        || u.starts_with("https://wry.localhost")
+        || u.starts_with("wry://localhost")
 }
 
 /// Common multi-label public suffixes where matching only the final 2 labels would permit
@@ -182,6 +195,9 @@ const MULTI_LABEL_PUBLIC_SUFFIXES: &[(&str, &str)] = &[
     ("co", "za"),
     ("com", "tr"),
     ("ts", "net"),
+    ("tailscale", "net"),
+    ("trycloudflare", "com"),
+    ("cfargotunnel", "com"),
     ("duckdns", "org"),
     ("github", "io"),
     ("gitlab", "io"),
@@ -194,6 +210,23 @@ const MULTI_LABEL_PUBLIC_SUFFIXES: &[(&str, &str)] = &[
     ("railway", "app"),
     ("onrender", "com"),
     ("herokuapp", "com"),
+    ("azurewebsites", "net"),
+    ("azurecontainerapps", "io"),
+    ("cloudfront", "net"),
+    ("amazonaws", "com"),
+    ("appspot", "com"),
+    ("firebaseapp", "com"),
+    ("web", "app"),
+    ("run", "app"),
+    ("koyeb", "app"),
+    ("zeabur", "app"),
+    ("ngrok-free", "app"),
+    ("ngrok", "io"),
+    ("replit", "dev"),
+    ("repl", "co"),
+    ("glitch", "me"),
+    ("hf", "space"),
+    ("pythonanywhere", "com"),
     ("nip", "io"),
     ("sslip", "io"),
     ("ddns", "net"),
@@ -203,10 +236,27 @@ const MULTI_LABEL_PUBLIC_SUFFIXES: &[(&str, &str)] = &[
     ("myfritz", "net"),
 ];
 
+/// 3-label shared hosting/cloud public suffixes where even 3 labels are shared across tenants
+/// (e.g. `tenant-a.up.railway.app` vs `tenant-b.up.railway.app`).
+const THREE_LABEL_PUBLIC_SUFFIXES: &[(&str, &str, &str)] = &[
+    ("up", "railway", "app"),
+    ("s3", "amazonaws", "com"),
+    ("compute", "amazonaws", "com"),
+    ("elb", "amazonaws", "com"),
+    ("execute-api", "amazonaws", "com"),
+    ("a", "run", "app"),
+    ("storage", "googleapis", "com"),
+];
+
 /// Checks if two DNS hostnames share the same registrable parent domain (e.g. `rm.example.com`
 /// and `auth.example.com` for Pangolin/SSO redirects). Returns false for raw IPs, single-label hosts,
-/// or unrelated tenants on shared multi-label public suffixes.
+/// or unrelated tenants on shared 2-label/3-label public suffixes.
 fn same_parent_domain(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a = a.trim_end_matches('.');
+    let b = b.trim_end_matches('.');
     if a == b {
         return true;
     }
@@ -217,6 +267,26 @@ fn same_parent_domain(a: &str, b: &str) -> bool {
     let b_parts: Vec<&str> = b.split('.').collect();
     if a_parts.len() < 2 || b_parts.len() < 2 {
         return false;
+    }
+    if a_parts.len() >= 3 && b_parts.len() >= 3 {
+        let tail3_a = (
+            a_parts[a_parts.len() - 3],
+            a_parts[a_parts.len() - 2],
+            a_parts[a_parts.len() - 1],
+        );
+        let tail3_b = (
+            b_parts[b_parts.len() - 3],
+            b_parts[b_parts.len() - 2],
+            b_parts[b_parts.len() - 1],
+        );
+        if THREE_LABEL_PUBLIC_SUFFIXES.contains(&tail3_a)
+            || THREE_LABEL_PUBLIC_SUFFIXES.contains(&tail3_b)
+        {
+            if tail3_a != tail3_b || a_parts.len() < 4 || b_parts.len() < 4 {
+                return false;
+            }
+            return a_parts[a_parts.len() - 4] == b_parts[b_parts.len() - 4];
+        }
     }
     let tail_a = (a_parts[a_parts.len() - 2], a_parts[a_parts.len() - 1]);
     let tail_b = (b_parts[b_parts.len() - 2], b_parts[b_parts.len() - 1]);
@@ -717,13 +787,15 @@ enum StageCmd {
         batch_id: String,
         filenames: Vec<String>,
     },
+    SetText(String),
+    SetImage(String),
 }
 
 fn handle_clipboard_ipc(
     body: &str,
     win_id: WindowId,
     cb: &Arc<clipboard::DesktopClipboard>,
-    stage_tx: &std::sync::mpsc::Sender<StageCmd>,
+    stage_tx: &std::sync::mpsc::SyncSender<StageCmd>,
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
 ) -> bool {
     if body == "clipboard_watch:on" {
@@ -780,7 +852,7 @@ fn handle_clipboard_ipc(
         if let (Some(batch_id), Some(first_s), Some(filename), Some(data_b64)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         {
-            let _ = stage_tx.send(StageCmd::Chunk {
+            let _ = stage_tx.try_send(StageCmd::Chunk {
                 batch_id: batch_id.to_string(),
                 filename: filename.to_string(),
                 is_first: first_s == "1",
@@ -798,7 +870,7 @@ fn handle_clipboard_ipc(
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .collect();
-            let _ = stage_tx.send(StageCmd::Commit {
+            let _ = stage_tx.try_send(StageCmd::Commit {
                 batch_id: batch_id.to_string(),
                 filenames,
             });
@@ -806,15 +878,11 @@ fn handle_clipboard_ipc(
         return true;
     }
     if let Some(text) = body.strip_prefix("clipboard_set_text:") {
-        let owned = text.to_string();
-        let cb_bg = Arc::clone(cb);
-        std::thread::spawn(move || cb_bg.write_text(owned));
+        let _ = stage_tx.try_send(StageCmd::SetText(text.to_string()));
         return true;
     }
     if let Some(png_b64) = body.strip_prefix("clipboard_set_image:") {
-        let owned = png_b64.to_string();
-        let cb_bg = Arc::clone(cb);
-        std::thread::spawn(move || cb_bg.write_image_png_b64(&owned));
+        let _ = stage_tx.try_send(StageCmd::SetImage(png_b64.to_string()));
         return true;
     }
     false
@@ -843,15 +911,22 @@ fn main() -> anyhow::Result<()> {
         let saved = load_config().server_url;
         if saved.is_some() {
             saved
-        } else if let Some(boot) = std::env::current_exe()
-            .ok()
-            .and_then(|p| kestrel_proto::decode_bootstrap_from_path(&p))
+        } else if std::env::var("KESTREL_ALLOW_FILENAME_BOOTSTRAP")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
         {
-            let norm = normalize_url(&boot.server);
-            if let Some(ref u) = norm {
-                save_server_url(u);
+            if let Some(boot) = std::env::current_exe()
+                .ok()
+                .and_then(|p| kestrel_proto::decode_bootstrap_from_path(&p))
+            {
+                let norm = normalize_url(&boot.server);
+                if let Some(ref u) = norm {
+                    save_server_url(u);
+                }
+                norm
+            } else {
+                None
             }
-            norm
         } else {
             None
         }
@@ -910,9 +985,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     let desktop_clipboard = Arc::new(clipboard::DesktopClipboard::new());
-    let (stage_tx, stage_rx) = std::sync::mpsc::channel::<StageCmd>();
+    let (stage_tx, stage_rx) = std::sync::mpsc::sync_channel::<StageCmd>(256);
 
-    // Single ordered worker for staging downloaded remote clipboard files & committing to OS clipboard
+    // Single ordered bounded worker for clipboard writes, PNG decode, and staged remote file commits
     {
         let cb_stage = Arc::clone(&desktop_clipboard);
         std::thread::spawn(move || {
@@ -931,6 +1006,12 @@ fn main() -> anyhow::Result<()> {
                         filenames,
                     } => {
                         cb_stage.commit_staged_files(&batch_id, &filenames);
+                    }
+                    StageCmd::SetText(text) => {
+                        cb_stage.write_text(text);
+                    }
+                    StageCmd::SetImage(png_b64) => {
+                        cb_stage.write_image_png_b64(&png_b64);
                     }
                 }
             }
@@ -995,9 +1076,10 @@ fn main() -> anyhow::Result<()> {
         })
         .with_ipc_handler(move |req| {
             let body = req.body();
+            let caller_uri = req.uri().to_string();
             if let Some(raw_url) = body.strip_prefix("connect:") {
-                // Only accept `connect:` from the trusted built-in launcher page!
-                if !ipc_launcher_active.load(Ordering::SeqCst) {
+                // Only accept `connect:` from the local built-in launcher page (never from remote origins!)
+                if !is_ipc_from_launcher(&caller_uri, ipc_launcher_active.load(Ordering::SeqCst)) {
                     return;
                 }
                 if let Some(url) = normalize_url(raw_url) {
@@ -1006,7 +1088,15 @@ fn main() -> anyhow::Result<()> {
                     save_server_url(&url);
                     let _ = ipc_proxy.send_event(UserEvent::Navigate(url));
                 }
-            } else if body == "toggle_fullscreen" {
+                return;
+            }
+            // Enforce EXACT pinned-origin verification on every native IPC command so sibling SSO
+            // subdomains or untrusted pages can NEVER read OS clipboard, stage files, or hijack server_url!
+            let pinned = ipc_allowed_origin.lock().unwrap().clone();
+            if !is_ipc_from_pinned_origin(&caller_uri, pinned.as_deref()) {
+                return;
+            }
+            if body == "toggle_fullscreen" {
                 let _ = ipc_proxy.send_event(UserEvent::ToggleFullscreen(Some(main_window_id)));
             } else if body == "minimize_window" {
                 let _ = ipc_proxy.send_event(UserEvent::MinimizeWindow(Some(main_window_id)));
@@ -1029,7 +1119,7 @@ fn main() -> anyhow::Result<()> {
                         let _ = ipc_proxy.send_event(UserEvent::SpreadMonitors {
                             origin: parts[0].to_string(),
                             device_id: parts[1].to_string(),
-                            count: count.clamp(1, 6),
+                            count: count.clamp(1, 5),
                         });
                     }
                 }
@@ -1182,6 +1272,7 @@ fn main() -> anyhow::Result<()> {
                     let sec_id = sec_win.id();
                     let sec_nav_allowed = Arc::clone(&spread_allowed_origin);
                     let sec_popup_allowed = Arc::clone(&spread_allowed_origin);
+                    let sec_ipc_allowed = Arc::clone(&spread_allowed_origin);
                     let sec_proxy = loop_proxy.clone();
                     let sec_cb = Arc::clone(&desktop_clipboard);
                     let sec_stage = stage_tx.clone();
@@ -1197,6 +1288,10 @@ fn main() -> anyhow::Result<()> {
                             is_navigation_allowed(&u, false, a.as_deref())
                         })
                         .with_ipc_handler(move |r| {
+                            let pinned = sec_ipc_allowed.lock().unwrap().clone();
+                            if !is_ipc_from_pinned_origin(&r.uri().to_string(), pinned.as_deref()) {
+                                return;
+                            }
                             if r.body() == "toggle_fullscreen" {
                                 let _ = sec_proxy.send_event(UserEvent::ToggleFullscreen(Some(sec_id)));
                             } else if r.body() == "minimize_window" {
@@ -1213,8 +1308,12 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             Event::UserEvent(UserEvent::PopoutMonitor { url, monitor_idx }) => {
+                const MAX_POPOUT_WINDOWS: usize = 4;
+                if secondary_windows.len() >= MAX_POPOUT_WINDOWS {
+                    return;
+                }
                 let allowed = spread_allowed_origin.lock().unwrap().clone();
-                if !is_navigation_allowed(&url, false, allowed.as_deref()) {
+                if !is_ipc_from_pinned_origin(&url, allowed.as_deref()) {
                     return;
                 }
                 let mut local_mons: Vec<_> = elwt.available_monitors().collect();
@@ -1232,6 +1331,7 @@ fn main() -> anyhow::Result<()> {
                     let sec_id = sec_win.id();
                     let sec_nav_allowed = Arc::clone(&spread_allowed_origin);
                     let sec_popup_allowed = Arc::clone(&spread_allowed_origin);
+                    let sec_ipc_allowed = Arc::clone(&spread_allowed_origin);
                     let sec_proxy = loop_proxy.clone();
                     let sec_cb = Arc::clone(&desktop_clipboard);
                     let sec_stage = stage_tx.clone();
@@ -1247,6 +1347,10 @@ fn main() -> anyhow::Result<()> {
                             is_navigation_allowed(&u, false, a.as_deref())
                         })
                         .with_ipc_handler(move |r| {
+                            let pinned = sec_ipc_allowed.lock().unwrap().clone();
+                            if !is_ipc_from_pinned_origin(&r.uri().to_string(), pinned.as_deref()) {
+                                return;
+                            }
                             if r.body() == "toggle_fullscreen" {
                                 let _ = sec_proxy.send_event(UserEvent::ToggleFullscreen(Some(sec_id)));
                             } else if r.body() == "minimize_window" {
@@ -1420,6 +1524,40 @@ mod tests {
             false,
             Some("https://kestrel.myhome.co.uk")
         ));
+        // 3-label and unlisted PaaS public suffixes must NOT match unrelated tenants
+        assert!(!is_navigation_allowed(
+            "https://evil.up.railway.app/",
+            false,
+            Some("https://mybox.up.railway.app")
+        ));
+        assert!(!is_navigation_allowed(
+            "https://evil.trycloudflare.com/",
+            false,
+            Some("https://mybox.trycloudflare.com")
+        ));
+        // Backslash & userinfo authority differentials must always be blocked in both directions
+        assert!(!is_navigation_allowed(
+            r"https://evil.org\@rm.example.com/phish",
+            false,
+            Some("https://rm.example.com")
+        ));
+        assert!(!is_navigation_allowed(
+            r"https://rm.example.com\@evil.org/phish",
+            false,
+            Some("https://rm.example.com")
+        ));
+        // IPC origin guard: exact pinned origin only (sibling SSO subdomain must be rejected)
+        assert!(is_ipc_from_pinned_origin(
+            "https://rm.example.com/session",
+            Some("https://rm.example.com")
+        ));
+        assert!(!is_ipc_from_pinned_origin(
+            "https://auth.example.com/login",
+            Some("https://rm.example.com")
+        ));
+        assert!(!is_ipc_from_launcher("https://rm.example.com/", true));
+        assert!(is_ipc_from_launcher("about:blank", true));
+        assert!(!is_ipc_from_launcher("about:blank", false));
     }
 
     #[test]

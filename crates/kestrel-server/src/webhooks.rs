@@ -57,7 +57,42 @@ pub fn save_webhook_config(db: &Database, cfg: &WebhookConfig) -> anyhow::Result
     db.set_setting("webhook_config", &json)
 }
 
-/// Validates webhook URL: requires http(s) and blocks link-local cloud metadata hosts.
+/// Returns true if an IP address is a cloud metadata, link-local, loopback, unspecified,
+/// or IPv4-mapped IPv6 address targeting link-local/metadata ranges.
+/// Private RFC1918 LAN IPv4 addresses (10.x, 172.16-31.x, 192.168.x) remain allowed for
+/// self-hosted local ntfy / Gotify / Home Assistant webhooks.
+pub fn is_blocked_webhook_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.octets() == [169, 254, 169, 254]
+                || v4.octets() == [100, 100, 100, 200] // Alibaba Cloud metadata
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_webhook_ip(std::net::IpAddr::V4(mapped));
+            }
+            if let Some(compat) = v6.to_ipv4() {
+                if !v6.is_loopback() && !v6.is_unspecified() {
+                    return is_blocked_webhook_ip(std::net::IpAddr::V4(compat));
+                }
+            }
+            let segs = v6.segments();
+            let is_link_local_v6 = (segs[0] & 0xffc0) == 0xfe80;
+            let is_aws_ec2_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || is_link_local_v6
+                || is_aws_ec2_imds_v6
+        }
+    }
+}
+
+/// Validates webhook URL: requires http(s) and blocks cloud metadata hosts across IPv4, IPv6
+/// (including IPv4-mapped IPv6, link-local fe80::/10, AWS fd00:ec2::254), and trailing-dot FQDNs.
 /// Self-hosted LAN destinations (e.g. local ntfy / Gotify / Home Assistant on Unraid) are allowed.
 pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -74,12 +109,28 @@ pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
     let Some(host) = parsed.host_str() else {
         return Err("Webhook URL missing host".into());
     };
-    let lower = host.to_ascii_lowercase();
-    let is_link_local = lower
-        .parse::<std::net::Ipv4Addr>()
-        .map(|ip| ip.is_link_local())
-        .unwrap_or(false);
-    if is_link_local || lower == "metadata.google.internal" || lower == "metadata" {
+    let clean_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean_host.is_empty() {
+        return Err("Webhook URL missing host".into());
+    }
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        if is_blocked_webhook_ip(ip) {
+            return Err("Cloud metadata and link-local hosts are blocked for security".into());
+        }
+    }
+    if matches!(
+        clean_host.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+    ) || clean_host.ends_with(".metadata.google.internal")
+    {
         return Err("Cloud metadata hosts are blocked for security".into());
     }
     Ok(trimmed.to_string())
@@ -118,9 +169,39 @@ pub async fn send_webhook_now(
     if clean_url.is_empty() {
         return Err("Webhook URL is empty".into());
     }
-    let client = reqwest::Client::builder()
+    let parsed = reqwest::Url::parse(&clean_url).map_err(|_| "Invalid webhook URL".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Webhook URL missing host".to_string())?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "Webhook URL missing port".to_string())?;
+
+    // Resolve DNS before connecting, reject any blocked metadata/link-local IP, and pin the
+    // validated socket addresses in reqwest so DNS rebinding cannot pivot to cloud IMDS.
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("Webhook DNS lookup failed: {}", e))?
+        .collect();
+    if resolved.is_empty() {
+        return Err("Webhook host did not resolve to any IP".into());
+    }
+    for sock in &resolved {
+        if is_blocked_webhook_ip(sock.ip()) {
+            return Err("Webhook host resolves to a blocked cloud metadata/link-local IP".into());
+        }
+    }
+
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if host.parse::<std::net::IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(&host, &resolved);
+    }
+    let client = builder
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
 
@@ -180,7 +261,11 @@ mod tests {
         assert!(validate_webhook_url("http://192.0.2.10:8080/kestrel").is_ok());
         let meta_ip = std::net::Ipv4Addr::new(169, 254, 169, 254);
         assert!(validate_webhook_url(&format!("http://{}/latest/meta-data", meta_ip)).is_err());
+        assert!(validate_webhook_url(&format!("http://[::ffff:{}]/latest/meta-data", meta_ip)).is_err());
+        assert!(validate_webhook_url("http://[fd00:ec2::254]/latest/meta-data").is_err());
+        assert!(validate_webhook_url("http://[fe80::1]/").is_err());
         assert!(validate_webhook_url("http://metadata.google.internal/computeMetadata/v1/").is_err());
+        assert!(validate_webhook_url("http://metadata.google.internal./computeMetadata/v1/").is_err());
         assert!(validate_webhook_url("file:///etc/passwd").is_err());
     }
 

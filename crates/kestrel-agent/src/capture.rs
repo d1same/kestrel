@@ -95,36 +95,45 @@ fn spawn_reaped(program: &'static str, args: &'static [&'static str]) {
 fn ensure_linux_display_env() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        // 1. Discover Wayland runtime dir / socket if running as system service
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let my_uid = unsafe { libc::geteuid() };
+        // Security: when running as a root headless systemd service (UID 0), NEVER adopt an
+        // unprivileged local user's /run/user/<uid> directory or /tmp/.X11-unix socket into the
+        // root daemon's global environment (which would expose root GUI/clipboard/RMM/shell
+        // children to unprivileged user IPC sockets).
+        if my_uid == 0 {
+            return;
+        }
+
+        // 1. Discover own-UID Wayland socket in XDG_RUNTIME_DIR
         if std::env::var_os("WAYLAND_DISPLAY").is_none() {
             if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-                if std::path::Path::new(&runtime_dir).join("wayland-0").exists() {
-                    std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
-                }
-            } else if let Ok(entries) = std::fs::read_dir("/run/user") {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.join("wayland-0").exists() {
-                        std::env::set_var("XDG_RUNTIME_DIR", &p);
+                let sock = std::path::Path::new(&runtime_dir).join("wayland-0");
+                if let Ok(m) = std::fs::symlink_metadata(&sock) {
+                    if !m.file_type().is_symlink() && m.file_type().is_socket() && m.uid() == my_uid {
                         std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+                    }
+                }
+            }
+        }
+
+        // 2. Discover active X11 display socket owned by this user or root (:0..:4)
+        if std::env::var_os("DISPLAY").is_none() {
+            for idx in 0..=4 {
+                let sock = format!("/tmp/.X11-unix/X{}", idx);
+                if let Ok(m) = std::fs::symlink_metadata(&sock) {
+                    if !m.file_type().is_symlink()
+                        && m.file_type().is_socket()
+                        && (m.uid() == my_uid || m.uid() == 0)
+                    {
+                        std::env::set_var("DISPLAY", format!(":{}", idx));
                         break;
                     }
                 }
             }
         }
 
-        // 2. Discover active X11 display socket (:0, :1, :2...)
-        if std::env::var_os("DISPLAY").is_none() {
-            for idx in 0..=4 {
-                let sock = format!("/tmp/.X11-unix/X{}", idx);
-                if std::path::Path::new(&sock).exists() {
-                    std::env::set_var("DISPLAY", format!(":{}", idx));
-                    break;
-                }
-            }
-        }
-
-        // 3. Discover XAUTHORITY so X11 screen capture does not fail with Authorization Required
+        // 3. Discover own-UID XAUTHORITY cookie without following symlinks
         if std::env::var_os("XAUTHORITY").is_none() {
             let mut candidates: Vec<std::path::PathBuf> = Vec::new();
             if let Ok(home) = std::env::var("HOME") {
@@ -135,33 +144,17 @@ fn ensure_linux_display_env() {
                 candidates.push(rd.join("gdm").join("Xauthority"));
                 if let Ok(rd_entries) = std::fs::read_dir(&rd) {
                     for e in rd_entries.flatten() {
-                        let name = e.file_name();
-                        if name.to_string_lossy().starts_with(".mutter-Xwaylandauth") {
+                        if e.file_name().to_string_lossy().starts_with(".mutter-Xwaylandauth") {
                             candidates.push(e.path());
                         }
                     }
                 }
             }
-            if let Ok(entries) = std::fs::read_dir("/run/user") {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    candidates.push(p.join("gdm").join("Xauthority"));
-                    if let Ok(sub) = std::fs::read_dir(&p) {
-                        for e in sub.flatten() {
-                            if e.file_name().to_string_lossy().starts_with(".mutter-Xwaylandauth") {
-                                candidates.push(e.path());
-                            }
-                        }
-                    }
-                }
-            }
-            candidates.push(std::path::PathBuf::from("/var/run/lightdm/root/:0"));
-            if let Ok(entries) = std::fs::read_dir("/run/sddm") {
-                for entry in entries.flatten() {
-                    candidates.push(entry.path());
-                }
-            }
-            if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+            if let Some(found) = candidates.into_iter().find(|p| {
+                std::fs::symlink_metadata(p)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file() && m.uid() == my_uid)
+                    .unwrap_or(false)
+            }) {
                 std::env::set_var("XAUTHORITY", found);
             }
         }

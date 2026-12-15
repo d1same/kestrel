@@ -95,7 +95,13 @@ $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | 
                 #[cfg(windows)]
                 let ps_out = {
                     use std::os::windows::process::CommandExt;
-                    Command::new("powershell")
+                    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                    let ps_exe = std::path::PathBuf::from(sys_root)
+                        .join("System32")
+                        .join("WindowsPowerShell")
+                        .join("v1.0")
+                        .join("powershell.exe");
+                    Command::new(ps_exe)
                         .creation_flags(0x0800_0000)
                         .args(["-NoProfile", "-NonInteractive", "-Command", ps])
                         .stdin(Stdio::null())
@@ -315,7 +321,8 @@ pub fn run_maintenance_command(cmd_name: &str) -> (bool, String) {
             #[cfg(target_os = "windows")]
             let res = {
                 use std::os::windows::process::CommandExt;
-                Command::new("ipconfig")
+                let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                Command::new(std::path::PathBuf::from(sys_root).join("System32").join("ipconfig.exe"))
                     .creation_flags(0x0800_0000)
                     .arg("/flushdns")
                     .output()
@@ -338,7 +345,8 @@ pub fn run_maintenance_command(cmd_name: &str) -> (bool, String) {
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
-                let ok = Command::new("cmd")
+                let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                let ok = Command::new(std::path::PathBuf::from(sys_root).join("System32").join("cmd.exe"))
                     .creation_flags(0x0800_0000)
                     .args(["/C", "start", "devmgmt.msc"])
                     .spawn()
@@ -351,7 +359,10 @@ pub fn run_maintenance_command(cmd_name: &str) -> (bool, String) {
         "open_system_info" => {
             #[cfg(target_os = "windows")]
             {
-                let ok = Command::new("msinfo32.exe").spawn().is_ok();
+                let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                let ok = Command::new(std::path::PathBuf::from(sys_root).join("System32").join("msinfo32.exe"))
+                    .spawn()
+                    .is_ok();
                 (ok, if ok { "Opened System Information (msinfo32)".into() } else { "Failed to launch msinfo32".into() })
             }
             #[cfg(not(target_os = "windows"))]
@@ -361,9 +372,10 @@ pub fn run_maintenance_command(cmd_name: &str) -> (bool, String) {
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
+                let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
                 // `/f` forces reboot even if an RDP session is connected or apps have unsaved dialogs;
                 // works cleanly from LocalSystem even on Winlogon lock screen (outside logged-in Windows).
-                let ok = Command::new("shutdown")
+                let ok = Command::new(std::path::PathBuf::from(sys_root).join("System32").join("shutdown.exe"))
                     .creation_flags(0x0800_0000)
                     .args(["/r", "/f", "/t", "3"])
                     .status()

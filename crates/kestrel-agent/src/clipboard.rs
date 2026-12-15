@@ -95,7 +95,56 @@ pub fn sanitize_clip_filename(raw: &str) -> Option<String> {
 }
 
 pub fn clipboard_staging_root() -> PathBuf {
-    std::env::temp_dir().join("kestrel-clipboard")
+    #[cfg(windows)]
+    {
+        if std::env::var("KESTREL_SERVICE_CHILD").ok().as_deref() == Some("1") {
+            return crate::win_service::service_data_dir().join("clipboard-staging");
+        }
+        if let Some(proj) = directories::ProjectDirs::from("io", "kestrel", "kestrel-agent") {
+            return proj.cache_dir().join("clipboard-staging");
+        }
+    }
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return PathBuf::from("/run/kestrel/clipboard-staging");
+        }
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("kestrel-clipboard");
+            }
+        }
+        if let Some(proj) = directories::ProjectDirs::from("io", "kestrel", "kestrel-agent") {
+            return proj.cache_dir().join("clipboard-staging");
+        }
+    }
+    std::env::temp_dir().join(format!("kestrel-clipboard-{}", std::process::id()))
+}
+
+fn is_safe_owned_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn clipboard_staging_dir(batch_id: &str) -> Option<PathBuf> {
@@ -103,19 +152,41 @@ pub fn clipboard_staging_dir(batch_id: &str) -> Option<PathBuf> {
         return None;
     }
     let root = clipboard_staging_root();
-    let _ = std::fs::create_dir_all(&root);
+    if let Ok(sm) = std::fs::symlink_metadata(&root) {
+        if sm.file_type().is_symlink() || !is_safe_owned_dir(&root) {
+            return None;
+        }
+    } else {
+        std::fs::create_dir_all(&root).ok()?;
+    }
+    #[cfg(windows)]
+    {
+        let _ = crate::harden_windows_service_path_acl(&root, true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
     }
+    if !is_safe_owned_dir(&root) {
+        return None;
+    }
     prune_old_staging_dirs(&root);
     let dir = root.join(batch_id);
-    std::fs::create_dir_all(&dir).ok()?;
+    if let Ok(sm) = std::fs::symlink_metadata(&dir) {
+        if !is_safe_owned_dir(&dir) || sm.file_type().is_symlink() {
+            return None;
+        }
+    } else {
+        std::fs::create_dir_all(&dir).ok()?;
+    }
     Some(dir)
 }
 
 fn prune_old_staging_dirs(root: &Path) {
+    if !is_safe_owned_dir(root) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
@@ -123,8 +194,11 @@ fn prune_old_staging_dirs(root: &Path) {
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p.is_dir() {
-                let m = e.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
+            if is_safe_owned_dir(&p) {
+                let m = std::fs::symlink_metadata(&p)
+                    .ok()?
+                    .modified()
+                    .unwrap_or(UNIX_EPOCH);
                 Some((m, p))
             } else {
                 None
@@ -201,7 +275,34 @@ pub fn decode_png_b64_to_rgba(png_b64: &str) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let bytes = B64.decode(png_b64.as_bytes()).ok()?;
-    let dyn_img = image::load_from_memory(&bytes).ok()?;
+    // Validate image header dimensions AND cap decoder allocation BEFORE decompressing pixels
+    // so a small compressed high-dimension PNG bomb cannot amplify into multi-GiB RGBA buffers.
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let (hdr_w, hdr_h) = reader.into_dimensions().ok()?;
+    if hdr_w == 0
+        || hdr_h == 0
+        || hdr_w > MAX_CLIPBOARD_IMAGE_DIM
+        || hdr_h > MAX_CLIPBOARD_IMAGE_DIM
+        || (hdr_w as u64).saturating_mul(hdr_h as u64).saturating_mul(4) > 256 * 1024 * 1024
+    {
+        return None;
+    }
+    let mut dec_reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut dec_limits = image::Limits::default();
+    dec_limits.max_image_width = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    dec_limits.max_image_height = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    dec_limits.max_alloc = Some(64 * 1024 * 1024);
+    dec_reader.limits(dec_limits);
+    let dyn_img = dec_reader.decode().ok()?;
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 || w > MAX_CLIPBOARD_IMAGE_DIM || h > MAX_CLIPBOARD_IMAGE_DIM {

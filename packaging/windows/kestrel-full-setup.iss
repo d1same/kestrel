@@ -3,7 +3,7 @@
 ; so you can connect FROM this PC and connect TO this PC 24/7 (including at the Login Screen).
 
 #define MyAppName "Kestrel"
-#define MyAppVersion "0.3.3"
+#define MyAppVersion "0.3.4"
 #define MyAppPublisher "Kestrel Open Source"
 #define MyAppURL "https://github.com/d1same/kestrel"
 
@@ -144,7 +144,6 @@ begin
   BootToken := Trim(ExpandConstant('{param:TOKEN|}'));
   BootName := Trim(ExpandConstant('{param:NAME|}'));
 
-  LoadExistingConfig(ExpandConstant('{src}\kestrel-bootstrap.json'), BootServer, BootToken, BootName);
   LoadExistingConfig(ExpandConstant('{commonappdata}\Kestrel\agent-config.json'), BootServer, BootToken, BootName);
   LoadExistingConfig(ExpandConstant('{autopf}\Kestrel\agent-config.json'), BootServer, BootToken, BootName);
   LoadExistingConfig(ExpandConstant('{autopf}\Kestrel Host Agent\agent-config.json'), BootServer, BootToken, BootName);
@@ -203,8 +202,9 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  ServerUrl, ConsoleCfgDir, ConfigPath, SvcDir, OldIdPath, SvcIdPath, OldUserDir, OldPsDir: string;
+  ServerUrl, ConsoleCfgDir, ConfigPath, SvcDir, OldIdPath, SvcIdPath, OldUserDir, OldPsDir, IcaclsExe: string;
   ConsoleJson, AgentJson: AnsiString;
+  ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
@@ -223,25 +223,33 @@ begin
     end;
 
     // 2. Pre-configure Kestrel Host Agent boot service
-    ConfigPath := ExpandConstant('{app}\agent-config.json');
     AgentJson :=
       '{' + #13#10 +
       '  "server": "' + EscapeJson(ServerUrl) + '",' + #13#10 +
       '  "token": "' + EscapeJson(Trim(ServerPage.Values[1])) + '",' + #13#10 +
       '  "name": "' + EscapeJson(Trim(ServerPage.Values[2])) + '"' + #13#10 +
       '}' + #13#10;
-    SaveStringToFile(ConfigPath, AgentJson, False);
 
     if IsAdminInstallMode then
     begin
       SvcDir := ExpandConstant('{commonappdata}\Kestrel');
       ForceDirectories(SvcDir);
+      IcaclsExe := ExpandConstant('{sys}\icacls.exe');
+      // Lock C:\ProgramData\Kestrel strictly to SYSTEM + Administrators BEFORE writing secrets!
+      Exec(IcaclsExe, '"' + SvcDir + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       SaveStringToFile(SvcDir + '\agent-config.json', AgentJson, False);
+      Exec(IcaclsExe, '"' + SvcDir + '\agent-config.json" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       // Preserve existing per-user device identity so upgrading never creates a duplicate PC
       OldIdPath := ExpandConstant('{userappdata}\kestrel\kestrel-agent\config\identity.json');
       SvcIdPath := SvcDir + '\agent-identity.json';
       if FileExists(OldIdPath) and (not FileExists(SvcIdPath)) then
         FileCopy(OldIdPath, SvcIdPath, False);
+      if FileExists(SvcIdPath) then
+        Exec(IcaclsExe, '"' + SvcIdPath + '" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      // Do not leave plaintext enroll_token in world-readable Program Files\Kestrel\agent-config.json
+      ConfigPath := ExpandConstant('{app}\agent-config.json');
+      if FileExists(ConfigPath) then
+        DeleteFile(ConfigPath);
       // Clean up legacy per-user agent folders so only the clean Program Files service binary remains
       OldUserDir := ExpandConstant('{localappdata}\Programs\Kestrel Host Agent');
       if (CompareText(OldUserDir, ExpandConstant('{app}')) <> 0) and DirExists(OldUserDir) then
@@ -249,6 +257,11 @@ begin
       OldPsDir := ExpandConstant('{localappdata}\Kestrel');
       if (CompareText(OldPsDir, ExpandConstant('{app}')) <> 0) and DirExists(OldPsDir) then
         DelTree(OldPsDir, True, True, True);
+    end
+    else
+    begin
+      ConfigPath := ExpandConstant('{app}\agent-config.json');
+      SaveStringToFile(ConfigPath, AgentJson, False);
     end;
   end;
 end;

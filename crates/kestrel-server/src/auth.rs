@@ -49,7 +49,10 @@ struct RateBucket {
 pub struct AuthManager {
     sessions: DashMap<String, AuthSession>,
     pending_totp: DashMap<String, (String, DateTime<Utc>)>,
-    rate_limits: DashMap<String, RateBucket>,
+    /// Dedicated rate-limit map for sensitive authentication lockouts (login/TOTP/setup)
+    /// so high-volume public IP buckets (e.g. manifest.json) can NEVER evict active account lockouts.
+    auth_rate_limits: DashMap<String, RateBucket>,
+    ip_rate_limits: DashMap<String, RateBucket>,
     dummy_hash: String,
 }
 
@@ -60,7 +63,8 @@ impl AuthManager {
         Self {
             sessions: DashMap::new(),
             pending_totp: DashMap::new(),
-            rate_limits: DashMap::new(),
+            auth_rate_limits: DashMap::new(),
+            ip_rate_limits: DashMap::new(),
             dummy_hash,
         }
     }
@@ -96,34 +100,47 @@ impl AuthManager {
         hex::encode(buf)
     }
 
-    /// Sliding-window rate limiter keyed by bucket (e.g. `login:<ip>`).
+    /// Sliding-window rate limiter keyed by bucket (e.g. `login:<ip>`, `totp:<user>`).
     /// Returns `true` if allowed, `false` if rate limit exceeded.
     pub fn check_rate_limit(&self, key: &str, max_hits: u32, window_secs: i64) -> bool {
         let now = Utc::now();
         let window = Duration::seconds(window_secs);
-        if self.rate_limits.len() >= MAX_RATE_ENTRIES && !self.rate_limits.contains_key(key) {
-            let stale: Vec<String> = self
-                .rate_limits
+        let is_auth_bucket = key.starts_with("login:")
+            || key.starts_with("totp:")
+            || key.starts_with("setup:")
+            || key.starts_with("recovery:");
+        let map = if is_auth_bucket {
+            &self.auth_rate_limits
+        } else {
+            &self.ip_rate_limits
+        };
+
+        if map.len() >= MAX_RATE_ENTRIES && !map.contains_key(key) {
+            let stale: Vec<String> = map
                 .iter()
                 .filter(|e| now - e.value().window_start > Duration::seconds(e.value().window_secs))
                 .map(|e| e.key().clone())
                 .collect();
             for k in stale {
-                self.rate_limits.remove(&k);
+                map.remove(&k);
             }
-            if self.rate_limits.len() >= MAX_RATE_ENTRIES {
-                let mut entries: Vec<(String, DateTime<Utc>)> = self
-                    .rate_limits
+            if map.len() >= MAX_RATE_ENTRIES {
+                if is_auth_bucket {
+                    // Fail-closed for new auth buckets when all 4096 auth lockout slots are active,
+                    // rather than evicting live account/TOTP lockouts.
+                    return false;
+                }
+                let mut entries: Vec<(String, DateTime<Utc>)> = map
                     .iter()
                     .map(|e| (e.key().clone(), e.value().window_start))
                     .collect();
                 entries.sort_by_key(|(_, ts)| *ts);
                 for (k, _) in entries.into_iter().take(MAX_RATE_ENTRIES / 10) {
-                    self.rate_limits.remove(&k);
+                    map.remove(&k);
                 }
             }
         }
-        let mut entry = self.rate_limits.entry(key.to_string()).or_insert(RateBucket {
+        let mut entry = map.entry(key.to_string()).or_insert(RateBucket {
             count: 0,
             window_start: now,
             window_secs,

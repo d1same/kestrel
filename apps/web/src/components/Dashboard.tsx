@@ -222,6 +222,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
     const popId = params.get('popout');
     const popMon = Number(params.get('monitor') || '0');
     if (popId && !activeSession && devices.length > 0) {
+      // Only auto-connect `?popout=<device_id>` when launched from Kestrel Desktop Console
+      // or an explicit same-origin `window.opener` popup (never from arbitrary external links!).
+      const isTrustedPopoutContext =
+        Boolean((window as unknown as { __KESTREL_DESKTOP__?: boolean }).__KESTREL_DESKTOP__) ||
+        Boolean(window.opener);
+      if (!isTrustedPopoutContext) {
+        popoutConsumedRef.current = true;
+        return;
+      }
       const target = devices.find((d) => d.device_id === popId && d.online);
       if (target) {
         popoutConsumedRef.current = true;

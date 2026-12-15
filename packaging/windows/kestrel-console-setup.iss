@@ -2,7 +2,7 @@
 ; Installs ONLY the Kestrel Console desktop app on the PC/laptop you connect FROM.
 
 #define MyAppName "Kestrel Console"
-#define MyAppVersion "0.3.3"
+#define MyAppVersion "0.3.4"
 #define MyAppPublisher "Kestrel Open Source"
 #define MyAppURL "https://github.com/d1same/kestrel"
 
@@ -92,22 +92,13 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  ServerUrl, BootPath, ConfigDir, ConfigPath: string;
-  Raw, JsonText: AnsiString;
+  ServerUrl, ConfigDir, ConfigPath: string;
+  JsonText: AnsiString;
 begin
   if CurStep = ssPostInstall then
   begin
+    // Only honor explicit /SERVER=... CLI parameter (never load unauthenticated sidecar files from Downloads)
     ServerUrl := Trim(ExpandConstant('{param:SERVER|}'));
-    if ServerUrl = '' then
-    begin
-      BootPath := ExpandConstant('{src}\kestrel-bootstrap.json');
-      if FileExists(BootPath) and LoadStringFromFile(BootPath, Raw) then
-      begin
-        ServerUrl := Trim(ExtractJsonField(String(Raw), 'server_url'));
-        if ServerUrl = '' then
-          ServerUrl := Trim(ExtractJsonField(String(Raw), 'server'));
-      end;
-    end;
     if (ServerUrl <> '') and ((Pos('https://', ServerUrl) = 1) or (Pos('http://', ServerUrl) = 1)) then
     begin
       ConfigDir := ExpandConstant('{userappdata}\kestrel\kestrel-desktop\config');

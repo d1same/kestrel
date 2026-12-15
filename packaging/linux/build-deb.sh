@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${KESTREL_VERSION:-0.3.3}"
+VERSION="${KESTREL_VERSION:-0.3.4}"
 ARCH="${DEB_ARCH:-amd64}"
 OUT_DIR="${1:-dist-installers}"
 STAGE="$(mktemp -d)"
@@ -42,6 +42,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+PrivateTmp=yes
 EnvironmentFile=-/etc/kestrel/agent.env
 ExecStart=/usr/bin/kestrel-agent
 Restart=always
@@ -54,6 +55,12 @@ EOF
 cat > "$PKG/DEBIAN/postinst" <<'EOF'
 #!/usr/bin/env bash
 set -e
+chown root:root /usr/bin/kestrel-agent /etc/systemd/system/kestrel-agent.service
+chmod 755 /usr/bin/kestrel-agent
+chmod 644 /etc/systemd/system/kestrel-agent.service
+chown -R root:root /etc/kestrel
+chmod 700 /etc/kestrel
+[ -f /etc/kestrel/agent.env ] && chmod 600 /etc/kestrel/agent.env || true
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload || true
   if [ -f /etc/kestrel/agent.env ]; then
@@ -73,5 +80,5 @@ fi
 EOF
 chmod 755 "$PKG/DEBIAN/prerm"
 
-dpkg-deb --build "$PKG" "$OUT_DIR/kestrel-agent_${VERSION}_${ARCH}.deb"
+dpkg-deb --root-owner-group --build "$PKG" "$OUT_DIR/kestrel-agent_${VERSION}_${ARCH}.deb"
 echo "Created $OUT_DIR/kestrel-agent_${VERSION}_${ARCH}.deb"

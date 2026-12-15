@@ -49,6 +49,14 @@ struct HeldModifiers {
     ralt: bool,
     lmeta: bool,
     rmeta: bool,
+    #[cfg(any(target_os = "windows", test))]
+    synth_ctrl: bool,
+    #[cfg(any(target_os = "windows", test))]
+    synth_alt: bool,
+    #[cfg(any(target_os = "windows", test))]
+    synth_shift: bool,
+    #[cfg(any(target_os = "windows", test))]
+    synth_meta: bool,
 }
 
 impl HeldModifiers {
@@ -73,17 +81,85 @@ impl HeldModifiers {
 
     fn update_from_code(&mut self, code: &str, pressed: bool) -> bool {
         match code {
-            "ShiftLeft" => self.lshift = pressed,
-            "ShiftRight" => self.rshift = pressed,
-            "ControlLeft" => self.lctrl = pressed,
-            "ControlRight" => self.rctrl = pressed,
-            "AltLeft" => self.lalt = pressed,
-            "AltRight" => self.ralt = pressed,
-            "MetaLeft" => self.lmeta = pressed,
-            "MetaRight" => self.rmeta = pressed,
+            "ShiftLeft" => {
+                self.lshift = pressed;
+                #[cfg(any(target_os = "windows", test))]
+                {
+                    self.synth_shift = false;
+                }
+            }
+            "ShiftRight" => {
+                self.rshift = pressed;
+                #[cfg(any(target_os = "windows", test))]
+                {
+                    self.synth_shift = false;
+                }
+            }
+            "ControlLeft" => {
+                self.lctrl = pressed;
+                #[cfg(any(target_os = "windows", test))]
+                {
+                    self.synth_ctrl = false;
+                }
+            }
+            "ControlRight" => {
+                self.rctrl = pressed;
+                #[cfg(any(target_os = "windows", test))]
+                {
+                    self.synth_ctrl = false;
+                }
+            }
+            "AltLeft" => {
+                self.lalt = pressed;
+                #[cfg(any(target_os = "windows", test))]
+                {
+                    self.synth_alt = false;
+                }
+            }
+            "AltRight" => {
+                self.ralt = pressed;
+                #[cfg(any(target_os = "windows", test))]
+                {
+                    self.synth_alt = false;
+                }
+            }
+            "MetaLeft" => {
+                self.lmeta = pressed;
+                #[cfg(any(target_os = "windows", test))]
+                {
+                    self.synth_meta = false;
+                }
+            }
+            "MetaRight" => {
+                self.rmeta = pressed;
+                #[cfg(any(target_os = "windows", test))]
+                {
+                    self.synth_meta = false;
+                }
+            }
             _ => return false,
         }
         true
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn drain_synth_releases(&mut self, out: &mut Vec<(u16, bool)>) {
+        if self.synth_meta {
+            out.push((0x5B, false));
+            self.synth_meta = false;
+        }
+        if self.synth_shift {
+            out.push((0xA0, false));
+            self.synth_shift = false;
+        }
+        if self.synth_alt {
+            out.push((0xA4, false));
+            self.synth_alt = false;
+        }
+        if self.synth_ctrl {
+            out.push((0xA2, false));
+            self.synth_ctrl = false;
+        }
     }
 
     fn clear(&mut self) {
@@ -804,6 +880,109 @@ fn win_send_unicode_str(text: &str) {
     flush(&mut batch);
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum WinKeyAction {
+    None,
+    Vk(Vec<(u16, bool)>),
+    Unicode(char),
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[allow(clippy::too_many_arguments)]
+fn win_plan_key_event(
+    mods: &mut HeldModifiers,
+    code: &str,
+    key: &str,
+    pressed: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+) -> WinKeyAction {
+    if mods.update_from_code(code, pressed) {
+        if let Some(vk) = dom_code_to_windows_vk(code) {
+            return WinKeyAction::Vk(vec![(vk, pressed)]);
+        }
+        return WinKeyAction::None;
+    }
+
+    let physical_vk = dom_code_to_windows_vk(code);
+    if let Some(ch) =
+        prefer_unicode_char_injection(code, key, ctrl, alt, meta, physical_vk.is_some())
+    {
+        if pressed {
+            return WinKeyAction::Unicode(ch);
+        }
+        return WinKeyAction::None;
+    }
+
+    if let Some(vk) = physical_vk {
+        if pressed {
+            let mut seq: Vec<(u16, bool)> = Vec::with_capacity(8);
+            // Heal any lingering synthetic or physical modifiers that are no longer reported active.
+            if !ctrl && mods.synth_ctrl {
+                seq.push((0xA2, false));
+                mods.synth_ctrl = false;
+            }
+            if !alt && mods.synth_alt {
+                seq.push((0xA4, false));
+                mods.synth_alt = false;
+            }
+            if !meta && mods.synth_meta {
+                seq.push((0x5B, false));
+                mods.synth_meta = false;
+            }
+            if !shift && mods.synth_shift {
+                seq.push((0xA0, false));
+                mods.synth_shift = false;
+            }
+            if !shift && mods.shift() {
+                if mods.lshift {
+                    seq.push((0xA0, false));
+                    mods.lshift = false;
+                }
+                if mods.rshift {
+                    seq.push((0xA1, false));
+                    mods.rshift = false;
+                }
+            }
+            // If browser reports a modifier is active (e.g. Ctrl held before focus or rapid
+            // synthetic dictation paste) without a prior keydown, hold it across keydown..keyup
+            // instead of releasing it in the same SendInput batch (which flips GetAsyncKeyState
+            // to UP before target apps process WM_KEYDOWN and causes bare 'v' instead of Ctrl+V).
+            if ctrl && !mods.ctrl() && !mods.synth_ctrl {
+                seq.push((0xA2, true));
+                mods.synth_ctrl = true;
+            }
+            if alt && !mods.alt() && !mods.synth_alt {
+                seq.push((0xA4, true));
+                mods.synth_alt = true;
+            }
+            if shift && !mods.shift() && !mods.synth_shift {
+                seq.push((0xA0, true));
+                mods.synth_shift = true;
+            }
+            if meta && !mods.meta() && !mods.synth_meta {
+                seq.push((0x5B, true));
+                mods.synth_meta = true;
+            }
+            seq.push((vk, true));
+            return WinKeyAction::Vk(seq);
+        } else {
+            let mut seq: Vec<(u16, bool)> = Vec::with_capacity(5);
+            seq.push((vk, false));
+            mods.drain_synth_releases(&mut seq);
+            return WinKeyAction::Vk(seq);
+        }
+    } else if pressed {
+        if let Some(ch) = printable_single_char(key) {
+            return WinKeyAction::Unicode(ch);
+        }
+    }
+    WinKeyAction::None
+}
+
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
 fn win_handle_key_event(
@@ -816,75 +995,10 @@ fn win_handle_key_event(
     shift: bool,
     meta: bool,
 ) {
-    if mods.update_from_code(code, pressed) {
-        if let Some(vk) = dom_code_to_windows_vk(code) {
-            win_send_vk_inputs(&[(vk, pressed)]);
-        }
-        return;
-    }
-
-    let physical_vk = dom_code_to_windows_vk(code);
-    if let Some(ch) =
-        prefer_unicode_char_injection(code, key, ctrl, alt, meta, physical_vk.is_some())
-    {
-        if pressed {
-            let mut utf8 = [0u8; 4];
-            win_send_unicode_str(ch.encode_utf8(&mut utf8));
-        }
-        return;
-    }
-
-    if let Some(vk) = physical_vk {
-        if pressed {
-            let mut seq: Vec<(u16, bool)> = Vec::with_capacity(6);
-            // If browser reports a modifier is active (e.g. Shift held before focus, or mobile
-            // sticky modifier) but we haven't seen its keydown, synthesize it around this press.
-            let synth_ctrl = ctrl && !mods.ctrl();
-            let synth_alt = alt && !mods.alt();
-            let synth_shift = shift && !mods.shift();
-            let synth_meta = meta && !mods.meta();
-            // If a stale Shift is still held when the browser explicitly says Shift is UP, heal it.
-            if !shift && mods.shift() {
-                if mods.lshift {
-                    seq.push((0xA0, false));
-                    mods.lshift = false;
-                }
-                if mods.rshift {
-                    seq.push((0xA1, false));
-                    mods.rshift = false;
-                }
-            }
-            if synth_ctrl {
-                seq.push((0xA2, true));
-            }
-            if synth_alt {
-                seq.push((0xA4, true));
-            }
-            if synth_shift {
-                seq.push((0xA0, true));
-            }
-            if synth_meta {
-                seq.push((0x5B, true));
-            }
-            seq.push((vk, true));
-            if synth_meta {
-                seq.push((0x5B, false));
-            }
-            if synth_shift {
-                seq.push((0xA0, false));
-            }
-            if synth_alt {
-                seq.push((0xA4, false));
-            }
-            if synth_ctrl {
-                seq.push((0xA2, false));
-            }
-            win_send_vk_inputs(&seq);
-        } else {
-            win_send_vk_inputs(&[(vk, false)]);
-        }
-    } else if pressed {
-        if let Some(ch) = printable_single_char(key) {
+    match win_plan_key_event(mods, code, key, pressed, ctrl, alt, shift, meta) {
+        WinKeyAction::None => {}
+        WinKeyAction::Vk(seq) => win_send_vk_inputs(&seq),
+        WinKeyAction::Unicode(ch) => {
             let mut utf8 = [0u8; 4];
             win_send_unicode_str(ch.encode_utf8(&mut utf8));
         }
@@ -1661,5 +1775,50 @@ mod tests {
         assert!(!mods.ctrl());
         assert!(!mods.alt());
         assert!(!mods.meta());
+    }
+
+    #[test]
+    fn windows_ctrl_v_holds_synthetic_ctrl_until_v_keyup_and_heals_if_missed() {
+        let mut mods = HeldModifiers::default();
+        // Normal ordered Ctrl+V: Ctrl DOWN -> V DOWN -> V UP -> Ctrl UP
+        assert_eq!(
+            win_plan_key_event(&mut mods, "ControlLeft", "Control", true, true, false, false, false),
+            WinKeyAction::Vk(vec![(0xA2, true)])
+        );
+        assert_eq!(
+            win_plan_key_event(&mut mods, "KeyV", "v", true, true, false, false, false),
+            WinKeyAction::Vk(vec![(b'V' as u16, true)])
+        );
+        assert_eq!(
+            win_plan_key_event(&mut mods, "KeyV", "v", false, true, false, false, false),
+            WinKeyAction::Vk(vec![(b'V' as u16, false)])
+        );
+        assert_eq!(
+            win_plan_key_event(&mut mods, "ControlLeft", "Control", false, false, false, false, false),
+            WinKeyAction::Vk(vec![(0xA2, false)])
+        );
+
+        // Missing Ctrl DOWN (e.g. rapid synthetic dictation paste): Ctrl MUST stay held across V DOWN
+        // and release only after V UP so GetAsyncKeyState(VK_CONTROL) stays true for the target app.
+        assert_eq!(
+            win_plan_key_event(&mut mods, "KeyV", "v", true, true, false, false, false),
+            WinKeyAction::Vk(vec![(0xA2, true), (b'V' as u16, true)])
+        );
+        assert_eq!(
+            win_plan_key_event(&mut mods, "KeyV", "v", false, false, false, false, false),
+            WinKeyAction::Vk(vec![(b'V' as u16, false), (0xA2, false)])
+        );
+        assert!(!mods.synth_ctrl);
+
+        // If V UP was ever dropped, a subsequent non-ctrl key press heals synthetic Ctrl first.
+        assert_eq!(
+            win_plan_key_event(&mut mods, "KeyV", "v", true, true, false, false, false),
+            WinKeyAction::Vk(vec![(0xA2, true), (b'V' as u16, true)])
+        );
+        assert_eq!(
+            win_plan_key_event(&mut mods, "KeyA", "a", true, false, false, false, false),
+            WinKeyAction::Vk(vec![(0xA2, false), (b'A' as u16, true)])
+        );
+        assert!(!mods.synth_ctrl);
     }
 }

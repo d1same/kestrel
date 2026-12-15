@@ -10,9 +10,9 @@ use crate::auth::AuthManager;
 use crate::db::{Database, StoredAuthSession};
 use crate::state::{AppState, OutgoingWs, WsTicketEntry};
 use axum::{
-    body::Bytes,
+    body::Body,
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -178,7 +178,7 @@ const MANAGED_BINS: &[&str] = &[
     "kestrel-quicksupport.exe",
     "Kestrel-Console-Setup.exe",
     "Kestrel-Console-macOS.dmg",
-    "kestrel-agent_0.3.3_amd64.deb",
+    "kestrel-agent_0.3.4_amd64.deb",
     "kestrel-android.apk",
     "kestrel-desktop.exe",
     "kestrel-desktop-macos",
@@ -196,14 +196,23 @@ fn extract_bearer(headers: &HeaderMap) -> Option<String> {
 pub(crate) fn extract_client_ip(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
     let peer = addr.ip();
     if state.trusted_proxies.contains(&peer) {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            // Walk from rightmost hop backwards to find the first untrusted valid IpAddr
-            for part in xff.rsplit(',') {
-                let trimmed = part.trim();
-                if let Ok(parsed) = trimmed.parse::<IpAddr>() {
-                    if !state.trusted_proxies.contains(&parsed) {
-                        return parsed.to_string();
+        // Concatenate ALL X-Forwarded-For header instances in order and walk from the rightmost
+        // hop backwards so duplicate X-Forwarded-For headers cannot bypass IP rate limits.
+        let mut hops: Vec<&str> = Vec::new();
+        for val in headers.get_all("x-forwarded-for") {
+            if let Ok(s) = val.to_str() {
+                for part in s.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        hops.push(trimmed);
                     }
+                }
+            }
+        }
+        for part in hops.into_iter().rev() {
+            if let Ok(parsed) = part.parse::<IpAddr>() {
+                if !state.trusted_proxies.contains(&parsed) {
+                    return parsed.to_string();
                 }
             }
         }
@@ -359,6 +368,84 @@ pub(crate) fn resolve_auth_req(
     query_token: Option<&str>,
 ) -> Option<ResolvedAuth> {
     resolve_auth_with_peer(state, headers, query_token, Some(addr.ip()), true)
+}
+
+/// Strict authentication resolver that NEVER accepts reverse-proxy SSO headers.
+/// Required for privileged handlers inside `/api/downloads/*` because Pangolin/Traefik
+/// deployments configure a Path Bypass Rule on `/api/downloads/*`.
+fn resolve_auth_no_proxy(
+    state: &AppState,
+    headers: &HeaderMap,
+    addr: SocketAddr,
+    query_token: Option<&str>,
+) -> Option<ResolvedAuth> {
+    resolve_auth_with_peer(state, headers, query_token, Some(addr.ip()), false)
+}
+
+fn origin_host_port(origin: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(origin.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    match parsed.port() {
+        Some(p) => Some(format!("{}:{}", host, p)),
+        None => Some(host),
+    }
+}
+
+fn is_same_origin_request(state: &AppState, headers: &HeaderMap) -> bool {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if sfs.trim().eq_ignore_ascii_case("cross-site") {
+            return false;
+        }
+    }
+    let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(origin_hp) = origin_host_port(origin_raw) else {
+        return false;
+    };
+    if let Some(host_raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let host_norm = host_raw.trim().to_ascii_lowercase();
+        let host_only = host_norm
+            .strip_suffix(":443")
+            .or_else(|| host_norm.strip_suffix(":80"))
+            .unwrap_or(&host_norm);
+        if origin_hp == host_norm || origin_hp == host_only {
+            return true;
+        }
+    }
+    if let Some(ref pub_url) = state.public_base_url {
+        if let Some(pub_hp) = origin_host_port(pub_url) {
+            if origin_hp == pub_hp {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn csrf_origin_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let is_state_changing = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if is_state_changing
+        && req.uri().path().starts_with("/api/")
+        && !is_same_origin_request(&state, req.headers())
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "cross-origin request blocked" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -1593,7 +1680,7 @@ async fn api_list_downloads(
             "agent-linux-deb",
             "Kestrel Host Agent — Linux Package (.deb)",
             "Debian / Ubuntu x64",
-            "kestrel-agent_0.3.3_amd64.deb",
+            "kestrel-agent_0.3.4_amd64.deb",
             "Installs kestrel-agent + systemd background auto-start service on Linux desktops or servers you want to reach anytime.",
         ),
         (
@@ -1688,7 +1775,7 @@ async fn api_sync_bundled_bins(
     headers: HeaderMap,
     body: Option<Json<SyncBinsReq>>,
 ) -> Response {
-    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
+    let Some(auth) = resolve_auth_no_proxy(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let user = auth.username;
@@ -1716,7 +1803,7 @@ async fn api_create_download_ticket(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if resolve_auth_req(&state, &headers, addr, None).is_none() {
+    if resolve_auth_no_proxy(&state, &headers, addr, None).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let now = Utc::now();
@@ -1771,19 +1858,26 @@ async fn api_download_helper(
         for &bin in MANAGED_BINS {
             let (available, size_bytes, sha256, source, _) = inspect_bin(&state, bin);
             if available {
-                entries.insert(
-                    bin.to_string(),
-                    serde_json::json!({
-                        "filename": bin,
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "size_bytes": size_bytes,
-                        "sha256": sha256,
-                        "source": source,
-                        // Use relative same-origin path so agents/consoles connected via Tailscale,
-                        // LAN, or Pangolin never fail same-origin validation due to KESTREL_PUBLIC_URL.
-                        "download_url": format!("/api/downloads/{}", bin),
-                    }),
-                );
+                let sig_name = format!("{}.sig", bin);
+                let signature_b64 = std::fs::read_to_string(state.bin_dir.join(&sig_name))
+                    .or_else(|_| std::fs::read_to_string(state.bundled_bin_dir.join(&sig_name)))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let mut entry = serde_json::json!({
+                    "filename": bin,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "size_bytes": size_bytes,
+                    "sha256": sha256,
+                    "source": source,
+                    // Use relative same-origin path so agents/consoles connected via Tailscale,
+                    // LAN, or Pangolin never fail same-origin validation due to KESTREL_PUBLIC_URL.
+                    "download_url": format!("/api/downloads/{}", bin),
+                });
+                if let (Some(sig), Some(obj)) = (signature_b64, entry.as_object_mut()) {
+                    obj.insert("signature_b64".into(), serde_json::Value::String(sig));
+                }
+                entries.insert(bin.to_string(), entry);
             }
         }
         return Json(serde_json::json!({
@@ -1800,7 +1894,7 @@ async fn api_download_helper(
         "Kestrel-HostAgent-Setup.exe",
         "Kestrel-Console-macOS.dmg",
         "Kestrel-macOS.dmg",
-        "kestrel-agent_0.3.3_amd64.deb",
+        "kestrel-agent_0.3.4_amd64.deb",
         "kestrel-desktop.exe",
         "kestrel-desktop-macos",
         "kestrel-desktop-linux",
@@ -1813,8 +1907,8 @@ async fn api_download_helper(
     ];
 
     let is_ticket_authed = consume_download_ticket(&state, q.ticket.as_deref());
-    let is_admin_authed =
-        is_ticket_authed || resolve_auth_req(&state, &headers, addr, q.token.as_deref()).is_some();
+    let is_admin_authed = is_ticket_authed
+        || resolve_auth_no_proxy(&state, &headers, addr, q.token.as_deref()).is_some();
 
     if allowed_bins.contains(&filename.as_str()) {
         let actual_name = match filename.as_str() {
@@ -1917,8 +2011,8 @@ async fn api_download_helper(
             "PASTE_ENROLL_TOKEN".to_string()
         };
         let ps1 = format!(
-            "$ErrorActionPreference = 'Stop'\r\n$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\r\n$installDir = if ($isAdmin) {{ Join-Path $env:ProgramFiles 'Kestrel Host Agent' }} else {{ Join-Path $env:LOCALAPPDATA 'Kestrel' }}\r\nNew-Item -ItemType Directory -Force -Path $installDir | Out-Null\r\n$exe = Join-Path $installDir 'kestrel-agent.exe'\r\nif ($isAdmin -and (Test-Path $exe)) {{ & $exe --stop-service 2>$null | Out-Null; Start-Sleep -Milliseconds 400 }}\r\nStop-Process -Name 'kestrel-agent' -Force -ErrorAction SilentlyContinue\r\nStart-Sleep -Milliseconds 300\r\nRemove-Item -Force (Join-Path $installDir 'kestrel-agent.exe*.old') -ErrorAction SilentlyContinue\r\n$tmpExe = Join-Path $installDir '.kestrel-agent.download.exe'\r\nWrite-Host 'Downloading kestrel-agent.exe...' -ForegroundColor Cyan\r\nInvoke-WebRequest -Uri '{}/api/downloads/kestrel-agent.exe' -OutFile $tmpExe\r\n$hdr = [IO.File]::ReadAllBytes($tmpExe)\r\nif ($hdr.Length -lt 1024 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {{ Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue; throw 'Downloaded file is not a valid Windows executable (check Pangolin bypass for /api/downloads/*)' }}\r\nMove-Item -Force $tmpExe $exe\r\n$cfgJson = @{{ server = '{}'; token = '{}'; name = '' }} | ConvertTo-Json\r\n$utf8NoBom = [Text.UTF8Encoding]::new($false)\r\n[IO.File]::WriteAllText((Join-Path $installDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\nif ($isAdmin) {{\r\n  $svcDir = Join-Path $env:ProgramData 'Kestrel'\r\n  New-Item -ItemType Directory -Force -Path $svcDir | Out-Null\r\n  [IO.File]::WriteAllText((Join-Path $svcDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\n  $oldId = Join-Path $env:APPDATA 'kestrel\\kestrel-agent\\config\\identity.json'\r\n  $svcId = Join-Path $svcDir 'agent-identity.json'\r\n  if ((Test-Path $oldId) -and -not (Test-Path $svcId)) {{ Copy-Item $oldId $svcId -Force }}\r\n  Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'KestrelHostAgent' -ErrorAction SilentlyContinue\r\n  Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{9F4E2B71-6A1C-4E33-8D20-4B9A1F7C2002}}_is1' -Recurse -Force -ErrorAction SilentlyContinue\r\n  Unregister-ScheduledTask -TaskName 'KestrelHostAgent' -Confirm:$false -ErrorAction SilentlyContinue\r\n  foreach ($oldDir in @((Join-Path $env:LOCALAPPDATA 'Programs\\Kestrel Host Agent'), (Join-Path $env:LOCALAPPDATA 'Kestrel'))) {{ if ((Test-Path $oldDir) -and ($oldDir -ne $installDir)) {{ Remove-Item -Recurse -Force $oldDir -ErrorAction SilentlyContinue }} }}\r\n  & $exe --install-service\r\n  Write-Host 'Kestrel Host Agent installed as Windows Boot Service (online even at Login Screen after reboot)!' -ForegroundColor Green\r\n}} else {{\r\n  $action = New-ScheduledTaskAction -Execute $exe -Argument '--server \"{}\" --token \"{}\" --background'\r\n  $trigger = New-ScheduledTaskTrigger -AtLogOn\r\n  Register-ScheduledTask -TaskName 'KestrelHostAgent' -Action $action -Trigger $trigger -Force | Out-Null\r\n  Start-Process -FilePath $exe -ArgumentList '--server','{}','--token','{}','--background' -WindowStyle Hidden\r\n  Write-Host 'Kestrel Host Agent installed (user-logon mode). Re-run PowerShell as Administrator to install the pre-login Boot Service.' -ForegroundColor Green\r\n}}\r\n",
-            base_url, ws_url, enroll_tok, ws_url, enroll_tok, ws_url, enroll_tok
+            "$ErrorActionPreference = 'Stop'\r\n$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\r\n$installDir = if ($isAdmin) {{ Join-Path $env:ProgramFiles 'Kestrel Host Agent' }} else {{ Join-Path $env:LOCALAPPDATA 'Kestrel' }}\r\nNew-Item -ItemType Directory -Force -Path $installDir | Out-Null\r\n$exe = Join-Path $installDir 'kestrel-agent.exe'\r\nif ($isAdmin -and (Test-Path $exe)) {{ & $exe --stop-service 2>$null | Out-Null; Start-Sleep -Milliseconds 400 }}\r\nStop-Process -Name 'kestrel-agent' -Force -ErrorAction SilentlyContinue\r\nStart-Sleep -Milliseconds 300\r\nRemove-Item -Force (Join-Path $installDir 'kestrel-agent.exe*.old') -ErrorAction SilentlyContinue\r\n$tmpExe = Join-Path $installDir '.kestrel-agent.download.exe'\r\nWrite-Host 'Downloading kestrel-agent.exe...' -ForegroundColor Cyan\r\nInvoke-WebRequest -Uri '{}/api/downloads/kestrel-agent.exe' -OutFile $tmpExe\r\n$hdr = [IO.File]::ReadAllBytes($tmpExe)\r\nif ($hdr.Length -lt 1024 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {{ Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue; throw 'Downloaded file is not a valid Windows executable (check Pangolin bypass for /api/downloads/*)' }}\r\nMove-Item -Force $tmpExe $exe\r\n$cfgJson = @{{ server = '{}'; token = '{}'; name = '' }} | ConvertTo-Json\r\n$utf8NoBom = [Text.UTF8Encoding]::new($false)\r\nif ($isAdmin) {{\r\n  $svcDir = Join-Path $env:ProgramData 'Kestrel'\r\n  New-Item -ItemType Directory -Force -Path $svcDir | Out-Null\r\n  $icacls = Join-Path $env:SystemRoot 'System32\\icacls.exe'\r\n  & $icacls $svcDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null\r\n  if ($LASTEXITCODE -ne 0) {{ throw 'Failed to secure C:\\ProgramData\\Kestrel NTFS ACLs' }}\r\n  [IO.File]::WriteAllText((Join-Path $svcDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\n  $oldId = Join-Path $env:APPDATA 'kestrel\\kestrel-agent\\config\\identity.json'\r\n  $svcId = Join-Path $svcDir 'agent-identity.json'\r\n  if ((Test-Path $oldId) -and -not (Test-Path $svcId)) {{ Copy-Item $oldId $svcId -Force }}\r\n  & $icacls (Join-Path $svcDir 'agent-config.json') /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null\r\n  if (Test-Path $svcId) {{ & $icacls $svcId /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null }}\r\n  Remove-Item -Force (Join-Path $installDir 'agent-config.json') -ErrorAction SilentlyContinue\r\n  Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'KestrelHostAgent' -ErrorAction SilentlyContinue\r\n  Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{9F4E2B71-6A1C-4E33-8D20-4B9A1F7C2002}}_is1' -Recurse -Force -ErrorAction SilentlyContinue\r\n  Unregister-ScheduledTask -TaskName 'KestrelHostAgent' -Confirm:$false -ErrorAction SilentlyContinue\r\n  foreach ($oldDir in @((Join-Path $env:LOCALAPPDATA 'Programs\\Kestrel Host Agent'), (Join-Path $env:LOCALAPPDATA 'Kestrel'))) {{ if ((Test-Path $oldDir) -and ($oldDir -ne $installDir)) {{ Remove-Item -Recurse -Force $oldDir -ErrorAction SilentlyContinue }} }}\r\n  & $exe --install-service\r\n  Write-Host 'Kestrel Host Agent installed as Windows Boot Service (online even at Login Screen after reboot)!' -ForegroundColor Green\r\n}} else {{\r\n  [IO.File]::WriteAllText((Join-Path $installDir 'agent-config.json'), $cfgJson, $utf8NoBom)\r\n  $action = New-ScheduledTaskAction -Execute $exe -Argument '--background'\r\n  $trigger = New-ScheduledTaskTrigger -AtLogOn\r\n  Register-ScheduledTask -TaskName 'KestrelHostAgent' -Action $action -Trigger $trigger -Force | Out-Null\r\n  Start-Process -FilePath $exe -ArgumentList '--background' -WindowStyle Hidden\r\n  Write-Host 'Kestrel Host Agent installed (user-logon mode). Re-run PowerShell as Administrator to install the pre-login Boot Service.' -ForegroundColor Green\r\n}}\r\n",
+            base_url, ws_url, enroll_tok
         );
         return (
             StatusCode::OK,
@@ -1970,9 +2064,11 @@ async fn api_download_helper(
     }
 
     if is_quick_cmd {
+        let (_, _, expected_sha, _, _) = inspect_bin(&state, "kestrel-quicksupport.exe");
+        let pin_sha = expected_sha.unwrap_or_default();
         let script = format!(
-            "@echo off\r\nsetlocal\r\ntitle Kestrel Quick Support\r\necho Starting Kestrel Quick Support (Zero-Install E2EE)...\r\nset \"KESTREL_SERVER={}\"\r\nset \"KESTREL_TOKEN={}\"\r\nset \"BIN=%TEMP%\\KestrelQuickSupport.exe\"\r\nif exist kestrel-quicksupport.exe (\r\n  kestrel-quicksupport.exe --server \"%KESTREL_SERVER%\" --token \"%KESTREL_TOKEN%\"\r\n  exit /b %errorlevel%\r\n)\r\necho Downloading KestrelQuickSupport.exe from {} ...\r\ncurl -fSL -o \"%BIN%\" \"{}/api/downloads/kestrel-quicksupport.exe?token={}\"\r\nif errorlevel 1 (\r\n  del /q \"%BIN%\" 2>nul\r\n  echo.\r\n  echo [ERROR] Could not download KestrelQuickSupport.exe.\r\n  echo Make sure kestrel-quicksupport.exe is available in /bins\r\n  echo and /api/downloads/* is allowed through Pangolin/proxy.\r\n  pause\r\n  exit /b 1\r\n)\r\npowershell -NoProfile -Command \"$b=[IO.File]::ReadAllBytes('%BIN%'); if ($b.Length -lt 1024 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) {{ exit 1 }}\"\r\nif errorlevel 1 (\r\n  del /q \"%BIN%\" 2>nul\r\n  echo.\r\n  echo [ERROR] Downloaded file was not a valid Windows executable (likely blocked by SSO login page).\r\n  echo Add a Pangolin bypass rule for /api/downloads/*, /api/public/*, /help/*, and /ws/agent.\r\n  pause\r\n  exit /b 1\r\n)\r\n\"%BIN%\" --server \"%KESTREL_SERVER%\" --token \"%KESTREL_TOKEN%\"\r\n",
-            ws_url, token, base_url, base_url, token
+            "@echo off\r\nsetlocal\r\ntitle Kestrel Quick Support\r\necho Starting Kestrel Quick Support (Zero-Install E2EE)...\r\nset \"KESTREL_SERVER={}\"\r\nset \"KESTREL_TOKEN={}\"\r\nset \"KSL_DIR=%LOCALAPPDATA%\\KestrelQuickSupport\"\r\nif not exist \"%KSL_DIR%\" mkdir \"%KSL_DIR%\"\r\nset \"BIN=%KSL_DIR%\\KestrelQuickSupport.exe\"\r\necho Downloading KestrelQuickSupport.exe from {} ...\r\n\"%SystemRoot%\\System32\\curl.exe\" -fSL -o \"%BIN%\" \"{}/api/downloads/kestrel-quicksupport.exe?token={}\"\r\nif errorlevel 1 (\r\n  del /q \"%BIN%\" 2>nul\r\n  echo.\r\n  echo [ERROR] Could not download KestrelQuickSupport.exe.\r\n  echo Make sure kestrel-quicksupport.exe is available in /bins\r\n  echo and /api/downloads/* is allowed through Pangolin/proxy.\r\n  pause\r\n  exit /b 1\r\n)\r\n\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -Command \"$b=[IO.File]::ReadAllBytes('%BIN%'); if ($b.Length -lt 1024 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) {{ exit 1 }}; $exp='{}'; if ($exp.Length -eq 64) {{ $got=(Get-FileHash -Algorithm SHA256 -Path '%BIN%').Hash.ToLowerInvariant(); if ($got -ne $exp.ToLowerInvariant()) {{ exit 2 }} }}\"\r\nif errorlevel 1 (\r\n  del /q \"%BIN%\" 2>nul\r\n  echo.\r\n  echo [ERROR] Downloaded file failed executable or SHA-256 verification.\r\n  echo Add a Pangolin bypass rule for /api/downloads/*, /api/public/*, /help/*, and /ws/agent.\r\n  pause\r\n  exit /b 1\r\n)\r\n\"%BIN%\" --server \"%KESTREL_SERVER%\" --token \"%KESTREL_TOKEN%\"\r\n",
+            ws_url, token, base_url, base_url, token, pin_sha
         );
         return (
             StatusCode::OK,
@@ -2011,9 +2107,11 @@ async fn api_upload_binary(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(filename): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
+    // Authenticate and validate filename BEFORE buffering up to 64 MiB of upload bytes into RAM,
+    // and never trust reverse-proxy SSO headers inside the bypassed `/api/downloads/*` prefix.
+    let Some(auth) = resolve_auth_no_proxy(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let user = auth.username;
@@ -2024,6 +2122,13 @@ async fn api_upload_binary(
         )
             .into_response();
     }
+    let Ok(body) = axum::body::to_bytes(body, 64 * 1024 * 1024).await else {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "binary upload exceeds 64 MiB limit" })),
+        )
+            .into_response();
+    };
     if body.len() < 1024 {
         return (
             StatusCode::BAD_REQUEST,
@@ -2087,6 +2192,9 @@ async fn ws_client_upgrade(
     headers: HeaderMap,
     Query(q): Query<WsTokenQuery>,
 ) -> Response {
+    if !is_same_origin_request(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     // Prefer single-use short-lived WS ticket (keeps vault bearer token out of proxy URL logs)
     let resolved = if let Some(ticket) = q.ticket.as_deref().filter(|t| is_valid_hex_token(t)) {
         match state.ws_tickets.remove(ticket) {
@@ -2214,6 +2322,7 @@ async fn main() -> anyhow::Result<()> {
         bin_dir,
         bundled_bin_dir,
         argon2_sem: Arc::new(tokio::sync::Semaphore::new(3)),
+        unauth_agent_sem: Arc::new(tokio::sync::Semaphore::new(64)),
         download_tickets: dashmap::DashMap::new(),
         ws_tickets: dashmap::DashMap::new(),
         sha256_cache: dashmap::DashMap::new(),
@@ -2279,6 +2388,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/audit-logs", get(api_audit_logs))
         .route("/ws/agent", get(ws_agent_upgrade))
         .route("/ws/client", get(ws_client_upgrade))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            csrf_origin_middleware,
+        ))
         .with_state(state);
 
     let index_file = web_dir.join("index.html");
@@ -2399,8 +2512,8 @@ fn render_macos_install_script(
             "  <key>CFBundleName</key><string>Kestrel Host Agent</string>\n",
             "  <key>CFBundleDisplayName</key><string>Kestrel Host Agent</string>\n",
             "  <key>CFBundleIdentifier</key><string>io.kestrel.agent</string>\n",
-            "  <key>CFBundleVersion</key><string>0.3.3</string>\n",
-            "  <key>CFBundleShortVersionString</key><string>0.3.3</string>\n",
+            "  <key>CFBundleVersion</key><string>0.3.4</string>\n",
+            "  <key>CFBundleShortVersionString</key><string>0.3.4</string>\n",
             "  <key>CFBundleExecutable</key><string>kestrel-agent</string>\n",
             "  <key>CFBundlePackageType</key><string>APPL</string>\n",
             "  <key>LSUIElement</key><true/>\n",
@@ -2411,27 +2524,32 @@ fn render_macos_install_script(
             "EOF\n",
             "for OLD_ID in \"$HOME/Library/Application Support/io.kestrel.kestrel-agent/identity.json\" \"$HOME/Library/Application Support/io.kestrel.kestrel-agent/agent-identity.json\"; do\n",
             "  if [ -f \"$OLD_ID\" ] && [ ! -f \"$SYS_DATA/agent-identity.json\" ]; then\n",
-            "    sudo cp \"$OLD_ID\" \"$SYS_DATA/agent-identity.json\"\n",
+            "    sudo install -o root -g wheel -m 600 \"$OLD_ID\" \"$SYS_DATA/agent-identity.json\"\n",
             "  fi\n",
             "done\n",
-            "sudo chown -R \"$CUR_USER\":staff \"$APP_DIR\" \"$SYS_DATA\"\n",
-            "sudo chmod 775 \"$SYS_DATA\"\n",
-            "[ -f \"$SYS_DATA/agent-identity.json\" ] && sudo chmod 660 \"$SYS_DATA/agent-identity.json\" || true\n",
-            "xattr -dr com.apple.quarantine \"$APP_DIR\" 2>/dev/null || true\n",
-            "# Provision a persistent local code-signing identity so macOS TCC permissions survive future updates!\n",
+            "# Lock .app and system data strictly to root:wheel so LoginWindow (root) and Aqua LaunchAgents cannot be hijacked by unprivileged users\n",
+            "sudo chown -R root:wheel \"$APP_DIR\" \"$SYS_DATA\"\n",
+            "sudo chmod -R go-w \"$APP_DIR\"\n",
+            "sudo chmod 700 \"$SYS_DATA\"\n",
+            "[ -f \"$SYS_DATA/agent-identity.json\" ] && sudo chmod 600 \"$SYS_DATA/agent-identity.json\" || true\n",
+            "sudo xattr -dr com.apple.quarantine \"$APP_DIR\" 2>/dev/null || true\n",
+            "# Write server URL and fleet enroll token into root-only 0600 agent-config.json (never in world-readable plist ProgramArguments!)\n",
+            "sudo sh -c 'umask 077; printf '\''{{\"server\":\"%s\",\"token\":\"%s\",\"name\":\"\"}}\\n'\'' \"$1\" \"$2\" > \"$3/agent-config.json\" && chown root:wheel \"$3/agent-config.json\" && chmod 600 \"$3/agent-config.json\"' _ '{}' '{}' \"$SYS_DATA\"\n",
+            "# Provision a persistent root-only local code-signing identity so macOS TCC permissions survive future updates without exposing the private key to non-root processes\n",
             "CERT_CREATED=0\n",
             "HAS_SIGN_CERT=0\n",
-            "if [ -f \"$SIGN_KC\" ] && [ -f \"$SIGN_PASS\" ]; then\n",
-            "  security unlock-keychain -p \"$(cat \"$SIGN_PASS\")\" \"$SIGN_KC\" 2>/dev/null || true\n",
-            "  if security find-identity -v -p codesigning \"$SIGN_KC\" 2>/dev/null | grep -q \"$CERT_CN\"; then\n",
+            "if sudo test -f \"$SIGN_KC\" && sudo test -f \"$SIGN_PASS\"; then\n",
+            "  sudo sh -c 'security unlock-keychain -p \"$(cat \"$1\")\" \"$2\"' _ \"$SIGN_PASS\" \"$SIGN_KC\" 2>/dev/null || true\n",
+            "  if sudo security find-identity -v -p codesigning \"$SIGN_KC\" 2>/dev/null | grep -q \"$CERT_CN\"; then\n",
             "    HAS_SIGN_CERT=1\n",
             "  fi\n",
             "fi\n",
             "if [ \"$HAS_SIGN_CERT\" -eq 0 ]; then\n",
-            "  echo \"Creating persistent local signing identity ('$CERT_CN') so macOS permissions never reset on update...\"\n",
-            "  TMP_SIGN=\"$(mktemp -d)\"\n",
+            "  echo \"Creating persistent root-only signing identity ('$CERT_CN') so macOS permissions never reset on update...\"\n",
+            "  TMP_SIGN=\"$(sudo mktemp -d)\"\n",
+            "  sudo chmod 700 \"$TMP_SIGN\"\n",
             "  KC_PASS=\"$(openssl rand -hex 24)\"\n",
-            "  cat > \"$TMP_SIGN/cert.cnf\" <<'EOF'\n",
+            "  sudo tee \"$TMP_SIGN/cert.cnf\" >/dev/null <<'EOF'\n",
             "[req]\n",
             "distinguished_name = dn\n",
             "x509_extensions = v3_ext\n",
@@ -2444,40 +2562,26 @@ fn render_macos_install_script(
             "keyUsage = critical,digitalSignature\n",
             "extendedKeyUsage = critical,codeSigning\n",
             "EOF\n",
-            "  if openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -keyout \"$TMP_SIGN/k.key\" -out \"$TMP_SIGN/k.crt\" -config \"$TMP_SIGN/cert.cnf\" 2>/dev/null && \\\n",
-            "     (openssl pkcs12 -export -legacy -in \"$TMP_SIGN/k.crt\" -inkey \"$TMP_SIGN/k.key\" -out \"$TMP_SIGN/k.p12\" -passout \"pass:$KC_PASS\" 2>/dev/null || \\\n",
-            "      openssl pkcs12 -export -in \"$TMP_SIGN/k.crt\" -inkey \"$TMP_SIGN/k.key\" -out \"$TMP_SIGN/k.p12\" -passout \"pass:$KC_PASS\" 2>/dev/null); then\n",
-            "    rm -f \"$SIGN_KC\" \"$SIGN_PASS\"\n",
-            "    sudo security delete-certificate -c \"$CERT_CN\" /Library/Keychains/System.keychain 2>/dev/null || true\n",
-            "    if security create-keychain -p \"$KC_PASS\" \"$SIGN_KC\" && \\\n",
-            "       security set-keychain-settings \"$SIGN_KC\" && \\\n",
-            "       security unlock-keychain -p \"$KC_PASS\" \"$SIGN_KC\" && \\\n",
-            "       security import \"$TMP_SIGN/k.p12\" -k \"$SIGN_KC\" -f pkcs12 -P \"$KC_PASS\" -T /usr/bin/codesign -A >/dev/null && \\\n",
-            "       sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain \"$TMP_SIGN/k.crt\"; then\n",
-            "      security set-key-partition-list -S apple-tool:,apple: -s -k \"$KC_PASS\" \"$SIGN_KC\" >/dev/null 2>&1 || true\n",
-            "      KCS=()\n",
-            "      while IFS= read -r kc_line; do\n",
-            "        kc_clean=\"$(printf '%s' \"$kc_line\" | sed 's/^[[:space:]]*\"//; s/\"[[:space:]]*$//')\"\n",
-            "        [ -n \"$kc_clean\" ] && [ \"$kc_clean\" != \"$SIGN_KC\" ] && KCS+=(\"$kc_clean\")\n",
-            "      done < <(security list-keychains -d user 2>/dev/null || true)\n",
-            "      security list-keychains -d user -s \"$SIGN_KC\" ${{KCS[@]+\"${{KCS[@]}}\"}} 2>/dev/null || true\n",
-            "      (umask 077; printf '%s' \"$KC_PASS\" > \"$SIGN_PASS\")\n",
-            "      chmod 600 \"$SIGN_KC\" \"$SIGN_PASS\"\n",
+            "  if sudo sh -c 'umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -keyout \"$1/k.key\" -out \"$1/k.crt\" -config \"$1/cert.cnf\" 2>/dev/null && (openssl pkcs12 -export -legacy -in \"$1/k.crt\" -inkey \"$1/k.key\" -out \"$1/k.p12\" -passout \"env:KC_PASS\" 2>/dev/null || openssl pkcs12 -export -in \"$1/k.crt\" -inkey \"$1/k.key\" -out \"$1/k.p12\" -passout \"env:KC_PASS\" 2>/dev/null)' _ \"$TMP_SIGN\" <<<\"\" && \\\n",
+            "     sudo rm -f \"$SIGN_KC\" \"$SIGN_PASS\" && \\\n",
+            "     sudo security delete-certificate -c \"$CERT_CN\" /Library/Keychains/System.keychain 2>/dev/null || true; then\n",
+            "    if sudo KC_PASS=\"$KC_PASS\" sh -c 'umask 077; security create-keychain -p \"$KC_PASS\" \"$1\" && security set-keychain-settings \"$1\" && security unlock-keychain -p \"$KC_PASS\" \"$1\" && security import \"$2/k.p12\" -k \"$1\" -f pkcs12 -P \"$KC_PASS\" -T /usr/bin/codesign >/dev/null && security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain \"$2/k.crt\" && printf \"%s\" \"$KC_PASS\" > \"$3\" && chown root:wheel \"$1\" \"$3\" && chmod 600 \"$1\" \"$3\"' _ \"$SIGN_KC\" \"$TMP_SIGN\" \"$SIGN_PASS\"; then\n",
+            "      sudo KC_PASS=\"$KC_PASS\" sh -c 'security set-key-partition-list -S apple-tool:,apple: -s -k \"$KC_PASS\" \"$1\" >/dev/null 2>&1 || true' _ \"$SIGN_KC\"\n",
             "      HAS_SIGN_CERT=1\n",
             "      CERT_CREATED=1\n",
             "    fi\n",
             "  fi\n",
-            "  rm -rf \"$TMP_SIGN\"\n",
+            "  sudo rm -rf \"$TMP_SIGN\"\n",
             "fi\n",
             "SIGNED_OK=0\n",
             "if [ \"$HAS_SIGN_CERT\" -eq 1 ]; then\n",
-            "  security unlock-keychain -p \"$(cat \"$SIGN_PASS\")\" \"$SIGN_KC\" 2>/dev/null || true\n",
-            "  if codesign --force --deep --keychain \"$SIGN_KC\" --identifier io.kestrel.agent --sign \"$CERT_CN\" \"$APP_DIR\" 2>/dev/null; then\n",
+            "  sudo sh -c 'security unlock-keychain -p \"$(cat \"$1\")\" \"$2\"' _ \"$SIGN_PASS\" \"$SIGN_KC\" 2>/dev/null || true\n",
+            "  if sudo codesign --force --deep --keychain \"$SIGN_KC\" --identifier io.kestrel.agent --sign \"$CERT_CN\" \"$APP_DIR\" 2>/dev/null; then\n",
             "    SIGNED_OK=1\n",
             "  fi\n",
             "fi\n",
             "if [ \"$SIGNED_OK\" -eq 0 ]; then\n",
-            "  codesign --force --deep --identifier io.kestrel.agent --sign - \"$APP_DIR\" 2>/dev/null || true\n",
+            "  sudo codesign --force --deep --identifier io.kestrel.agent --sign - \"$APP_DIR\" 2>/dev/null || true\n",
             "  CERT_CREATED=1\n",
             "fi\n",
             "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$APP_DIR\" 2>/dev/null || true\n",
@@ -2504,15 +2608,13 @@ fn render_macos_install_script(
             "  <key>ProgramArguments</key>\n",
             "  <array>\n",
             "    <string>__BIN__</string>\n",
-            "    <string>--server</string><string>__WS__</string>\n",
-            "    <string>--token</string><string>__TOK__</string>\n",
             "    <string>--identity</string><string>__ID__</string>\n",
             "  </array>\n",
             "  <key>RunAtLoad</key><true/>\n",
             "  <key>KeepAlive</key><true/>\n",
             "</dict></plist>\n",
             "EOF\n",
-            "sudo sed -i '' \"s|__BIN__|$BIN|g; s|__WS__|{}|g; s|__TOK__|{}|g; s|__ID__|$SYS_DATA/agent-identity.json|g\" \"$PLIST\"\n",
+            "sudo sed -i '' \"s|__BIN__|$BIN|g; s|__ID__|$SYS_DATA/agent-identity.json|g\" \"$PLIST\"\n",
             "sudo chown root:wheel \"$PLIST\"\n",
             "sudo chmod 644 \"$PLIST\"\n",
             "TMP_STAT=\"$(mktemp)\"\n",
@@ -2622,9 +2724,10 @@ fn render_linux_install_script(
             "  systemctl --user stop kestrel-agent 2>/dev/null || true\n",
             "  sudo systemctl disable --now kestrel-agent 2>/dev/null || true\n",
             "  mkdir -p \"$HOME/.local/bin\" \"$HOME/.config/kestrel\" \"$HOME/.config/systemd/user\"\n",
+            "  chmod 700 \"$HOME/.config/kestrel\"\n",
             "  rm -f \"$HOME/.local/bin/kestrel-agent\"\n",
             "  mv \"$TMP_BIN\" \"$HOME/.local/bin/kestrel-agent\"\n",
-            "  printf 'KESTREL_SERVER=%s\\nKESTREL_TOKEN=%s\\n' '{}' '{}' > \"$HOME/.config/kestrel/agent.env\"\n",
+            "  (umask 077; printf 'KESTREL_SERVER=%s\\nKESTREL_TOKEN=%s\\n' '{}' '{}' > \"$HOME/.config/kestrel/agent.env\")\n",
             "  chmod 600 \"$HOME/.config/kestrel/agent.env\"\n",
             "  cat > \"$HOME/.config/systemd/user/kestrel-agent.service\" <<'EOF'\n",
             "[Unit]\n",
@@ -2648,20 +2751,21 @@ fn render_linux_install_script(
             "    echo \"Note (Wayland): Accept the desktop Screen Share portal prompt on first connect. For full mouse/keyboard input on Ubuntu/GNOME, X11 session is recommended.\"\n",
             "  fi\n",
             "else\n",
-            "  # Headless Linux server: cleanly replace binary and run as system-wide systemd boot service\n",
+            "  # Headless Linux server: install owned by root:root (0755) with 0700/0600 secrets and PrivateTmp=yes\n",
             "  sudo systemctl stop kestrel-agent 2>/dev/null || true\n",
             "  sudo rm -f /usr/local/bin/kestrel-agent\n",
-            "  sudo mv \"$TMP_BIN\" /usr/local/bin/kestrel-agent\n",
-            "  sudo chmod 755 /usr/local/bin/kestrel-agent\n",
-            "  sudo mkdir -p /etc/kestrel\n",
-            "  printf 'KESTREL_SERVER=%s\\nKESTREL_TOKEN=%s\\n' '{}' '{}' | sudo tee /etc/kestrel/agent.env >/dev/null\n",
-            "  sudo chmod 600 /etc/kestrel/agent.env\n",
+            "  sudo install -o root -g root -m 755 \"$TMP_BIN\" /usr/local/bin/kestrel-agent\n",
+            "  rm -f \"$TMP_BIN\"\n",
+            "  sudo install -d -o root -g root -m 700 /etc/kestrel\n",
+            "  sudo install -o root -g root -m 600 /dev/null /etc/kestrel/agent.env\n",
+            "  printf 'KESTREL_SERVER=%s\\nKESTREL_TOKEN=%s\\n' '{}' '{}' | sudo sh -c 'umask 077; cat > /etc/kestrel/agent.env && chown root:root /etc/kestrel/agent.env && chmod 600 /etc/kestrel/agent.env'\n",
             "  sudo tee /etc/systemd/system/kestrel-agent.service >/dev/null <<'EOF'\n",
             "[Unit]\n",
             "Description=Kestrel Zero-Port E2EE Remote Host Agent\n",
             "After=network-online.target\n",
             "[Service]\n",
             "Type=simple\n",
+            "PrivateTmp=yes\n",
             "EnvironmentFile=/etc/kestrel/agent.env\n",
             "ExecStart=/usr/local/bin/kestrel-agent\n",
             "Restart=always\n",
@@ -2778,6 +2882,12 @@ mod tests {
         assert!(script.contains("AssociatedBundleIdentifiers"));
         assert!(script.contains("signing.keychain-db"));
         assert!(script.contains("open -W -n \"$APP_DIR\" --args --check-permissions"));
+        assert!(script.contains("sudo chown -R root:wheel \"$APP_DIR\" \"$SYS_DATA\""));
+        assert!(script.contains("sudo chmod 700 \"$SYS_DATA\""));
+        assert!(!script.contains("chmod 775"));
+        assert!(!script.contains("chmod 660"));
+        assert!(!script.contains(" -A "));
+        assert!(!script.contains("<string>--token</string>"));
         assert!(!script.contains("{{"));
         assert!(!script.contains("}}"));
         let full_mac_script = render_macos_full_install_script(
@@ -2797,6 +2907,9 @@ mod tests {
             "ksl_testtoken123",
         );
         assert!(linux_script.contains("TMP_BIN="));
+        assert!(linux_script.contains("sudo install -o root -g root -m 755"));
+        assert!(linux_script.contains("sudo install -d -o root -g root -m 700 /etc/kestrel"));
+        assert!(linux_script.contains("PrivateTmp=yes"));
         assert!(!linux_script.contains("{{"));
         let full_linux_script = render_linux_full_install_script(
             "https://remote.example.com",

@@ -89,7 +89,10 @@ pub fn notify_incoming_chat(control: &AgentControl, sender: &str, text: &str) {
     }
     #[cfg(target_os = "linux")]
     {
-        // Only spawn desktop dialogs if a graphical session is active (never on headless servers)
+        // Never spawn desktop GUI dialogs as root (UID 0) or on headless servers without a display.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
             return;
         }
@@ -781,8 +784,10 @@ mod win32_tray {
         let chat_txt = wide("Open Support Chat...");
         AppendMenuW(menu, MF_STRING, ID_MENU_CHAT, chat_txt.as_ptr());
 
-        let reconn_txt = wide("Reconnect Now");
-        AppendMenuW(menu, MF_STRING, ID_MENU_RECONNECT, reconn_txt.as_ptr());
+        if !is_system {
+            let reconn_txt = wide("Reconnect Now");
+            AppendMenuW(menu, MF_STRING, ID_MENU_RECONNECT, reconn_txt.as_ptr());
+        }
 
         let update_txt = wide("Check for Update Now");
         AppendMenuW(menu, MF_STRING, ID_MENU_UPDATE, update_txt.as_ptr());
@@ -883,9 +888,11 @@ mod win32_tray {
                         return 0;
                     }
                     ID_MENU_RECONNECT => {
-                        if let Some(ctx) = TRAY_CTX.get() {
-                            ctx.control.set_paused(false);
-                            update_tray_tooltip(hwnd);
+                        if !is_system_service_child() {
+                            if let Some(ctx) = TRAY_CTX.get() {
+                                ctx.control.set_paused(false);
+                                update_tray_tooltip(hwnd);
+                            }
                         }
                         return 0;
                     }

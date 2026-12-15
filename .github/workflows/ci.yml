@@ -9,7 +9,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   rust-check:
@@ -204,7 +203,7 @@ jobs:
           name: bundle-linux
           retention-days: 7
           path: |
-            dist-installers/kestrel-agent_0.3.3_amd64.deb
+            dist-installers/kestrel-agent_0.3.4_amd64.deb
             dist-installers/kestrel-agent-linux
             dist-installers/kestrel-desktop-linux
 
@@ -246,6 +245,9 @@ jobs:
     name: Publish Unraid Docker Image (GHCR)
     needs: [rust-check, web-build, bundle-windows, bundle-macos, bundle-linux, bundle-android]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -265,7 +267,7 @@ jobs:
           test -f bundled-bins/Kestrel-Console-Setup.exe
           test -f bundled-bins/Kestrel-HostAgent-Setup.exe
           test -f bundled-bins/Kestrel-Console-macOS.dmg
-          test -f bundled-bins/kestrel-agent_0.3.3_amd64.deb
+          test -f bundled-bins/kestrel-agent_0.3.4_amd64.deb
           test -f bundled-bins/kestrel-android.apk
           test -f bundled-bins/kestrel-desktop.exe
           test -f bundled-bins/kestrel-desktop-macos

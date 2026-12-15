@@ -34,6 +34,7 @@ struct QuickSupportApp {
     view_control: bool,
     file_transfer: bool,
     clipboard: bool,
+    allow_audio: bool,
     chat_draft: String,
     copied_until: Option<Instant>,
     revoked: bool,
@@ -43,9 +44,16 @@ struct QuickSupportApp {
 impl QuickSupportApp {
     fn new(cli: Cli) -> Self {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        let exe_boot = std::env::current_exe()
-            .ok()
-            .and_then(|p| kestrel_proto::decode_bootstrap_from_path(&p));
+        let exe_boot = if std::env::var("KESTREL_ALLOW_FILENAME_BOOTSTRAP")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| kestrel_proto::decode_bootstrap_from_path(&p))
+        } else {
+            None
+        };
         let server_url = if cli.server != "ws://127.0.0.1:8443/ws/agent" {
             cli.server.clone()
         } else if let Some(ref b) = exe_boot {
@@ -69,6 +77,7 @@ impl QuickSupportApp {
             view_control: true,
             file_transfer: false,
             clipboard: true,
+            allow_audio: false,
             chat_draft: String::new(),
             copied_until: None,
             revoked: false,
@@ -87,7 +96,7 @@ impl QuickSupportApp {
             clipboard: self.clipboard,
             file_transfer: self.file_transfer,
             shell: self.mode == AccessMode::Permanent,
-            audio: true,
+            audio: self.allow_audio,
             privacy_curtain: self.mode == AccessMode::Permanent,
             annotation: true,
         }
@@ -415,6 +424,13 @@ impl eframe::App for QuickSupportApp {
                             ui.label(RichText::new("Clipboard Sync").color(Color32::WHITE));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 changed |= ui.checkbox(&mut self.clipboard, "").changed();
+                            });
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("System Audio").color(Color32::WHITE));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                changed |= ui.checkbox(&mut self.allow_audio, "").changed();
                             });
                         });
                         if changed {

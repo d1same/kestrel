@@ -35,8 +35,12 @@ struct DownloadManifest {
 #[derive(Debug, Deserialize)]
 struct ManifestEntry {
     #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
     version: Option<String>,
     sha256: Option<String>,
+    #[serde(default)]
+    signature_b64: Option<String>,
     download_url: String,
 }
 
@@ -206,11 +210,35 @@ pub fn check_and_stage_update(server_url: &str) -> anyhow::Result<UpdateStatus> 
             return Ok(UpdateStatus::UpToDate);
         };
 
-        if let Some(ref remote_ver) = entry.version {
-            if let (Some(rem), Some(cur)) =
-                (parse_semver(remote_ver), parse_semver(env!("CARGO_PKG_VERSION")))
-            {
-                if rem < cur {
+        // Fail-closed semver anti-downgrade check: reject missing, unparseable, or older versions
+        let Some(cur) = parse_semver(env!("CARGO_PKG_VERSION")) else {
+            return Ok(UpdateStatus::UpToDate);
+        };
+        let Some(remote_ver) = entry.version.as_deref() else {
+            return Ok(UpdateStatus::UpToDate);
+        };
+        let Some(rem) = parse_semver(remote_ver) else {
+            return Ok(UpdateStatus::UpToDate);
+        };
+        if rem < cur {
+            return Ok(UpdateStatus::UpToDate);
+        }
+        if let Some(ref entry_fn) = entry.filename {
+            if entry_fn != artifact_name {
+                return Ok(UpdateStatus::UpToDate);
+            }
+        }
+        // Verify pinned Ed25519 release signature when KESTREL_UPDATE_PUBKEY is configured
+        if let Ok(pinned_pub) = std::env::var("KESTREL_UPDATE_PUBKEY") {
+            if !pinned_pub.trim().is_empty() {
+                let sig = entry.signature_b64.as_deref().unwrap_or("");
+                let msg = format!(
+                    "kestrel-update-v1|{}|{}|{}",
+                    remote_ver, artifact_name, expected_sha
+                );
+                if kestrel_crypto::verify_ed25519_b64(pinned_pub.trim(), msg.as_bytes(), sig)
+                    .is_err()
+                {
                     return Ok(UpdateStatus::UpToDate);
                 }
             }

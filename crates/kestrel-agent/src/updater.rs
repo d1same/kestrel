@@ -518,14 +518,23 @@ pub async fn check_and_apply_update(
             return UpdateOutcome::DeferredActiveSession;
         }
     }
-    // Reject semver downgrades
-    if let (Some(cur_v), Some(rem_v)) = (
-        parse_semver_tuple(env!("CARGO_PKG_VERSION")),
-        entry.version.as_deref().and_then(parse_semver_tuple),
-    ) {
-        if rem_v < cur_v {
-            return UpdateOutcome::Skipped("refusing downgrade to older version".into());
-        }
+    // Fail-closed semver check: reject missing, unparseable, or older remote versions
+    let Some(cur_v) = parse_semver_tuple(env!("CARGO_PKG_VERSION")) else {
+        return UpdateOutcome::Skipped("invalid local package version".into());
+    };
+    let Some(rem_v) = entry.version.as_deref().and_then(parse_semver_tuple) else {
+        return UpdateOutcome::Skipped("missing or invalid remote version in manifest".into());
+    };
+    if rem_v < cur_v {
+        return UpdateOutcome::Skipped("refusing downgrade to older version".into());
+    }
+    // Bind manifest entry.filename strictly to the expected platform target_name so a compromised
+    // relay cannot cross-substitute a different signed binary under this map key.
+    if entry.filename != target_name {
+        return UpdateOutcome::Skipped(format!(
+            "manifest entry filename '{}' does not match expected '{}'",
+            entry.filename, target_name
+        ));
     }
     // Optional pinned Ed25519 release signature verification when KESTREL_UPDATE_PUBKEY is configured
     if let Ok(pinned_pub) = std::env::var("KESTREL_UPDATE_PUBKEY") {
@@ -534,7 +543,7 @@ pub async fn check_and_apply_update(
             let msg = format!(
                 "kestrel-update-v1|{}|{}|{}",
                 entry.version.as_deref().unwrap_or("0.0.0"),
-                entry.filename,
+                target_name,
                 remote_sha
             );
             if verify_ed25519_b64(pinned_pub.trim(), msg.as_bytes(), sig).is_err() {

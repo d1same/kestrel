@@ -136,10 +136,66 @@ pub fn sanitize_clip_filename(raw: &str) -> Option<String> {
 }
 
 fn staging_root() -> PathBuf {
-    std::env::temp_dir().join("kestrel-clipboard-local")
+    #[cfg(unix)]
+    {
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("kestrel-clipboard-local");
+            }
+        }
+    }
+    if let Some(proj) = directories::ProjectDirs::from("io", "kestrel", "kestrel-desktop") {
+        return proj.cache_dir().join("clipboard-local");
+    }
+    std::env::temp_dir().join(format!("kestrel-clipboard-local-{}", std::process::id()))
+}
+
+fn is_safe_owned_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return false;
+        }
+    }
+    true
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        if let Ok(m) = std::fs::symlink_metadata(entry.path()) {
+            if m.is_file() {
+                total = total.saturating_add(m.len());
+            } else if m.is_dir() && !m.file_type().is_symlink() {
+                total = total.saturating_add(dir_size_bytes(&entry.path()));
+            }
+        }
+    }
+    total
 }
 
 fn prune_old_staging_dirs(root: &Path) {
+    if !is_safe_owned_dir(root) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
@@ -147,8 +203,11 @@ fn prune_old_staging_dirs(root: &Path) {
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p.is_dir() {
-                let m = e.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
+            if is_safe_owned_dir(&p) {
+                let m = std::fs::symlink_metadata(&p)
+                    .ok()?
+                    .modified()
+                    .unwrap_or(UNIX_EPOCH);
                 Some((m, p))
             } else {
                 None
@@ -223,7 +282,32 @@ pub fn decode_png_b64_to_rgba(png_b64: &str) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let bytes = B64.decode(png_b64.as_bytes()).ok()?;
-    let dyn_img = image::load_from_memory(&bytes).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let (hdr_w, hdr_h) = reader.into_dimensions().ok()?;
+    if hdr_w == 0
+        || hdr_h == 0
+        || hdr_w > MAX_CLIPBOARD_IMAGE_DIM
+        || hdr_h > MAX_CLIPBOARD_IMAGE_DIM
+        || (hdr_w as u64).saturating_mul(hdr_h as u64).saturating_mul(4) > 256 * 1024 * 1024
+    {
+        return None;
+    }
+    let mut dec_reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut dec_limits = image::Limits::default();
+    dec_limits.max_image_width = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    dec_limits.max_image_height = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    dec_limits.max_alloc = Some(64 * 1024 * 1024);
+    dec_reader.limits(dec_limits);
+    let dyn_img = dec_reader.decode().ok()?;
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 || w > MAX_CLIPBOARD_IMAGE_DIM || h > MAX_CLIPBOARD_IMAGE_DIM {
@@ -711,23 +795,47 @@ impl DesktopClipboard {
             return false;
         };
         let root = staging_root();
-        let _ = std::fs::create_dir_all(&root);
+        if let Ok(sm) = std::fs::symlink_metadata(&root) {
+            if sm.file_type().is_symlink() || !is_safe_owned_dir(&root) {
+                return false;
+            }
+        } else if std::fs::create_dir_all(&root).is_err() {
+            return false;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
         }
+        if !is_safe_owned_dir(&root) {
+            return false;
+        }
         if is_first {
             prune_old_staging_dirs(&root);
         }
         let dir = root.join(batch_id);
-        if std::fs::create_dir_all(&dir).is_err() {
+        if let Ok(sm) = std::fs::symlink_metadata(&dir) {
+            if sm.file_type().is_symlink() || !is_safe_owned_dir(&dir) {
+                return false;
+            }
+        } else if std::fs::create_dir_all(&dir).is_err() {
             return false;
         }
         let Ok(bytes) = B64.decode(data_b64.as_bytes()) else {
             return false;
         };
+        // Hard cumulative disk quota (100 MiB across all staged clipboard files) prevents
+        // a malicious remote host or Quick-Support guest from filling local disk!
+        let existing_bytes = dir_size_bytes(&root);
+        if existing_bytes.saturating_add(bytes.len() as u64) > MAX_CLIPBOARD_FILES_TOTAL_BYTES {
+            return false;
+        }
         let target = dir.join(&safe_name);
+        if let Ok(sm) = std::fs::symlink_metadata(&target) {
+            if sm.file_type().is_symlink() {
+                return false;
+            }
+        }
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).write(true);
         if is_first {
@@ -809,15 +917,37 @@ impl DesktopClipboard {
             return NativeClipboardEvent::Empty { req_id };
         }
 
-        let Ok(mut cb) = Clipboard::new() else {
+        // On explicit/paste reads (`force == true`), retry briefly if another app (e.g. a
+        // voice-to-text tool like Whisper) is still closing its Windows clipboard lock.
+        let attempts = if force { 3 } else { 1 };
+        let mut cb_opt = None;
+        let mut text_opt = None;
+        for attempt in 0..attempts {
+            match Clipboard::new() {
+                Ok(mut cb) => match cb.get_text() {
+                    Ok(t) => {
+                        if !t.is_empty() && t.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+                            text_opt = Some(t);
+                        }
+                        cb_opt = Some(cb);
+                        break;
+                    }
+                    Err(arboard::Error::ClipboardOccupied) if attempt + 1 < attempts => {}
+                    Err(_) => {
+                        cb_opt = Some(cb);
+                        break;
+                    }
+                },
+                Err(_) if attempt + 1 < attempts => {}
+                Err(_) => break,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        let Some(mut cb) = cb_opt else {
             return NativeClipboardEvent::Empty { req_id };
         };
 
         // 2. Check text
-        let text_opt = cb
-            .get_text()
-            .ok()
-            .filter(|t| !t.is_empty() && t.len() <= MAX_CLIPBOARD_TEXT_BYTES);
         if let Some(ref text) = text_opt {
             let h = hash_text(text);
             let changed = {

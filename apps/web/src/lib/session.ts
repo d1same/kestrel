@@ -75,6 +75,14 @@ export class E2eeRemoteSession {
         ws.close();
         return;
       }
+      const cleanPairing = this.pairingCode ? this.pairingCode.replace(/[\s-]+/g, '') : '';
+      const pairingProof = cleanPairing
+        ? `v2:${blake3Hex(
+            new TextEncoder().encode(
+              `kestrel-pairing-v2:${this.sessionId}:${this.device.device_id}:${this.eph!.publicB64}:${cleanPairing}`
+            )
+          )}`
+        : null;
       ws.send(
         JSON.stringify({
           type: 'session_request',
@@ -83,7 +91,7 @@ export class E2eeRemoteSession {
           controller_name: this.controllerName,
           client_eph_pub_b64: this.eph!.publicB64,
           requested_caps: this.requestedCaps,
-          pairing_code: this.pairingCode || null,
+          pairing_code: pairingProof,
         })
       );
       this.pingTimer = window.setInterval(() => {

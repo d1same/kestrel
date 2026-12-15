@@ -6,7 +6,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows-installers:
@@ -106,7 +106,7 @@ jobs:
         with:
           name: kestrel-linux-x64
           path: |
-            dist-installers/kestrel-agent_0.3.3_amd64.deb
+            dist-installers/kestrel-agent_0.3.4_amd64.deb
             dist-installers/kestrel-agent-linux
             dist-installers/kestrel-desktop-linux
 

@@ -29,6 +29,9 @@ pub struct ConnectedAgent {
     pub access_mode: AccessMode,
     pub capabilities: Capabilities,
     pub pairing_code: Option<String>,
+    /// True when the host agent verifies the 6-digit pairing code end-to-end without sending it
+    /// in plaintext to the blind relay (`AgentHello.pairing_code == Some("blind")`).
+    pub pairing_blind: bool,
     pub pairing_attempts: u8,
     pub pairing_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub telemetry: Option<DeviceTelemetry>,
@@ -74,6 +77,8 @@ pub struct AppState {
     pub bin_dir: std::path::PathBuf,
     pub bundled_bin_dir: std::path::PathBuf,
     pub argon2_sem: Arc<tokio::sync::Semaphore>,
+    /// Caps concurrent unauthenticated `/ws/agent` sockets waiting for `AgentHello` (prevents FD/RAM DoS).
+    pub unauth_agent_sem: Arc<tokio::sync::Semaphore>,
     pub download_tickets: DashMap<String, chrono::DateTime<chrono::Utc>>,
     pub ws_tickets: DashMap<String, WsTicketEntry>,
     pub sha256_cache: DashMap<std::path::PathBuf, (u64, std::time::SystemTime, String)>,
@@ -187,7 +192,7 @@ impl AppState {
                     capabilities: a.capabilities,
                     last_seen: chrono::Utc::now().to_rfc3339(),
                     telemetry: a.telemetry.clone(),
-                    pairing_code_active: a.pairing_code.is_some(),
+                    pairing_code_active: a.pairing_code.is_some() || a.pairing_blind,
                     notes: meta.notes,
                     tags: meta.tags,
                     group: meta.group,

@@ -15,9 +15,11 @@ import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -75,12 +77,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sameParentDomain(a: String, b: String): Boolean {
-        if (a == b) return true
+        val na = a.trimEnd('.')
+        val nb = b.trimEnd('.')
+        if (na == nb) return true
         val ipRegex = Regex("""^\d+\.\d+\.\d+\.\d+$""")
-        if (ipRegex.matches(a) || ipRegex.matches(b) || a.contains(':') || b.contains(':')) return false
-        val ap = a.split('.')
-        val bp = b.split('.')
+        if (ipRegex.matches(na) || ipRegex.matches(nb) || na.contains(':') || nb.contains(':')) return false
+        val ap = na.split('.')
+        val bp = nb.split('.')
         if (ap.size < 2 || bp.size < 2) return false
+        if (ap.size >= 3 && bp.size >= 3) {
+            val tail3A = "${ap[ap.size - 3]}.${ap[ap.size - 2]}.${ap[ap.size - 1]}"
+            val tail3B = "${bp[bp.size - 3]}.${bp[bp.size - 2]}.${bp[bp.size - 1]}"
+            if (tail3A in THREE_LABEL_PUBLIC_SUFFIXES || tail3B in THREE_LABEL_PUBLIC_SUFFIXES) {
+                if (tail3A != tail3B || ap.size < 4 || bp.size < 4) return false
+                return ap[ap.size - 4] == bp[bp.size - 4]
+            }
+        }
         val tailA = "${ap[ap.size - 2]}.${ap[ap.size - 1]}"
         val tailB = "${bp[bp.size - 2]}.${bp[bp.size - 1]}"
         if (tailA != tailB) return false
@@ -147,6 +159,32 @@ class MainActivity : AppCompatActivity() {
                     val url = request.url.toString()
                     if (url.startsWith("blob:")) return false
                     return !isAllowedNavigation(url)
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): WebResourceResponse? {
+                    val url = request.url.toString()
+                    if (url.startsWith("blob:") || url.startsWith("data:")) return null
+                    if (!isAllowedNavigation(url)) {
+                        return WebResourceResponse(
+                            "text/plain",
+                            "utf-8",
+                            403,
+                            "Forbidden",
+                            emptyMap(),
+                            ByteArrayInputStream(ByteArray(0))
+                        )
+                    }
+                    return null
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (url == "https://kestrel.local/") {
+                        launcherActive = true
+                    }
                 }
             }
 
@@ -297,6 +335,7 @@ class MainActivity : AppCompatActivity() {
                     pendingUpdateSha = remoteSha
                     runOnUiThread {
                         webView.postDelayed({
+                            if (extractOrigin(webView.url) != origin) return@postDelayed
                             webView.evaluateJavascript(
                                 """(function(){
                                   if(document.getElementById('ksl-apk-upd')) return;
@@ -322,7 +361,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadLauncher() {
-        launcherActive = true
+        // Keep launcherActive false until onPageFinished("https://kestrel.local/") commits so an
+        // outgoing page cannot race resetServer() -> connect() during async teardown.
+        launcherActive = false
+        webView.clearHistory()
         webView.loadDataWithBaseURL("https://kestrel.local/", LAUNCHER_HTML, "text/html", "utf-8", null)
     }
 
@@ -340,7 +382,7 @@ class MainActivity : AppCompatActivity() {
             }
             val origin = extractOrigin(normalized) ?: return
             runOnUiThread {
-                if (webView.url != "https://kestrel.local/") return@runOnUiThread
+                if (!launcherActive || webView.url != "https://kestrel.local/") return@runOnUiThread
                 allowedOrigin = origin
                 launcherActive = false
                 getSharedPreferences(prefsName, Context.MODE_PRIVATE)
@@ -359,6 +401,9 @@ class MainActivity : AppCompatActivity() {
             val pinned = allowedOrigin ?: return
             if (extractOrigin(url) != pinned) return
             runOnUiThread {
+                // Validate the live WebView page origin against the exact pinned Kestrel server
+                // so sibling SSO subdomains cannot invoke installUpdate() or overwrite apk_sha256.
+                if (extractOrigin(webView.url) != pinned) return@runOnUiThread
                 if (!sha.isNullOrBlank()) {
                     getSharedPreferences(prefsName, Context.MODE_PRIVATE)
                         .edit()
@@ -394,11 +439,26 @@ class MainActivity : AppCompatActivity() {
             "co.jp", "ne.jp", "or.jp", "com.br",
             "com.mx", "com.sg", "com.hk", "com.tw",
             "co.kr", "co.in", "co.za", "com.tr",
-            "ts.net", "duckdns.org", "github.io", "gitlab.io",
+            "ts.net", "tailscale.net", "trycloudflare.com", "cfargotunnel.com",
+            "duckdns.org", "github.io", "gitlab.io",
             "pages.dev", "workers.dev", "vercel.app", "netlify.app",
             "fly.dev", "ondigitalocean.app", "railway.app", "onrender.com",
-            "herokuapp.com", "nip.io", "sslip.io", "ddns.net",
+            "herokuapp.com", "azurewebsites.net", "azurecontainerapps.io", "cloudfront.net", "amazonaws.com",
+            "appspot.com", "firebaseapp.com", "web.app", "run.app",
+            "koyeb.app", "zeabur.app", "ngrok-free.app", "ngrok.io",
+            "replit.dev", "repl.co", "glitch.me", "hf.space", "pythonanywhere.com",
+            "nip.io", "sslip.io", "ddns.net",
             "no-ip.org", "dynu.net", "synology.me", "myfritz.net"
+        )
+
+        private val THREE_LABEL_PUBLIC_SUFFIXES = setOf(
+            "up.railway.app",
+            "s3.amazonaws.com",
+            "compute.amazonaws.com",
+            "elb.amazonaws.com",
+            "execute-api.amazonaws.com",
+            "a.run.app",
+            "storage.googleapis.com"
         )
 
         private const val LAUNCHER_HTML = """<!doctype html>

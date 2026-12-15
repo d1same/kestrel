@@ -37,6 +37,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 arboard = "3"
 portable-pty = "0.8"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 enigo = "0.3"
 

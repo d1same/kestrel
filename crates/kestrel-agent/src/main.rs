@@ -101,7 +101,7 @@ fn is_dir_actually_writable(dir: &std::path::Path) -> bool {
     }
 }
 
-fn resolve_config_paths(service_child: bool) -> (PathBuf, Option<PathBuf>) {
+fn resolve_config_paths(service_child: bool, identity_arg: Option<&PathBuf>) -> (PathBuf, Option<PathBuf>) {
     let exe_cfg = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|d| d.join("agent-config.json")));
@@ -109,7 +109,25 @@ fn resolve_config_paths(service_child: bool) -> (PathBuf, Option<PathBuf>) {
     if service_child {
         let svc_dir = win_service::service_data_dir();
         let _ = std::fs::create_dir_all(&svc_dir);
-        return (svc_dir.join("agent-config.json"), exe_cfg);
+        #[cfg(windows)]
+        {
+            let _ = kestrel_agent::harden_windows_service_path_acl(&svc_dir, true);
+        }
+        let svc_cfg = svc_dir.join("agent-config.json");
+        #[cfg(windows)]
+        if svc_cfg.exists() {
+            let _ = kestrel_agent::harden_windows_service_path_acl(&svc_cfg, false);
+        }
+        return (svc_cfg, exe_cfg);
+    }
+
+    // macOS / Unix system LaunchAgent: when `--identity <dir>/agent-identity.json` is passed,
+    // read root-only `<dir>/agent-config.json` first so enroll_token is never stored in 0644 plist argv!
+    if let Some(id_dir) = identity_arg.and_then(|p| p.parent()) {
+        let sibling_cfg = id_dir.join("agent-config.json");
+        if sibling_cfg.exists() {
+            return (sibling_cfg, exe_cfg);
+        }
     }
 
     let user_cfg = directories::ProjectDirs::from("io", "kestrel", "kestrel-agent")
@@ -234,7 +252,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         )
         .init();
 
-    let (config_path, fallback_config_path) = resolve_config_paths(cli.service_child);
+    let (config_path, fallback_config_path) =
+        resolve_config_paths(cli.service_child, cli.identity.as_ref());
     let identity_path = cli.identity.clone().or_else(|| {
         if cli.service_child {
             let dir = win_service::service_data_dir();
@@ -245,9 +264,18 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         }
     });
     let saved = load_saved_config(&config_path, fallback_config_path.as_ref());
-    let exe_boot = std::env::current_exe()
-        .ok()
-        .and_then(|p| kestrel_proto::decode_bootstrap_from_path(&p));
+    // Unsigned executable filename bootstrap (`__ksl_<b64url>`) is disabled by default so renaming a
+    // signed binary cannot silently enroll a host into an attacker relay with Permanent capabilities.
+    let exe_boot = if std::env::var("KESTREL_ALLOW_FILENAME_BOOTSTRAP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| kestrel_proto::decode_bootstrap_from_path(&p))
+    } else {
+        None
+    };
     let raw_server = cli
         .server
         .filter(|s| !s.trim().is_empty())

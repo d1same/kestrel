@@ -40,6 +40,7 @@ export class WebCodecsH264Player {
   private configuredCodec = '';
   private timestampUs = 0;
   private lastKeyframeReqAt = 0;
+  private lastConfigureAt = 0;
 
   constructor(
     private readonly onFrame: (frame: VideoFrame) => void,
@@ -71,8 +72,26 @@ export class WebCodecsH264Player {
     }
 
     if (isKeyframe) {
+      // Enforce queue-depth backpressure on keyframes too so an untrusted peer cannot flood
+      // keyframe-flagged chunks or thrash decoder.configure() on alternating SPS headers.
+      if (this.decoder.decodeQueueSize > 12) {
+        try {
+          this.decoder.reset();
+        } catch {
+          // ignore
+        }
+        this.configured = false;
+        this.configuredCodec = '';
+        this.requestKeyframeThrottled();
+        return false;
+      }
       const codec = parseH264CodecFromAnnexB(bytes);
       if (!this.configured || codec !== this.configuredCodec) {
+        const now = performance.now();
+        if (this.configured && now - this.lastConfigureAt < 250) {
+          return false;
+        }
+        this.lastConfigureAt = now;
         try {
           this.decoder.configure({
             codec,
@@ -147,6 +166,7 @@ export class WebCodecsH264Player {
 export class LowLatencyAudioPlayer {
   private ctx: AudioContext | null = null;
   private nextStartTime = 0;
+  private activeSources = new Set<AudioBufferSourceNode>();
 
   enable(): void {
     if (!this.ctx) {
@@ -158,13 +178,28 @@ export class LowLatencyAudioPlayer {
     }
   }
 
+  private stopActiveSources(): void {
+    for (const s of this.activeSources) {
+      try {
+        s.stop();
+        s.disconnect();
+      } catch {
+        // ignore already stopped
+      }
+    }
+    this.activeSources.clear();
+  }
+
   playPcm16(pcmBytes: Uint8Array, sampleRate: number, channels: number): void {
     if (!this.ctx || this.ctx.state !== 'running') return;
+    // Cap per-frame audio payload (<= 256 KiB and <= 2s duration) to prevent main-thread stall / OOM
+    if (pcmBytes.byteLength === 0 || pcmBytes.byteLength > 256 * 1024) return;
     const chCount = Math.max(1, Math.min(2, channels));
     const sampleCount = Math.floor(pcmBytes.byteLength / (2 * chCount));
     if (sampleCount <= 0) return;
 
     const sr = Math.max(8000, Math.min(192000, Math.round(sampleRate || 48000)));
+    if (sampleCount / sr > 2.0) return;
     let buffer: AudioBuffer;
     try {
       buffer = this.ctx.createBuffer(chCount, sampleCount, sr);
@@ -180,19 +215,30 @@ export class LowLatencyAudioPlayer {
       }
     }
 
+    const now = this.ctx.currentTime;
+    if (this.nextStartTime < now || this.nextStartTime - now > 0.25 || this.activeSources.size >= 16) {
+      this.stopActiveSources();
+      this.nextStartTime = now + 0.03;
+    }
+
     const src = this.ctx.createBufferSource();
     src.buffer = buffer;
     src.connect(this.ctx.destination);
-
-    const now = this.ctx.currentTime;
-    if (this.nextStartTime < now || this.nextStartTime - now > 0.25) {
-      this.nextStartTime = now + 0.03;
-    }
+    this.activeSources.add(src);
+    src.onended = () => {
+      this.activeSources.delete(src);
+      try {
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+    };
     src.start(this.nextStartTime);
     this.nextStartTime += buffer.duration;
   }
 
   close(): void {
+    this.stopActiveSources();
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;

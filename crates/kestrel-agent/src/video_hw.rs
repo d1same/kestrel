@@ -10,16 +10,76 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static VERIFIED_ENCODERS: OnceLock<Vec<HwEncoderKind>> = OnceLock::new();
 
-fn hidden_command(program: &str) -> Command {
+/// Resolve `ffmpeg` strictly from trusted system/admin directories so a bare `Command::new("ffmpeg")`
+/// can never be hijacked by an untrusted `ffmpeg.exe` planted in Downloads, `%TEMP%`, or a
+/// user-writable System PATH directory under Windows LocalSystem.
+pub(crate) fn resolve_trusted_ffmpeg() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new(program);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
+        let mut trusted_roots: Vec<std::path::PathBuf> = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot"] {
+            if let Ok(val) = std::env::var(env_key) {
+                if !val.trim().is_empty() {
+                    trusted_roots.push(std::path::PathBuf::from(val));
+                }
+            }
+        }
+        // Check well-known admin-owned install locations first
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            candidates.push(std::path::PathBuf::from(&pf).join("Kestrel Host Agent").join("ffmpeg.exe"));
+            candidates.push(std::path::PathBuf::from(&pf).join("ffmpeg").join("bin").join("ffmpeg.exe"));
+        }
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            candidates.push(std::path::PathBuf::from(sys_root).join("System32").join("ffmpeg.exe"));
+        }
+        // Only accept PATH entries located strictly under ProgramFiles / ProgramFiles(x86) / SystemRoot
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let norm = dir.to_string_lossy().to_ascii_lowercase();
+                let is_trusted_root = trusted_roots.iter().any(|r| {
+                    let rl = r.to_string_lossy().to_ascii_lowercase();
+                    !rl.is_empty() && (norm == rl || norm.starts_with(&format!("{}\\", rl)))
+                });
+                if is_trusted_root {
+                    candidates.push(dir.join("ffmpeg.exe"));
+                }
+            }
+        }
+        for cand in candidates {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        None
     }
     #[cfg(not(windows))]
     {
-        Command::new(program)
+        for p in [
+            "/usr/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/opt/homebrew/bin/ffmpeg",
+        ] {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+        None
+    }
+}
+
+fn hidden_ffmpeg_command() -> Option<Command> {
+    let bin = resolve_trusted_ffmpeg()?;
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new(bin);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        Some(cmd)
+    }
+    #[cfg(not(windows))]
+    {
+        Some(Command::new(bin))
     }
 }
 
@@ -64,7 +124,9 @@ impl HwEncoderKind {
 /// Probe a candidate encoder with a tiny 128x128 1-frame encode so we never waste seconds trying
 /// unavailable GPU encoders (e.g. NVENC/QSV on an AMD Radeon host) during live sessions.
 fn probe_encoder_works(kind: HwEncoderKind) -> bool {
-    let mut cmd = hidden_command("ffmpeg");
+    let Some(mut cmd) = hidden_ffmpeg_command() else {
+        return false;
+    };
     cmd.args(["-hide_banner", "-loglevel", "quiet"]);
     if kind == HwEncoderKind::Vaapi {
         cmd.args(["-vaapi_device", "/dev/dri/renderD128"]);
@@ -99,7 +161,10 @@ fn probe_encoder_works(kind: HwEncoderKind) -> bool {
 pub fn detect_hw_encoders() -> Vec<HwEncoderKind> {
     VERIFIED_ENCODERS
         .get_or_init(|| {
-            let Ok(out) = hidden_command("ffmpeg")
+            let Some(mut cmd) = hidden_ffmpeg_command() else {
+                return Vec::new();
+            };
+            let Ok(out) = cmd
                 .args(["-hide_banner", "-encoders"])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -189,7 +254,7 @@ impl H264StreamEncoder {
         let br_s = format!("{}k", bitrate_kbps.clamp(1500, 45_000));
         let max_s = format!("{}k", (bitrate_kbps * 3 / 2).clamp(2500, 60_000));
 
-        let mut cmd = hidden_command("ffmpeg");
+        let mut cmd = hidden_ffmpeg_command().context("trusted ffmpeg binary not found")?;
         cmd.args(["-hide_banner", "-loglevel", "error"]);
         if kind == HwEncoderKind::Vaapi {
             cmd.args(["-vaapi_device", "/dev/dri/renderD128"]);
