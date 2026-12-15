@@ -1,8 +1,23 @@
-# Kestrel
+<p align="center">
+  <img src="apps/web/public/icon-192.png" alt="Kestrel Logo" width="128" height="128" />
+</p>
 
-**Lightweight, self-hosted, zero-open-port remote desktop & RMM built in Rust.**
+<h1 align="center">Kestrel</h1>
 
-Control your Windows, macOS, and Linux computers from anywhere — with **no router port forwarding**, **relay-blind end-to-end encryption**, and a **~20 MB RAM** server footprint on Docker or Unraid.
+<p align="center">
+  <strong>Lightweight, self-hosted, zero-open-port remote desktop &amp; RMM built in Rust.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/d1same/kestrel/actions/workflows/ci.yml"><img src="https://github.com/d1same/kestrel/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/built%20with-Rust-orange.svg" alt="Built with Rust" />
+  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-informational.svg" alt="Platforms" />
+</p>
+
+<p align="center">
+  Control your Windows, macOS, and Linux computers from anywhere — with <strong>no router port forwarding</strong>, <strong>relay-blind end-to-end encryption</strong>, and a <strong>~20 MB RAM</strong> server footprint on Docker or Unraid.
+</p>
 
 ---
 
@@ -10,13 +25,13 @@ Control your Windows, macOS, and Linux computers from anywhere — with **no rou
 
 - **Zero Open Router Ports:** Works behind **Pangolin / Traefik**, **Tailscale / WireGuard / ZeroTier VPN**, or on your local LAN over standard outbound HTTPS/WSS.
 - **Relay-Blind End-to-End Encryption:** Every session uses pinned `Ed25519` host identities, ephemeral `X25519` key exchange, `HKDF-SHA256`, and directional `AES-256-GCM`. Even the relay server cannot see your screen, keystrokes, files, or clipboard.
-- **Fast & Crisp Streaming:** Hardware-accelerated **60 FPS H.264** (`NVENC` / `VideoToolbox` / `QSV` / `AMF` / `VAAPI`) via WebCodecs, 64×64 dirty-tile delta encoding, **Auto 4:4:4 Lossless PNG sharpen** on idle, native 4K/ultrawide scaling, multi-monitor pop-out / spread, and 48 kHz stereo audio.
+- **Fast & Crisp Streaming:** Hardware-accelerated **60 FPS H.264** (`NVENC` / `VideoToolbox` / `QSV` / `AMF` / `VAAPI`) via WebCodecs, 64×64 dirty-tile delta encoding, **Auto 4:4:4 Lossless PNG sharpen** on idle, native 4K/ultrawide scaling, multi-monitor pop-out / spread, and playback-only 48 kHz stereo audio.
 - **True Bidirectional Clipboard (Text, Images & Files):** Copy and paste **text**, **screenshots/images**, and **files** (`Ctrl+C` ↔ `Ctrl+V` up to 100 MB) seamlessly between your local PC and remote machines using the native Desktop Console.
-- **Pre-Login 24/7 Boot Agents:** Runs as a native boot service on **Windows** (LocalSystem SCM + Login Screen / UAC / RDP takeover), **macOS** (LoginWindow + Aqua LaunchAgent), and **Linux** (`systemd` + X11/Wayland).
+- **Pre-Login 24/7 Boot Agents:** Runs as a native boot service on **Windows** (LocalSystem SCM + Login Screen / UAC / RDP takeover), **macOS** (pre-login `LoginWindow` + `Aqua` LaunchAgent with persistent local signing), and **Linux** (`systemd` + X11/Wayland).
 - **Privacy & Security Built In:** Argon2id vault auth, RFC 6238 **TOTP 2FA**, 90-day remembered sessions + trusted-device 2FA, **Always-Private Curtain Mode** (blanks physical remote monitors + blocks local input + locks on exit), and **Wake-on-LAN & Auto-Connect**.
 - **Built-In Fleet RMM & Patch Management:** Scan and install OS/app updates (`winget` / Windows Update / `softwareupdate` / Homebrew / `apt` / `dnf`), start/stop/restart OS services, run saved or one-off PowerShell/Bash scripts across device groups, 1-click **Update All Agents**, and **Discord / Slack / ntfy** webhook alerts.
-- **Friends & Family Quick Support:** Generate time-limited private `/help/<token>` invite links with a zero-install helper, 6-digit pairing code, live permission toggles, and a one-click red Panic Disconnect button.
-- **Desktop & Mobile Apps:** Lightweight native Desktop Console (Windows, macOS, Linux) and Android APK with foldable-phone continuity and resizable trackpad deck.
+- **Friends & Family Quick Support + 2-Way Chat:** Generate time-limited private `/help/<token>` invite links with a zero-install helper, 6-digit pairing code, live permission toggles, 2-way encrypted host chat, and a one-click red Panic Disconnect button.
+- **Desktop & Mobile Apps:** Lightweight native Desktop Console (Windows, macOS, Linux) and Android APK with foldable-phone continuity, resizable trackpad deck, and Cards/List fleet views.
 
 ---
 
@@ -95,7 +110,7 @@ Requires **Rust (stable)** and **Node.js 20+**:
 
 ```bash
 # Build web UI
-cd apps/web && npm ci && npm run build && cd ..
+cd apps/web && npm ci && npm run build && cd ../..
 
 # Run all Rust tests & Clippy checks
 cargo clippy --workspace --all-targets -- -D warnings
