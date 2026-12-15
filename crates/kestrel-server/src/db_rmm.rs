@@ -332,6 +332,7 @@ impl Database {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn find_firing_alert(
         &self,
         rule_id: &str,
@@ -363,6 +364,55 @@ impl Database {
             )
             .optional()?;
         Ok(rec)
+    }
+
+    pub fn list_firing_alerts(&self) -> Result<Vec<AlertEventRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, rule_id, rule_name, device_id, device_name, severity, state,
+                    message, triggered_at, resolved_at, acknowledged
+             FROM alert_events WHERE state = 'firing'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AlertEventRecord {
+                id: r.get(0)?,
+                rule_id: r.get(1)?,
+                rule_name: r.get(2)?,
+                device_id: r.get(3)?,
+                device_name: r.get(4)?,
+                severity: r.get(5)?,
+                state: r.get(6)?,
+                message: r.get(7)?,
+                triggered_at: r.get(8)?,
+                resolved_at: r.get(9)?,
+                acknowledged: r.get::<_, i64>(10)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Lightweight patch metadata without loading heavy `report_json` blobs (for 30s alert evaluation).
+    pub fn list_patch_summaries(&self) -> Result<Vec<(String, u32, bool)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT device_id, pending_count, reboot_required FROM device_patch_cache",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?.max(0) as u32,
+                r.get::<_, i64>(2)? != 0,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn insert_alert_event(&self, ev: &AlertEventRecord) -> Result<()> {
@@ -536,6 +586,16 @@ impl Database {
     }
 
     pub fn insert_job_run(&self, run: &JobRunRecord) -> Result<()> {
+        const MAX_JOB_OUTPUT: usize = 65_536;
+        let truncated_out: &str = if run.output.len() > MAX_JOB_OUTPUT {
+            let mut end = MAX_JOB_OUTPUT;
+            while end > 0 && !run.output.is_char_boundary(end) {
+                end -= 1;
+            }
+            &run.output[..end]
+        } else {
+            &run.output
+        };
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO job_runs
@@ -553,7 +613,7 @@ impl Database {
                 run.status,
                 run.exit_code,
                 run.summary,
-                run.output,
+                truncated_out,
                 run.created_by,
                 run.created_at,
                 run.started_at,
@@ -569,15 +629,39 @@ impl Database {
     }
 
     pub fn update_job_run_state(&self, id: &str, u: JobRunUpdate<'_>) -> Result<()> {
+        const MAX_JOB_OUTPUT: usize = 65_536;
+        let truncated_out: &str = if u.output.len() > MAX_JOB_OUTPUT {
+            let mut end = MAX_JOB_OUTPUT;
+            while end > 0 && !u.output.is_char_boundary(end) {
+                end -= 1;
+            }
+            &u.output[..end]
+        } else {
+            u.output
+        };
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE job_runs
              SET status = ?1, exit_code = ?2, summary = ?3, output = ?4,
                  started_at = COALESCE(?5, started_at), finished_at = ?6
              WHERE id = ?7",
-            params![u.status, u.exit_code, u.summary, u.output, u.started_at, u.finished_at, id],
+            params![u.status, u.exit_code, u.summary, truncated_out, u.started_at, u.finished_at, id],
         )?;
         Ok(())
+    }
+
+    /// On server startup, transition any interrupted `'running'` jobs from a prior crash/restart
+    /// so they never stay permanently stuck in `'running'`.
+    pub fn recover_stale_running_jobs(&self) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE job_runs
+             SET status = 'failed', summary = 'Interrupted by server restart', finished_at = ?1
+             WHERE status = 'running'",
+            params![now],
+        )?;
+        Ok(n)
     }
 
     pub fn list_job_runs(&self, limit: usize) -> Result<Vec<JobRunRecord>> {
@@ -670,6 +754,7 @@ impl Database {
     // Telemetry History (30-Day Ring Buffer)
     // -----------------------------------------------------------------------
 
+    #[cfg(test)]
     pub fn insert_telemetry_sample(
         &self,
         device_id: &str,
@@ -695,13 +780,67 @@ impl Database {
         Ok(())
     }
 
+    /// Insert all device telemetry samples for a 60s tick inside one atomic SQLite transaction
+    /// (avoids N separate fsync/autocommit transactions per minute).
+    pub fn insert_telemetry_samples_batch(
+        &self,
+        ts_unix: i64,
+        samples: &[(String, f32, f32, f32, bool)],
+    ) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO telemetry_history (device_id, ts_unix, cpu_percent, ram_percent, disk_percent, online)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (device_id, cpu, ram, disk, online) in samples {
+                stmt.execute(params![
+                    device_id,
+                    ts_unix,
+                    cpu,
+                    ram,
+                    disk,
+                    if *online { 1 } else { 0 }
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn prune_telemetry_older_than(&self, cutoff_unix: i64) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let deleted = conn.execute(
-            "DELETE FROM telemetry_history WHERE ts_unix < ?1",
+            "DELETE FROM telemetry_history WHERE rowid IN (SELECT rowid FROM telemetry_history WHERE ts_unix < ?1 LIMIT 10000)",
             params![cutoff_unix],
         )?;
         Ok(deleted)
+    }
+
+    /// Hourly DB hygiene: prune expired support links & auth sessions, reclaim freed pages
+    /// incrementally, and passively checkpoint WAL without stalling active readers.
+    pub fn run_hourly_maintenance(&self, telemetry_cutoff_unix: i64) -> Result<()> {
+        let now_iso = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "DELETE FROM telemetry_history WHERE rowid IN (SELECT rowid FROM telemetry_history WHERE ts_unix < ?1 LIMIT 10000)",
+            params![telemetry_cutoff_unix],
+        );
+        let _ = conn.execute(
+            "DELETE FROM support_links WHERE expires_at < ?1",
+            params![now_iso],
+        );
+        let _ = conn.execute(
+            "DELETE FROM auth_sessions WHERE expires_at < ?1",
+            params![now_iso],
+        );
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
     }
 
     pub fn query_telemetry_history(
@@ -710,26 +849,29 @@ impl Database {
         since_unix: i64,
         max_points: usize,
     ) -> Result<Vec<TelemetryPoint>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT ts_unix, cpu_percent, ram_percent, disk_percent, online
-             FROM telemetry_history
-             WHERE device_id = ?1 AND ts_unix >= ?2
-             ORDER BY ts_unix ASC",
-        )?;
-        let rows = stmt.query_map(params![device_id, since_unix], |r| {
-            Ok(TelemetryPoint {
-                ts_unix: r.get(0)?,
-                cpu_percent: r.get::<_, f64>(1)? as f32,
-                ram_percent: r.get::<_, f64>(2)? as f32,
-                disk_percent: r.get::<_, f64>(3)? as f32,
-                online: r.get::<_, i64>(4)? != 0,
-            })
-        })?;
-        let mut all = Vec::new();
-        for r in rows {
-            all.push(r?);
-        }
+        let all = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT ts_unix, cpu_percent, ram_percent, disk_percent, online
+                 FROM telemetry_history
+                 WHERE device_id = ?1 AND ts_unix >= ?2
+                 ORDER BY ts_unix ASC",
+            )?;
+            let rows = stmt.query_map(params![device_id, since_unix], |r| {
+                Ok(TelemetryPoint {
+                    ts_unix: r.get(0)?,
+                    cpu_percent: r.get::<_, f64>(1)? as f32,
+                    ram_percent: r.get::<_, f64>(2)? as f32,
+                    disk_percent: r.get::<_, f64>(3)? as f32,
+                    online: r.get::<_, i64>(4)? != 0,
+                })
+            })?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        }; // release SQLite Mutex before CPU downsampling
         let cap = max_points.clamp(12, 720);
         if all.len() <= cap {
             return Ok(all);

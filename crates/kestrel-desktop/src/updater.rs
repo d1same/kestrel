@@ -245,8 +245,29 @@ pub fn check_and_stage_update(server_url: &str) -> anyhow::Result<UpdateStatus> 
         }
 
         let current_exe = std::env::current_exe()?;
-        let current_bytes = std::fs::read(&current_exe)?;
-        if sha256_bytes(&current_bytes).eq_ignore_ascii_case(expected_sha) {
+        let current_sha = {
+            static SELF_SHA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            if let Some(s) = SELF_SHA.get() {
+                s.clone()
+            } else {
+                use std::io::Read;
+                let file = std::fs::File::open(&current_exe)?;
+                let mut reader = std::io::BufReader::with_capacity(16 * 1024, file);
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                let h = hex::encode(hasher.finalize());
+                let _ = SELF_SHA.set(h.clone());
+                h
+            }
+        };
+        if current_sha.eq_ignore_ascii_case(expected_sha) {
             return Ok(UpdateStatus::UpToDate);
         }
 

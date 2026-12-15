@@ -424,13 +424,7 @@ fn capture_windows_gdi_reuse(
         anyhow::bail!("invalid monitor dimensions {}x{}", w, h);
     }
 
-    // Follow the active Windows input desktop (Winlogon login/lock/UAC screen OR Default user desktop)
-    // seamlessly when running inside the LocalSystem boot service console child!
-    if crate::win_service::sync_thread_to_input_desktop() {
-        *scratch_slot = None;
-        invalidate_bounds_cache();
-    }
-
+    // Input desktop sync is already handled once per frame in `capture_monitor_internal`.
     let screen_dc = unsafe { GetDC(std::ptr::null_mut()) };
     if screen_dc.is_null() {
         anyhow::bail!("GetDC(NULL) returned null");
@@ -745,7 +739,7 @@ fn capture_monitor_internal(
         reuse_rgb = Vec::new();
     }
     #[cfg(not(windows))]
-    let _ = (prev_bgra_hash, skip_if_unchanged, keep_scratch);
+    let _ = keep_scratch;
 
     let monitors = sorted_monitors();
     if monitors.is_empty() {
@@ -819,6 +813,14 @@ fn capture_monitor_internal(
         }
     };
 
+    // Short-circuit unchanged static desktops on macOS/Linux BEFORE resizing & RGB conversion!
+    let raw_rgba_hash = fast_frame_hash(rgba.as_raw());
+    if skip_if_unchanged && prev_bgra_hash == Some(raw_rgba_hash) {
+        return Ok(CaptureOutcome::Unchanged {
+            reuse_buf: reuse_rgb,
+        });
+    }
+
     let orig_w = rgba.width();
     let orig_h = rgba.height();
 
@@ -862,7 +864,7 @@ fn capture_monitor_internal(
             hash,
             is_headless_fallback: false,
         },
-        bgra_hash: hash,
+        bgra_hash: raw_rgba_hash,
     })
 }
 

@@ -447,6 +447,24 @@ pub fn apply_verified_binary_swap(
     }
 }
 
+static SELF_EXE_SHA256: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn sha256_file_streaming(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::with_capacity(16 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 pub async fn check_and_apply_update(
     control: &AgentControl,
     skip_if_sha: Option<&str>,
@@ -455,11 +473,17 @@ pub async fn check_and_apply_update(
         Ok(p) => p,
         Err(e) => return UpdateOutcome::Skipped(format!("cannot resolve exe path: {}", e)),
     };
-    let current_bytes = match std::fs::read(&current_exe) {
-        Ok(b) => b,
-        Err(e) => return UpdateOutcome::Skipped(format!("cannot read current exe: {}", e)),
+    let current_sha = if let Some(cached) = SELF_EXE_SHA256.get() {
+        cached.clone()
+    } else {
+        match sha256_file_streaming(&current_exe) {
+            Ok(h) => {
+                let _ = SELF_EXE_SHA256.set(h.clone());
+                h
+            }
+            Err(e) => return UpdateOutcome::Skipped(format!("cannot read current exe: {}", e)),
+        }
     };
-    let current_sha = sha256_bytes(&current_bytes);
 
     let base_http = {
         let cfg = control.live_config.lock().unwrap();

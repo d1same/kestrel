@@ -188,14 +188,14 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
     }>
   >([]);
 
+  useEffect(() => {
+    onPatchCacheChange?.(patchCaches);
+  }, [patchCaches, onPatchCacheChange]);
+
   const updatePatchCaches = (
     updater: (prev: Record<string, DevicePatchCacheEntry>) => Record<string, DevicePatchCacheEntry>
   ) => {
-    setPatchCaches((prev) => {
-      const next = updater(prev);
-      onPatchCacheChange?.(next);
-      return next;
-    });
+    setPatchCaches((prev) => updater(prev));
   };
 
   const loadPatchCaches = async () => {

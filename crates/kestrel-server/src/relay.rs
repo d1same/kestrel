@@ -62,9 +62,10 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::channel::<OutgoingWs>(WS_QUEUE_CAPACITY);
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
+        let mut batch = Vec::with_capacity(8);
         while let Some(first) = rx.recv().await {
-            let mut batch = Vec::with_capacity(8);
+            batch.clear();
             batch.push(first);
             while batch.len() < 8 {
                 match rx.try_recv() {
@@ -73,7 +74,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                 }
             }
             let mut write_failed = false;
-            for out in batch {
+            for out in batch.drain(..) {
                 let res = match out {
                     OutgoingWs::Signal(msg) => match serde_json::to_string(&msg) {
                         Ok(text) => ws_tx.feed(Message::Text(text.into())).await,
@@ -103,7 +104,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
     let mut unauth_permit = Some(match Arc::clone(&state.unauth_agent_sem).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+            let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                 message: "server busy: too many pending agent handshakes".into(),
             }));
             drop(tx);
@@ -118,6 +119,9 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                 warn!(conn_id, remote_ip = %remote_ip, "closing unauthenticated /ws/agent socket after 10s handshake timeout");
                 break;
             }
+            _ = &mut writer => {
+                break;
+            }
             _ = keepalive.tick() => {
                 if last_activity.elapsed() > std::time::Duration::from_secs(90) {
                     tracing::warn!(
@@ -127,7 +131,10 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                     );
                     break;
                 }
-                if tx.try_send(OutgoingWs::Ping(axum::body::Bytes::from_static(b"ksl"))).is_err() {
+                if matches!(
+                    tx.try_send(OutgoingWs::Ping(axum::body::Bytes::from_static(b"ksl"))),
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                ) {
                     break;
                 }
                 continue;
@@ -148,18 +155,32 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                 let Some(ref my_dev_id) = registered_device_id else {
                     break;
                 };
-                if let Some(target_tx) = extract_binary_session_id(&bytes).and_then(|sid| {
-                    state.sessions.get(sid).and_then(|sess| {
+                if let Some(sid) = extract_binary_session_id(&bytes) {
+                    let dead_sid = if let Some(sess) = state.sessions.get(sid) {
                         if sess.device_id == *my_dev_id && sess.agent_conn_id == conn_id {
                             sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
-                            Some(sess.client_tx.clone())
+                            let key = sess.key();
+                            match sess.client_tx.try_send(OutgoingWs::Binary(bytes)) {
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                    Some(key.clone())
+                                }
+                                _ => None,
+                            }
                         } else {
                             None
                         }
-                    })
-                }) {
-                    // Non-blocking try_send prevents a stalled client from OOMing the relay
-                    let _ = target_tx.try_send(OutgoingWs::Binary(bytes));
+                    } else {
+                        None
+                    };
+                    if let Some(dead) = dead_sid {
+                        state
+                            .sessions
+                            .remove_if(&dead, |_, s| s.agent_conn_id == conn_id);
+                        let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionClose {
+                            session_id: dead,
+                            reason: "controller disconnected".into(),
+                        }));
+                    }
                 }
                 continue;
             }
@@ -169,9 +190,8 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                     warn!(conn_id, bytes = t.len(), "closing unauthenticated /ws/agent socket exceeding 64 KiB pre-auth frame cap");
                     break;
                 }
-                let text = t.to_string();
-                let Ok(msg) = serde_json::from_str::<SignalMessage>(&text) else {
-                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                let Ok(msg) = serde_json::from_str::<SignalMessage>(t.as_str()) else {
+                    let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                         message: "malformed signal message".into(),
                     }));
                     if registered_device_id.is_none() {
@@ -197,14 +217,14 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         signature_b64,
                     } => {
                         if registered_device_id.is_some() {
-                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                            let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                                 message: "duplicate AgentHello rejected".into(),
                             }));
                             break;
                         }
 
                         if !state.auth.check_rate_limit(&format!("agent_hello:{}", remote_ip), 60, 300) {
-                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                            let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                                 message: "too many agent registration attempts; retry shortly".into(),
                             }));
                             break;
@@ -212,7 +232,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
 
                         let now = Utc::now().timestamp();
                         if (now - timestamp).abs() > 300 {
-                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                            let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                                 message: "clock skew too large".into(),
                             }));
                             break;
@@ -223,7 +243,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             Ok(expected_id) if expected_id == device_id => {}
                             _ => {
                                 warn!(device_id = %device_id, "agent device_id does not match Ed25519 pubkey");
-                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                                let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                                     message: "device_id does not match Ed25519 public key".into(),
                                 }));
                                 break;
@@ -235,7 +255,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             .is_err()
                         {
                             warn!(device_id = %device_id, "agent failed Ed25519 identity proof");
-                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                            let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                                 message: "invalid Ed25519 identity signature".into(),
                             }));
                             break;
@@ -244,7 +264,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         // Protect existing live QuickOneTime or Permanent device slots from key spoofing
                         if let Some(live_existing) = state.agents.get(&device_id) {
                             if live_existing.public_key_b64 != public_key_b64 {
-                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                                let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                                     message: "active device_id public key mismatch".into(),
                                 }));
                                 break;
@@ -256,7 +276,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             if existing.public_key_b64 == public_key_b64 {
                                 authorized = true;
                             } else {
-                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                                let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                                     message: "device_id public key mismatch (possible spoofing)"
                                         .into(),
                                 }));
@@ -276,7 +296,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                                             if access_mode == AccessMode::Permanent
                                                 && !link.allow_permanent
                                             {
-                                                let _ = tx.try_send(OutgoingWs::Signal(
+                                                let _ = tx.try_send(OutgoingWs::signal(
                                                     SignalMessage::Error {
                                                         message: "support link does not allow permanent enrollment".into(),
                                                     },
@@ -291,7 +311,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                                             {
                                                 authorized = true;
                                             } else {
-                                                let _ = tx.try_send(OutgoingWs::Signal(
+                                                let _ = tx.try_send(OutgoingWs::signal(
                                                     SignalMessage::Error {
                                                         message: "one-time support link already used".into(),
                                                     },
@@ -305,7 +325,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         }
 
                         if !authorized {
-                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                            let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                                 message: "unauthorized agent: invalid enrollment or support token"
                                     .into(),
                             }));
@@ -352,6 +372,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             latency_ms: None,
                             remote_ip: remote_ip.clone(),
                             tx: tx.clone(),
+                            last_persisted: std::time::Instant::now(),
                         };
                         let was_already_online = state.agents.contains_key(&device_id);
                         state.persist_connected_agent(&agent);
@@ -384,7 +405,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             );
                         }
 
-                        let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::AgentRegistered {
+                        let _ = tx.try_send(OutgoingWs::signal(SignalMessage::AgentRegistered {
                             device_id,
                             server_time: Utc::now().timestamp(),
                         }));
@@ -407,11 +428,29 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                                 // A newer connection for this device has already taken over.
                                 break;
                             }
-                            entry.telemetry = Some(sanitize_telemetry(telemetry));
+                            let clean_tel = sanitize_telemetry(telemetry);
+                            let macs_changed = entry
+                                .telemetry
+                                .as_ref()
+                                .map(|old| old.mac_addresses != clean_tel.mac_addresses)
+                                .unwrap_or(!clean_tel.mac_addresses.is_empty());
+                            let caps_changed = entry.capabilities != capabilities;
+                            let should_persist = macs_changed
+                                || caps_changed
+                                || entry.last_persisted.elapsed()
+                                    >= std::time::Duration::from_secs(300);
+                            entry.telemetry = Some(clean_tel);
                             entry.capabilities = capabilities;
-                            let snapshot = entry.clone();
+                            let snapshot = if should_persist {
+                                entry.last_persisted = std::time::Instant::now();
+                                Some(entry.clone())
+                            } else {
+                                None
+                            };
                             drop(entry);
-                            state.persist_connected_agent(&snapshot);
+                            if let Some(snap) = snapshot {
+                                state.persist_connected_agent(&snap);
+                            }
                         } else {
                             // Server slot was cleared (e.g. device revoked); close so agent re-registers cleanly.
                             break;
@@ -448,13 +487,30 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                                 SignalMessage::SessionReject { .. }
                                     | SignalMessage::SessionClose { .. }
                             );
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(3),
-                                client_tx.send(OutgoingWs::Signal(msg)),
-                            )
-                            .await;
-                            if is_terminal {
+                            let is_ciphertext = matches!(msg, SignalMessage::RelayCiphertext { .. });
+                            let send_closed = if is_ciphertext {
+                                matches!(
+                                    client_tx.try_send(OutgoingWs::signal(msg)),
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                                )
+                            } else {
+                                let res = tokio::time::timeout(
+                                    std::time::Duration::from_secs(3),
+                                    client_tx.send(OutgoingWs::signal(msg)),
+                                )
+                                .await;
+                                matches!(res, Ok(Err(_)))
+                            };
+                            if is_terminal || send_closed {
                                 state.sessions.remove_if(&sid, |_, s| s.agent_conn_id == conn_id);
+                                if send_closed && !is_terminal {
+                                    let _ = tx.try_send(OutgoingWs::signal(
+                                        SignalMessage::SessionClose {
+                                            session_id: sid,
+                                            reason: "controller disconnected".into(),
+                                        },
+                                    ));
+                                }
                             }
                         }
                     }
@@ -465,9 +521,12 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         payload_json,
                         error,
                     } => {
-                        if registered_device_id.is_some() {
-                            if let Some((_, tx_reply)) = state.pending_rmm.remove(&request_id) {
-                                let _ = tx_reply.send(RmmReply {
+                        if let Some(ref my_dev_id) = registered_device_id {
+                            if let Some((_, pending)) = state
+                                .pending_rmm
+                                .remove_if(&request_id, |_, e| e.device_id == *my_dev_id)
+                            {
+                                let _ = pending.reply_tx.send(RmmReply {
                                     ok,
                                     payload_json,
                                     error,
@@ -477,7 +536,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                     }
 
                     SignalMessage::Ping { nonce } => {
-                        let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Pong { nonce }));
+                        let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Pong { nonce }));
                     }
 
                     _ => {}
@@ -500,12 +559,18 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                 .sessions
                 .remove_if(&sid, |_, s| s.agent_conn_id == conn_id)
             {
-                let _ = sess.client_tx.try_send(OutgoingWs::Signal(SignalMessage::SessionClose {
+                let _ = sess.client_tx.try_send(OutgoingWs::signal(SignalMessage::SessionClose {
                     session_id: sid,
                     reason: "host agent disconnected".into(),
                 }));
             }
         }
+
+        // Fail-fast any in-flight RMM requests waiting on THIS disconnected agent socket
+        // instead of hanging HTTP callers until the 300s timeout.
+        state
+            .pending_rmm
+            .retain(|_, entry| entry.agent_conn_id != conn_id);
 
         // Only mark the device offline if this socket is STILL the active connection.
         if let Some((_, removed_agent)) = state
@@ -533,6 +598,8 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
         }
     }
 
+    drop(tx);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), &mut writer).await;
     writer.abort();
 }
 
@@ -559,9 +626,10 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::channel::<OutgoingWs>(WS_QUEUE_CAPACITY);
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
+        let mut batch = Vec::with_capacity(8);
         while let Some(first) = rx.recv().await {
-            let mut batch = Vec::with_capacity(8);
+            batch.clear();
             batch.push(first);
             while batch.len() < 8 {
                 match rx.try_recv() {
@@ -570,7 +638,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                 }
             }
             let mut write_failed = false;
-            for out in batch {
+            for out in batch.drain(..) {
                 let res = match out {
                     OutgoingWs::Signal(msg) => match serde_json::to_string(&msg) {
                         Ok(text) => ws_tx.feed(Message::Text(text.into())).await,
@@ -591,6 +659,9 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
     });
 
     let mut owned_sessions: HashSet<String> = HashSet::new();
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(30));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_activity = std::time::Instant::now();
 
     let expiry_sleep = async {
         match expires_at {
@@ -605,8 +676,35 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
 
     loop {
         let maybe_frame = tokio::select! {
+            _ = &mut writer => {
+                break;
+            }
+            _ = keepalive.tick() => {
+                if last_activity.elapsed() > std::time::Duration::from_secs(90) {
+                    tracing::warn!(
+                        user = %username,
+                        client_conn_id,
+                        "evicting unresponsive/half-open client WebSocket after 90s idle"
+                    );
+                    break;
+                }
+                owned_sessions.retain(|sid| {
+                    state
+                        .sessions
+                        .get(sid)
+                        .map(|s| s.client_conn_id == client_conn_id)
+                        .unwrap_or(false)
+                });
+                if matches!(
+                    tx.try_send(OutgoingWs::Ping(axum::body::Bytes::from_static(b"ksl"))),
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                ) {
+                    break;
+                }
+                continue;
+            }
             _ = &mut expiry_sleep => {
-                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                     message: "auth session expired".into(),
                 }));
                 break;
@@ -623,7 +721,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                 }
             } => {
                 if revoked_rx.as_ref().map(|r| *r.borrow()).unwrap_or(false) {
-                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                    let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                         message: "auth session revoked".into(),
                     }));
                     break;
@@ -636,36 +734,48 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
         let Some(Ok(frame)) = maybe_frame else {
             break;
         };
+        last_activity = std::time::Instant::now();
 
         match frame {
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Binary(bytes) => {
-                let outcome = extract_binary_session_id(&bytes).map(|sid| {
-                    if !owned_sessions.contains(sid) {
-                        return (None, None);
-                    }
-                    match state.sessions.get(sid) {
-                        Some(sess) if sess.client_conn_id == client_conn_id => {
-                            sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
-                            (Some(sess.agent_tx.clone()), None)
+                if let Some(sid) = extract_binary_session_id(&bytes) {
+                    if owned_sessions.contains(sid) {
+                        let dead_sid = match state.sessions.get(sid) {
+                            Some(sess) if sess.client_conn_id == client_conn_id => {
+                                sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
+                                let key = sess.key();
+                                match sess.agent_tx.try_send(OutgoingWs::Binary(bytes)) {
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                        Some((key.clone(), true))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => Some((sid.to_owned(), false)),
+                        };
+                        if let Some((dead, notify_client)) = dead_sid {
+                            owned_sessions.remove(&dead);
+                            if notify_client {
+                                state
+                                    .sessions
+                                    .remove_if(&dead, |_, s| s.client_conn_id == client_conn_id);
+                                let _ = tx.try_send(OutgoingWs::signal(
+                                    SignalMessage::SessionClose {
+                                        session_id: dead,
+                                        reason: "host agent disconnected".into(),
+                                    },
+                                ));
+                            }
                         }
-                        _ => (None, Some(sid.to_owned())),
-                    }
-                });
-                if let Some((target_tx, stale_sid)) = outcome {
-                    if let Some(agent_tx) = target_tx {
-                        let _ = agent_tx.try_send(OutgoingWs::Binary(bytes));
-                    } else if let Some(sid) = stale_sid {
-                        owned_sessions.remove(&sid);
                     }
                 }
                 continue;
             }
             Message::Close(_) => break,
             Message::Text(t) => {
-                let text = t.to_string();
-                let Ok(msg) = serde_json::from_str::<SignalMessage>(&text) else {
-                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+                let Ok(msg) = serde_json::from_str::<SignalMessage>(t.as_str()) else {
+                    let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Error {
                         message: "malformed signal message".into(),
                     }));
                     continue;
@@ -681,7 +791,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                         pairing_code,
                     } => {
                         if !is_valid_session_id(&session_id) {
-                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                            let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionReject {
                                 session_id,
                                 reason: "invalid session_id format".into(),
                             }));
@@ -699,7 +809,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                                 .iter()
                                 .any(|g| g.eq_ignore_ascii_case(dev_group.trim()));
                             if !group_ok {
-                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionReject {
                                     session_id,
                                     reason: "forbidden: device outside user's allowed groups".into(),
                                 }));
@@ -725,7 +835,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
 
                         // Reject duplicate session_id BEFORE checking/consuming single-use pairing code!
                         if state.sessions.contains_key(&session_id) {
-                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                            let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionReject {
                                 session_id,
                                 reason: "session_id already in use".into(),
                             }));
@@ -744,7 +854,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                         // Atomically verify online status + pairing code (constant-time, 5-attempt lockout, 10m TTL, single-use)
                         let (agent_conn_id, agent_name, agent_tx) = {
                             let Some(mut agent) = state.agents.get_mut(&target_device_id) else {
-                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionReject {
                                     session_id,
                                     reason: "target device is offline".into(),
                                 }));
@@ -756,7 +866,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                                 && agent.pairing_code.is_none()
                                 && !agent.pairing_blind
                             {
-                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionReject {
                                     session_id,
                                     reason: "Quick Support pairing code expired or already used".into(),
                                 }));
@@ -770,7 +880,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                                     .unwrap_or(false)
                                 {
                                     agent.pairing_blind = false;
-                                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                    let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionReject {
                                         session_id,
                                         reason: "Quick Support 6-digit pairing code has expired".into(),
                                     }));
@@ -778,7 +888,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                                 }
                                 if agent.pairing_attempts >= 5 {
                                     agent.pairing_blind = false;
-                                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                    let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionReject {
                                         session_id,
                                         reason: "too many invalid pairing attempts; code locked".into(),
                                     }));
@@ -794,7 +904,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                                     .unwrap_or(false)
                                 {
                                     agent.pairing_code = None;
-                                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                    let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionReject {
                                         session_id,
                                         reason: "Quick Support 6-digit pairing code has expired".into(),
                                     }));
@@ -812,7 +922,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                                     } else {
                                         "invalid 6-digit Quick Support pairing code"
                                     };
-                                    let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                    let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionReject {
                                         session_id,
                                         reason: reason.into(),
                                     }));
@@ -834,7 +944,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                         };
                         match state.sessions.entry(session_id.clone()) {
                             Entry::Occupied(_) => {
-                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionReject {
                                     session_id,
                                     reason: "session_id already in use".into(),
                                 }));
@@ -862,7 +972,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
 
                         let send_res = tokio::time::timeout(
                             std::time::Duration::from_secs(3),
-                            agent_tx.send(OutgoingWs::Signal(SignalMessage::SessionRequest {
+                            agent_tx.send(OutgoingWs::signal(SignalMessage::SessionRequest {
                                 session_id: session_id.clone(),
                                 target_device_id,
                                 controller_name: if controller_name.is_empty() {
@@ -879,7 +989,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                         if !matches!(send_res, Ok(Ok(()))) {
                             state.sessions.remove(&session_id);
                             owned_sessions.remove(&session_id);
-                            let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                            let _ = tx.try_send(OutgoingWs::signal(SignalMessage::SessionReject {
                                 session_id,
                                 reason: "host agent did not respond to session request".into(),
                             }));
@@ -887,23 +997,32 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                     }
 
                     SignalMessage::RelayCiphertext { ref session_id, .. } => {
-                        if owned_sessions.contains(session_id) {
-                            let target_tx = state.sessions.get(session_id).and_then(|sess| {
-                                if sess.client_conn_id == client_conn_id {
+                        let sid = session_id.clone();
+                        if owned_sessions.contains(&sid) {
+                            let dead = match state.sessions.get(&sid) {
+                                Some(sess) if sess.client_conn_id == client_conn_id => {
                                     sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
-                                    Some(sess.agent_tx.clone())
-                                } else {
-                                    None
+                                    matches!(
+                                        sess.agent_tx.try_send(OutgoingWs::signal(msg)),
+                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                                    )
                                 }
-                            });
-                            if let Some(agent_tx) = target_tx {
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(3),
-                                    agent_tx.send(OutgoingWs::Signal(msg)),
-                                )
-                                .await;
-                            } else {
-                                owned_sessions.remove(session_id);
+                                _ => true,
+                            };
+                            if dead {
+                                owned_sessions.remove(&sid);
+                                if state
+                                    .sessions
+                                    .remove_if(&sid, |_, s| s.client_conn_id == client_conn_id)
+                                    .is_some()
+                                {
+                                    let _ = tx.try_send(OutgoingWs::signal(
+                                        SignalMessage::SessionClose {
+                                            session_id: sid,
+                                            reason: "host agent disconnected".into(),
+                                        },
+                                    ));
+                                }
                             }
                         }
                     }
@@ -917,7 +1036,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                                 .sessions
                                 .remove_if(session_id, |_, s| s.client_conn_id == client_conn_id)
                             {
-                                let _ = sess.agent_tx.try_send(OutgoingWs::Signal(
+                                let _ = sess.agent_tx.try_send(OutgoingWs::signal(
                                     SignalMessage::SessionClose {
                                         session_id: session_id.clone(),
                                         reason: reason.clone(),
@@ -940,7 +1059,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                     }
 
                     SignalMessage::Ping { nonce } => {
-                        let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::Pong { nonce }));
+                        let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Pong { nonce }));
                     }
 
                     _ => {}
@@ -954,12 +1073,14 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
             .sessions
             .remove_if(&sid, |_, s| s.client_conn_id == client_conn_id)
         {
-            let _ = sess.agent_tx.try_send(OutgoingWs::Signal(SignalMessage::SessionClose {
+            let _ = sess.agent_tx.try_send(OutgoingWs::signal(SignalMessage::SessionClose {
                 session_id: sid,
                 reason: "controller disconnected".into(),
             }));
         }
     }
 
+    drop(tx);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), &mut writer).await;
     writer.abort();
 }

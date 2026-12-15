@@ -1143,7 +1143,8 @@ fn main() -> anyhow::Result<()> {
 
     let webview = builder.build(&window)?;
     let mut main_ui_state = WindowUiState::default();
-    let mut secondary_windows: HashMap<WindowId, (Window, WebView, WindowUiState)> = HashMap::new();
+    // Tuple order: WebView BEFORE Window so the child WebView always drops before its parent native Window.
+    let mut secondary_windows: HashMap<WindowId, (WebView, Window, WindowUiState)> = HashMap::new();
     let loop_proxy = proxy.clone();
 
     event_loop.run(move |event, elwt, control_flow| {
@@ -1155,6 +1156,7 @@ fn main() -> anyhow::Result<()> {
                 ..
             } => {
                 if window_id == main_window_id {
+                    desktop_clipboard.set_watching(false);
                     secondary_windows.clear();
                     *control_flow = ControlFlow::Exit;
                 } else {
@@ -1168,7 +1170,7 @@ fn main() -> anyhow::Result<()> {
             } => {
                 if window_id == main_window_id {
                     handle_window_activity(&window, &webview, &mut main_ui_state, Some(is_focused));
-                } else if let Some((swin, swv, sstate)) = secondary_windows.get_mut(&window_id) {
+                } else if let Some((swv, swin, sstate)) = secondary_windows.get_mut(&window_id) {
                     handle_window_activity(swin, swv, sstate, Some(is_focused));
                 }
             }
@@ -1179,7 +1181,7 @@ fn main() -> anyhow::Result<()> {
             } => {
                 if window_id == main_window_id {
                     handle_window_activity(&window, &webview, &mut main_ui_state, None);
-                } else if let Some((swin, swv, sstate)) = secondary_windows.get_mut(&window_id) {
+                } else if let Some((swv, swin, sstate)) = secondary_windows.get_mut(&window_id) {
                     handle_window_activity(swin, swv, sstate, None);
                 }
             }
@@ -1190,7 +1192,7 @@ fn main() -> anyhow::Result<()> {
                 let tid = target_id.unwrap_or(main_window_id);
                 if tid == main_window_id {
                     toggle_window_fullscreen(&window, &webview, &mut main_ui_state);
-                } else if let Some((swin, swv, sstate)) = secondary_windows.get_mut(&tid) {
+                } else if let Some((swv, swin, sstate)) = secondary_windows.get_mut(&tid) {
                     toggle_window_fullscreen(swin, swv, sstate);
                 }
             }
@@ -1198,26 +1200,27 @@ fn main() -> anyhow::Result<()> {
                 let tid = target_id.unwrap_or(main_window_id);
                 if tid == main_window_id {
                     start_minimize_window(&window, main_window_id, &mut main_ui_state, &loop_proxy);
-                } else if let Some((swin, _, sstate)) = secondary_windows.get_mut(&tid) {
+                } else if let Some((_, swin, sstate)) = secondary_windows.get_mut(&tid) {
                     start_minimize_window(swin, tid, sstate, &loop_proxy);
                 }
             }
             Event::UserEvent(UserEvent::PollExitFullscreen(tid)) => {
                 if tid == main_window_id {
                     handle_poll_exit_fullscreen(&window, main_window_id, &mut main_ui_state, &loop_proxy);
-                } else if let Some((swin, _, sstate)) = secondary_windows.get_mut(&tid) {
+                } else if let Some((_, swin, sstate)) = secondary_windows.get_mut(&tid) {
                     handle_poll_exit_fullscreen(swin, tid, sstate, &loop_proxy);
                 }
             }
             Event::UserEvent(UserEvent::ConfirmMinimized(tid)) => {
                 if tid == main_window_id {
                     handle_confirm_minimized(&window, main_window_id, &mut main_ui_state, &loop_proxy);
-                } else if let Some((swin, _, sstate)) = secondary_windows.get_mut(&tid) {
+                } else if let Some((_, swin, sstate)) = secondary_windows.get_mut(&tid) {
                     handle_confirm_minimized(swin, tid, sstate, &loop_proxy);
                 }
             }
             Event::UserEvent(UserEvent::ShowLauncher) => {
                 // Only mark launcher active when actually switching back to built-in launcher HTML
+                desktop_clipboard.set_watching(false);
                 launcher_active.store(true, Ordering::SeqCst);
                 let _ = webview.load_html(LAUNCHER_HTML);
             }
@@ -1303,7 +1306,7 @@ fn main() -> anyhow::Result<()> {
                         .with_url(&target_url)
                         .build(&sec_win);
                     if let Ok(wv) = sec_wv {
-                        secondary_windows.insert(sec_id, (sec_win, wv, WindowUiState::default()));
+                        secondary_windows.insert(sec_id, (wv, sec_win, WindowUiState::default()));
                     }
                 }
             }
@@ -1362,7 +1365,7 @@ fn main() -> anyhow::Result<()> {
                         .with_url(&url)
                         .build(&sec_win)
                     {
-                        secondary_windows.insert(sec_id, (sec_win, wv, WindowUiState::default()));
+                        secondary_windows.insert(sec_id, (wv, sec_win, WindowUiState::default()));
                     }
                 }
             }
@@ -1396,7 +1399,7 @@ fn main() -> anyhow::Result<()> {
             Event::UserEvent(UserEvent::NativeClipboard(target_id, payload_json)) => {
                 match target_id {
                     Some(tid) if tid != main_window_id => {
-                        if let Some((_, swv, _)) = secondary_windows.get(&tid) {
+                        if let Some((swv, _, _)) = secondary_windows.get(&tid) {
                             dispatch_native_clipboard(swv, &payload_json);
                         }
                     }

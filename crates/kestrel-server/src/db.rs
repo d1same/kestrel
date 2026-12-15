@@ -74,6 +74,7 @@ impl Database {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "
+            PRAGMA auto_vacuum = INCREMENTAL;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
@@ -191,6 +192,7 @@ impl Database {
                 acknowledged INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_alert_events_state ON alert_events(state, triggered_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_alert_events_triggered ON alert_events(triggered_at DESC);
 
             CREATE TABLE IF NOT EXISTS scheduled_jobs (
                 id TEXT PRIMARY KEY,
@@ -238,6 +240,7 @@ impl Database {
                 online INTEGER NOT NULL DEFAULT 1
             );
             CREATE INDEX IF NOT EXISTS idx_telemetry_dev_ts ON telemetry_history(device_id, ts_unix DESC);
+            CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry_history(ts_unix);
 
             CREATE TABLE IF NOT EXISTS device_software_cache (
                 device_id TEXT PRIMARY KEY,
@@ -302,12 +305,29 @@ impl Database {
 
     pub fn list_settings_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn.lock().unwrap();
+        // Use a binary range scan (`>= prefix AND < upper`) so SQLite uses the PRIMARY KEY B-tree
+        // index instead of full-scanning the settings table (including large branding blobs).
+        let mut out = Vec::new();
+        if let Some(last_char) = prefix.chars().last() {
+            if let Some(next_char) = char::from_u32(last_char as u32 + 1) {
+                let mut upper = prefix[..prefix.len() - last_char.len_utf8()].to_string();
+                upper.push(next_char);
+                let mut stmt =
+                    conn.prepare("SELECT key, value FROM settings WHERE key >= ?1 AND key < ?2")?;
+                let rows = stmt.query_map(params![prefix, upper], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for r in rows {
+                    out.push(r?);
+                }
+                return Ok(out);
+            }
+        }
         let pattern = format!("{}%", prefix);
         let mut stmt = conn.prepare("SELECT key, value FROM settings WHERE key LIKE ?1")?;
         let rows = stmt.query_map(params![pattern], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
-        let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
@@ -523,6 +543,18 @@ impl Database {
         let _ = conn.execute(
             "DELETE FROM settings WHERE key = ?1",
             params![format!("device_meta:{}", device_id)],
+        );
+        let _ = conn.execute(
+            "DELETE FROM device_patch_cache WHERE device_id = ?1",
+            params![device_id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM device_software_cache WHERE device_id = ?1",
+            params![device_id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM telemetry_history WHERE device_id = ?1",
+            params![device_id],
         );
         Ok(changed > 0)
     }

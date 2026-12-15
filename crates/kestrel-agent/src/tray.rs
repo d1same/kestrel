@@ -276,24 +276,27 @@ mod win32_tray {
     }
 
     fn build_status_summary(control: &AgentControl) -> String {
-        let cfg = control.live_config.lock().unwrap().clone();
-        let st = control.status.lock().unwrap().clone();
+        let device_name = control.live_config.lock().unwrap().device_name.clone();
+        let (connected, status_text) = {
+            let st = control.status.lock().unwrap();
+            (st.connected, st.status_text.clone())
+        };
         if control.is_paused() {
-            format!("Kestrel Host Agent — Paused ({})", cfg.device_name)
-        } else if st.status_text.starts_with("Checking for update")
-            || st.status_text.starts_with("Up to date")
-            || st.status_text.starts_with("Update ")
-            || st.status_text.starts_with("Updating")
+            format!("Kestrel Host Agent — Paused ({})", device_name)
+        } else if status_text.starts_with("Checking for update")
+            || status_text.starts_with("Up to date")
+            || status_text.starts_with("Update ")
+            || status_text.starts_with("Updating")
         {
-            format!("Kestrel Host Agent — {}", st.status_text)
-        } else if st.connected {
+            format!("Kestrel Host Agent — {}", status_text)
+        } else if connected {
             format!(
                 "Kestrel Host Agent v{} — Connected ({})",
                 crate::agent_build_label(),
-                cfg.device_name
+                device_name
             )
         } else {
-            format!("Kestrel Host Agent — {}", st.status_text)
+            format!("Kestrel Host Agent — {}", status_text)
         }
     }
 
@@ -730,20 +733,32 @@ mod win32_tray {
         TRAY_ICON_ADDED = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
     }
 
+    static LAST_TRAY_TIP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
     unsafe fn update_tray_tooltip(hwnd: HWND) {
         if !TRAY_ICON_ADDED {
             ensure_tray_icon_added(hwnd);
             if !TRAY_ICON_ADDED {
                 return;
             }
+            if let Ok(mut last) = LAST_TRAY_TIP.lock() {
+                last.clear();
+            }
         }
         let Some(ctx) = TRAY_CTX.get() else { return };
+        let summary = build_status_summary(&ctx.control);
+        if let Ok(mut last) = LAST_TRAY_TIP.lock() {
+            if *last == summary {
+                return;
+            }
+            *last = summary.clone();
+        }
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
         nid.uID = TRAY_UID;
         nid.uFlags = NIF_TIP;
-        copy_tip(&mut nid.szTip, &build_status_summary(&ctx.control));
+        copy_tip(&mut nid.szTip, &summary);
         if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
             TRAY_ICON_ADDED = false;
         }
@@ -1044,7 +1059,7 @@ mod win32_tray {
             TRAY_HWND.store(hwnd, Ordering::Release);
             WM_TASKBAR_CREATED = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
             ensure_tray_icon_added(hwnd);
-            SetTimer(hwnd, TIMER_TIP_UPDATE, 600, None);
+            SetTimer(hwnd, TIMER_TIP_UPDATE, 2000, None);
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

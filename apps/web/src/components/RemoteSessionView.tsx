@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Terminal as XTerm } from '@xterm/xterm';
-import { FitAddon } from '@xterm/addon-fit';
+import type { Terminal as XTerm } from '@xterm/xterm';
+import type { FitAddon } from '@xterm/addon-fit';
 import {
   ShieldCheck,
   Monitor,
@@ -205,10 +205,20 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const shellIdRef = useRef<string>('sh_main');
   const shellOpenedRef = useRef<boolean>(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordStreamRef = useRef<MediaStream | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
-  const downloadsRef = useRef<Map<string, { filename: string; chunks: Uint8Array[]; total: number }>>(
-    new Map()
-  );
+  const downloadsRef = useRef<
+    Map<
+      string,
+      {
+        filename: string;
+        chunks: Uint8Array[];
+        received: number;
+        total: number;
+        lastStatusAt: number;
+      }
+    >
+  >(new Map());
 
   const [status, setStatus] = useState<'connecting' | 'connected' | 'reconnecting' | 'error'>('connecting');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -731,16 +741,19 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     vp.scrollTop = Math.min(maxY, Math.max(0, Math.round(anchor.anchorY * displayDims.h - anchor.relY)));
   }, [displayDims.w, displayDims.h]);
 
-  // FPS & live bitrate counter tick
+  // FPS & live bitrate counter tick (skip unnecessary root re-renders when tab is hidden or unchanged)
   useEffect(() => {
     const t = window.setInterval(() => {
-      setFps(frameCounterRef.current);
-      setBitrateKbps(Math.round((bytesCounterRef.current * 8) / 1000));
+      const nextFps = frameCounterRef.current;
+      const nextKbps = Math.round((bytesCounterRef.current * 8) / 1000);
       frameCounterRef.current = 0;
       bytesCounterRef.current = 0;
+      if (document.hidden || backgroundOnly) return;
+      setFps((prev) => (prev === nextFps ? prev : nextFps));
+      setBitrateKbps((prev) => (prev === nextKbps ? prev : nextKbps));
     }, 1000);
     return () => clearInterval(t);
-  }, []);
+  }, [backgroundOnly]);
 
   // Grab System Keys (Alt+Tab, Win, Win+E, Win+D) in fullscreen via Keyboard Lock API (Chrome / Edge / Console WebView2)
   useEffect(() => {
@@ -882,9 +895,16 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         // ignore
       }
       try {
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-          mediaRecorderRef.current.stop();
+        const rec = mediaRecorderRef.current;
+        if (rec) {
+          rec.ondataavailable = null;
+          rec.onstop = null;
+          if (rec.state !== 'inactive') rec.stop();
+          mediaRecorderRef.current = null;
         }
+        recordStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+        recordStreamRef.current = null;
+        recordedChunksRef.current = [];
       } catch {
         // ignore
       }
@@ -901,22 +921,25 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   useEffect(() => {
     const h264Player = new WebCodecsH264Player(
       (vframe) => {
-        const canvas = canvasRef.current;
-        if (canvas) {
-          if (canvas.width !== vframe.displayWidth || canvas.height !== vframe.displayHeight) {
-            canvas.width = vframe.displayWidth;
-            canvas.height = vframe.displayHeight;
-            canvasCtxRef.current = null;
+        try {
+          const canvas = canvasRef.current;
+          if (canvas) {
+            if (canvas.width !== vframe.displayWidth || canvas.height !== vframe.displayHeight) {
+              canvas.width = vframe.displayWidth;
+              canvas.height = vframe.displayHeight;
+              canvasCtxRef.current = null;
+            }
+            const ctx =
+              canvasCtxRef.current ||
+              (canvasCtxRef.current = canvas.getContext('2d', {
+                alpha: false,
+                desynchronized: true,
+              }));
+            ctx?.drawImage(vframe, 0, 0);
           }
-          const ctx =
-            canvasCtxRef.current ||
-            (canvasCtxRef.current = canvas.getContext('2d', {
-              alpha: false,
-              desynchronized: true,
-            }));
-          ctx?.drawImage(vframe, 0, 0);
+        } finally {
+          vframe.close();
         }
-        vframe.close();
       },
       () => {
         sessionRef.current?.requestKeyframe();
@@ -1086,6 +1109,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       sessionRef.current = null;
       h264Player.close();
       audioPlayer.close();
+      // Release any interrupted file/clipboard download buffers across reconnects
+      downloadsRef.current.clear();
+      initiatedDownloadsRef.current.clear();
+      clipDownloadsRef.current.clear();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [device.device_id, reconnectNonce]);
@@ -1131,53 +1158,66 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [drawerOpen, drawerTab, status]);
 
-  // Initialize xterm.js when Terminal tab is opened
+  // Lazily load & initialize xterm.js when Terminal tab is opened (saves 285 KB on initial load)
   useEffect(() => {
     if (!drawerOpen || drawerTab !== 'terminal' || status !== 'connected') return;
     if (!termContainerRef.current) return;
 
-    if (!termRef.current) {
-      const term = new XTerm({
-        cursorBlink: true,
-        fontSize: 12,
-        fontFamily: 'JetBrains Mono, Consolas, monospace',
-        theme: {
-          background: '#0B0E14',
-          foreground: '#E2E8F0',
-          cursor: '#22D3EE',
-          selectionBackground: '#22D3EE44',
-        },
-      });
-      const fit = new FitAddon();
-      term.loadAddon(fit);
-      term.open(termContainerRef.current);
-      fit.fit();
-      termRef.current = term;
-      fitRef.current = fit;
+    let cancelled = false;
+    let fitTimer: number | null = null;
+    const container = termContainerRef.current;
 
-      term.onData((data) => {
-        const bytes = new TextEncoder().encode(data);
-        sessionRef.current?.sendPayload(ChannelId.Shell, {
-          kind: 'shell_input',
-          shell_id: shellIdRef.current,
-          data_b64: toBase64(bytes),
+    const ensureTerm = async () => {
+      if (!termRef.current) {
+        const [{ Terminal: XTermCtor }, { FitAddon: FitAddonCtor }] = await Promise.all([
+          import('@xterm/xterm'),
+          import('@xterm/addon-fit'),
+          import('@xterm/xterm/css/xterm.css'),
+        ]);
+        if (cancelled || !termContainerRef.current) return;
+        const term = new XTermCtor({
+          cursorBlink: true,
+          fontSize: 12,
+          fontFamily: 'JetBrains Mono, Consolas, monospace',
+          theme: {
+            background: '#0B0E14',
+            foreground: '#E2E8F0',
+            cursor: '#22D3EE',
+            selectionBackground: '#22D3EE44',
+          },
         });
-      });
+        const fit = new FitAddonCtor();
+        term.loadAddon(fit);
+        term.open(termContainerRef.current);
+        fit.fit();
+        termRef.current = term;
+        fitRef.current = fit;
 
-      if (!shellOpenedRef.current && grantedCaps.shell) {
+        term.onData((data) => {
+          const bytes = new TextEncoder().encode(data);
+          sessionRef.current?.sendPayload(ChannelId.Shell, {
+            kind: 'shell_input',
+            shell_id: shellIdRef.current,
+            data_b64: toBase64(bytes),
+          });
+        });
+      } else {
+        fitTimer = window.setTimeout(() => fitRef.current?.fit(), 50);
+      }
+
+      if (!cancelled && termRef.current && !shellOpenedRef.current && grantedCaps.shell) {
         shellOpenedRef.current = true;
         sessionRef.current?.sendPayload(ChannelId.Shell, {
           kind: 'shell_open',
           shell_id: shellIdRef.current,
-          cols: term.cols || 80,
-          rows: term.rows || 24,
+          cols: termRef.current.cols || 80,
+          rows: termRef.current.rows || 24,
         });
       }
-    } else {
-      setTimeout(() => fitRef.current?.fit(), 50);
-    }
+    };
 
-    const container = termContainerRef.current;
+    void ensureTerm();
+
     const ro = new ResizeObserver(() => {
       if (!fitRef.current || !termRef.current) return;
       try {
@@ -1195,7 +1235,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       }
     });
     ro.observe(container);
-    return () => ro.disconnect();
+    return () => {
+      cancelled = true;
+      if (fitTimer !== null) window.clearTimeout(fitTimer);
+      ro.disconnect();
+    };
   }, [drawerOpen, drawerTab, status, grantedCaps.shell]);
 
   const applyTileDelta = (
@@ -1353,26 +1397,29 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     paintChainRef.current = paintChainRef.current
       .then(async () => {
         const bmp = await bmpPromise;
-        if (frameEpochRef.current === myEpoch) {
-          const canvas = canvasRef.current;
-          if (canvas) {
-            if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-              canvas.width = bmp.width;
-              canvas.height = bmp.height;
-              canvasCtxRef.current = null;
-            }
-            const ctx =
-              canvasCtxRef.current ||
-              (canvasCtxRef.current = canvas.getContext('2d', {
-                alpha: false,
-                desynchronized: true,
-              }));
-            if (ctx) {
-              ctx.drawImage(bmp, 0, 0);
+        try {
+          if (frameEpochRef.current === myEpoch) {
+            const canvas = canvasRef.current;
+            if (canvas) {
+              if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+                canvas.width = bmp.width;
+                canvas.height = bmp.height;
+                canvasCtxRef.current = null;
+              }
+              const ctx =
+                canvasCtxRef.current ||
+                (canvasCtxRef.current = canvas.getContext('2d', {
+                  alpha: false,
+                  desynchronized: true,
+                }));
+              if (ctx) {
+                ctx.drawImage(bmp, 0, 0);
+              }
             }
           }
+        } finally {
+          bmp.close();
         }
-        bmp.close();
       })
       .catch(() => {})
       .finally(() => {
@@ -1497,22 +1544,34 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         const map = downloadsRef.current;
         let rec = map.get(payload.transfer_id);
         if (!rec) {
-          rec = { filename: payload.filename, chunks: [], total: payload.total_size };
+          rec = {
+            filename: payload.filename,
+            chunks: [],
+            received: 0,
+            total: payload.total_size,
+            lastStatusAt: 0,
+          };
           map.set(payload.transfer_id, rec);
         }
         const chunkBytes = payload.data_b64 ? fromBase64(payload.data_b64) : new Uint8Array(0);
-        const currentBytes = rec.chunks.reduce((acc, c) => acc + c.length, 0);
-        if (currentBytes + chunkBytes.length > MAX_MANUAL_DOWNLOAD_BYTES) {
+        if (rec.received + chunkBytes.length > MAX_MANUAL_DOWNLOAD_BYTES) {
           map.delete(payload.transfer_id);
           initiatedDownloadsRef.current.delete(payload.transfer_id);
           setFileStatus(`Download aborted: ${rec.filename} exceeded 256 MiB safety cap`);
           break;
         }
         rec.chunks.push(chunkBytes);
-        setFileStatus(`Downloading ${rec.filename}...`);
+        rec.received += chunkBytes.length;
+        const nowMs = performance.now();
+        if (!payload.is_last && nowMs - rec.lastStatusAt >= 250) {
+          rec.lastStatusAt = nowMs;
+          const pct = rec.total > 0 ? Math.min(99, Math.round((rec.received / rec.total) * 100)) : 0;
+          setFileStatus(
+            pct > 0 ? `Downloading ${rec.filename} (${pct}%)…` : `Downloading ${rec.filename}…`
+          );
+        }
         if (payload.is_last) {
-          const totalLen = rec.chunks.reduce((acc, c) => acc + c.length, 0);
-          const merged = new Uint8Array(totalLen);
+          const merged = new Uint8Array(rec.received);
           let off = 0;
           for (const c of rec.chunks) {
             merged.set(c, off);
@@ -1657,7 +1716,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       case 'chat_message': {
         const senderName = payload.sender || device.name;
         const msgText = payload.text || '';
-        setChatMessages((prev) => [...prev, { sender: senderName, text: msgText, ts: Date.now() }]);
+        setChatMessages((prev) =>
+          [...prev, { sender: senderName, text: msgText, ts: Date.now() }].slice(-500)
+        );
         if (!(drawerViewRef.current.open && drawerViewRef.current.tab === 'chat')) {
           setUnreadChatCount((n) => n + 1);
           flashFeedback(`Chat from ${senderName}: ${msgText.slice(0, 80)}`);
@@ -2472,6 +2533,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     if (!recording) {
       try {
         const stream = canvas.captureStream(20);
+        recordStreamRef.current = stream;
         const preferredMime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(
           (m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)
         );
@@ -2484,6 +2546,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         };
         rec.onstop = () => {
           const blob = new Blob(recordedChunksRef.current, { type: preferredMime || 'video/webm' });
+          recordedChunksRef.current = [];
+          stream.getTracks().forEach((tr) => tr.stop());
+          if (recordStreamRef.current === stream) recordStreamRef.current = null;
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = url;
@@ -2495,11 +2560,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         mediaRecorderRef.current = rec;
         setRecording(true);
       } catch {
+        recordStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+        recordStreamRef.current = null;
         setRecording(false);
       }
     } else {
       mediaRecorderRef.current?.stop();
       mediaRecorderRef.current = null;
+      recordStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+      recordStreamRef.current = null;
       setRecording(false);
     }
   };
@@ -2518,7 +2587,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       text,
       timestamp: Math.floor(Date.now() / 1000),
     });
-    setChatMessages((prev) => [...prev, { sender: 'You', text, ts: Date.now() }]);
+    setChatMessages((prev) =>
+      [...prev, { sender: 'You', text, ts: Date.now() }].slice(-500)
+    );
     setChatInput('');
   };
 
@@ -4270,23 +4341,22 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 </div>
               )}
 
-              {drawerTab === 'terminal' && (
-                <div className="h-full flex flex-col">
-                  <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-2">
-                    Headless E2EE PTY Shell
-                  </div>
-                  {!grantedCaps.shell ? (
-                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200">
-                      Remote Shell is disabled in Quick One-Time mode for safety.
-                    </div>
-                  ) : (
-                    <div
-                      ref={termContainerRef}
-                      className="flex-1 min-h-[360px] rounded-xl overflow-hidden border border-[#1F2937] bg-[#0B0E14] p-1"
-                    />
-                  )}
+              {/* Keep Terminal container mounted while drawer is open so switching tabs never detaches xterm's DOM tree */}
+              <div className={drawerTab === 'terminal' ? 'h-full flex flex-col' : 'hidden'}>
+                <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-2">
+                  Headless E2EE PTY Shell
                 </div>
-              )}
+                {!grantedCaps.shell ? (
+                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200">
+                    Remote Shell is disabled in Quick One-Time mode for safety.
+                  </div>
+                ) : (
+                  <div
+                    ref={termContainerRef}
+                    className="flex-1 min-h-[360px] rounded-xl overflow-hidden border border-[#1F2937] bg-[#0B0E14] p-1"
+                  />
+                )}
+              </div>
 
               {drawerTab === 'tools' && (
                 <div className="space-y-4">

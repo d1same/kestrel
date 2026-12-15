@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Monitor,
   MonitorPlay,
@@ -65,10 +65,20 @@ import {
   UserRole,
 } from '../lib/types';
 import { SupportLinkModal } from './SupportLinkModal';
-import { RemoteSessionView } from './RemoteSessionView';
-import { SettingsPanel } from './SettingsPanel';
-import { DownloadsPanel } from './DownloadsPanel';
-import { RmmBackgroundStatus, RmmPanel } from './RmmPanel';
+import type { RmmBackgroundStatus } from './RmmPanel';
+
+const RemoteSessionView = lazy(() =>
+  import('./RemoteSessionView').then((m) => ({ default: m.RemoteSessionView }))
+);
+const SettingsPanel = lazy(() =>
+  import('./SettingsPanel').then((m) => ({ default: m.SettingsPanel }))
+);
+const DownloadsPanel = lazy(() =>
+  import('./DownloadsPanel').then((m) => ({ default: m.DownloadsPanel }))
+);
+const RmmPanel = lazy(() =>
+  import('./RmmPanel').then((m) => ({ default: m.RmmPanel }))
+);
 
 interface DashboardProps {
   username: string;
@@ -305,14 +315,27 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [quickJoinCode, setQuickJoinCode] = useState('');
   const [quickJoinDeviceId, setQuickJoinDeviceId] = useState('');
   const [toast, setToast] = useState<string | null>(null);
+  const [rmmVisited, setRmmVisited] = useState(false);
+  const toastTimerRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const activeSessionRef = useRef(activeSession);
   activeSessionRef.current = activeSession;
 
-  const showToast = (msg: string) => {
+  useEffect(() => {
+    if (nav === 'rmm' && !rmmVisited) setRmmVisited(true);
+  }, [nav, rmmVisited]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 3200);
-  };
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -351,6 +374,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
   useEffect(() => {
     refreshDevices();
     api.getPolicies().then(setPolicies).catch(() => {});
+    api
+      .listPatchCaches()
+      .then((list) => {
+        const map: Record<string, DevicePatchCacheEntry> = {};
+        for (const item of list) map[item.device_id] = item;
+        setRmmPatchMap(map);
+      })
+      .catch(() => {});
     const t = window.setInterval(() => {
       if (!activeSessionRef.current && !document.hidden) {
         refreshDevices(false);
@@ -359,7 +390,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     return () => clearInterval(t);
   }, []);
 
-  // Wake & Auto-Connect polling loop (polls every 2.5s for up to 90s, connects the instant target comes online)
+  // Wake & Auto-Connect: detect target coming online without recreating the interval on every poll
   useEffect(() => {
     if (!wakingDevice) return;
     const target = devices.find((d) => d.device_id === wakingDevice.deviceId);
@@ -367,19 +398,25 @@ export const Dashboard: React.FC<DashboardProps> = ({
       setWakingDevice(null);
       showToast(`${target.name} is awake — connecting…`);
       startConnect(target);
-      return;
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wakingDevice, devices]);
+
+  useEffect(() => {
+    if (!wakingDevice) return;
     const timer = window.setInterval(() => {
       if (Date.now() - wakingDevice.startedAt > 90_000) {
         setWakingDevice(null);
         showToast(`${wakingDevice.name} did not come online within 90s`);
         return;
       }
-      void refreshDevices(false);
+      if (!document.hidden) {
+        void refreshDevices(false);
+      }
     }, 2500);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wakingDevice, devices]);
+  }, [wakingDevice]);
 
   useEffect(() => {
     if (nav === 'quick_support') {
@@ -1972,20 +2009,28 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </div>
           )}
 
-          {/* Keep RmmPanel persistently mounted so switching tabs/windows or opening remote sessions NEVER stops running scans, patch installs, or scripts */}
-          <div className={nav === 'rmm' ? '' : 'hidden'}>
-            <RmmPanel
-              devices={devices}
-              canOperate={role !== 'viewer'}
-              focusDeviceId={rmmFocus.deviceId}
-              focusNonce={rmmFocus.nonce}
-              onToast={showToast}
-              onRebootDevice={(d) => void handleRebootDevice(d)}
-              onConnectDevice={(d) => startConnect(d)}
-              onPatchCacheChange={setRmmPatchMap}
-              onActivityChange={setRmmStatus}
-            />
-          </div>
+          {/* Mount RmmPanel lazily on first visit, then keep it mounted so switching tabs/windows NEVER stops running scans, patch installs, or scripts */}
+          {rmmVisited && (
+            <div className={nav === 'rmm' ? '' : 'hidden'}>
+              <Suspense
+                fallback={
+                  <div className="p-6 text-xs text-[var(--k-text-muted)]">Loading Fleet RMM…</div>
+                }
+              >
+                <RmmPanel
+                  devices={devices}
+                  canOperate={role !== 'viewer'}
+                  focusDeviceId={rmmFocus.deviceId}
+                  focusNonce={rmmFocus.nonce}
+                  onToast={showToast}
+                  onRebootDevice={(d) => void handleRebootDevice(d)}
+                  onConnectDevice={(d) => startConnect(d)}
+                  onPatchCacheChange={setRmmPatchMap}
+                  onActivityChange={setRmmStatus}
+                />
+              </Suspense>
+            </div>
+          )}
 
           {nav === 'quick_support' && (
             <div className="space-y-4 max-w-4xl">
@@ -2061,11 +2106,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
           )}
 
           {nav === 'downloads' && (
-            <DownloadsPanel
-              publicUrl={publicUrl}
-              enrollToken={enrollToken}
-              onToast={showToast}
-            />
+            <Suspense
+              fallback={
+                <div className="p-6 text-xs text-[var(--k-text-muted)]">Loading Installers…</div>
+              }
+            >
+              <DownloadsPanel
+                publicUrl={publicUrl}
+                enrollToken={enrollToken}
+                onToast={showToast}
+              />
+            </Suspense>
           )}
 
           {nav === 'audit' && (
@@ -2319,17 +2370,23 @@ export const Dashboard: React.FC<DashboardProps> = ({
           )}
 
           {nav === 'settings' && (
-            <SettingsPanel
-              username={username}
-              role={role}
-              enrollToken={enrollToken}
-              publicUrl={publicUrl}
-              totpEnabled={totpEnabled}
-              onTotpChange={onTotpChange}
-              onEnrollTokenRotated={onEnrollTokenChange}
-              onBrandingUpdated={onBrandingUpdated}
-              onToast={showToast}
-            />
+            <Suspense
+              fallback={
+                <div className="p-6 text-xs text-[var(--k-text-muted)]">Loading Settings…</div>
+              }
+            >
+              <SettingsPanel
+                username={username}
+                role={role}
+                enrollToken={enrollToken}
+                publicUrl={publicUrl}
+                totpEnabled={totpEnabled}
+                onTotpChange={onTotpChange}
+                onEnrollTokenRotated={onEnrollTokenChange}
+                onBrandingUpdated={onBrandingUpdated}
+                onToast={showToast}
+              />
+            </Suspense>
           )}
         </main>
       </div>
@@ -2637,63 +2694,72 @@ export const Dashboard: React.FC<DashboardProps> = ({
       )}
 
       {activeSession && (
-        <RemoteSessionView
-          key={`${activeSession.device.device_id}-${activeSession.backgroundOnly ? 'bg' : 'desktop'}`}
-          device={activeSession.device}
-          username={username}
-          allDevices={devices}
-          initialTab={activeSession.initialTab}
-          initialMonitor={activeSession.initialMonitor}
-          pairingCode={activeSession.pairingCode}
-          backgroundOnly={activeSession.backgroundOnly}
-          defaultCapabilities={policies?.default_capabilities}
-          onSwitchToDesktop={() =>
-            setActiveSession((prev) => {
-              if (!prev) return null;
-              if (isThisPc(prev.device)) {
-                showToast(
-                  `Blocked: ${prev.device.name} is this computer — remote desktop is disabled to prevent mirror loops.`
-                );
-                return prev;
-              }
-              return { ...prev, backgroundOnly: false };
-            })
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 bg-[#0B0E14] text-slate-300 flex items-center justify-center gap-2.5 text-xs">
+              <span className="w-2 h-2 rounded-full bg-[var(--k-accent)] animate-pulse" />
+              Opening encrypted remote session…
+            </div>
           }
-          onSwitchDevice={(nextDevice) => {
-            if (isThisPc(nextDevice)) {
-              showToast(
-                `Blocked: ${nextDevice.name} is this computer — cannot switch remote desktop to itself.`
+        >
+          <RemoteSessionView
+            key={`${activeSession.device.device_id}-${activeSession.backgroundOnly ? 'bg' : 'desktop'}`}
+            device={activeSession.device}
+            username={username}
+            allDevices={devices}
+            initialTab={activeSession.initialTab}
+            initialMonitor={activeSession.initialMonitor}
+            pairingCode={activeSession.pairingCode}
+            backgroundOnly={activeSession.backgroundOnly}
+            defaultCapabilities={policies?.default_capabilities}
+            onSwitchToDesktop={() =>
+              setActiveSession((prev) => {
+                if (!prev) return null;
+                if (isThisPc(prev.device)) {
+                  showToast(
+                    `Blocked: ${prev.device.name} is this computer — remote desktop is disabled to prevent mirror loops.`
+                  );
+                  return prev;
+                }
+                return { ...prev, backgroundOnly: false };
+              })
+            }
+            onSwitchDevice={(nextDevice) => {
+              if (isThisPc(nextDevice)) {
+                showToast(
+                  `Blocked: ${nextDevice.name} is this computer — cannot switch remote desktop to itself.`
+                );
+                return;
+              }
+              if (nextDevice.pairing_code_active) {
+                setActiveSession(null);
+                setPairingInput('');
+                setPairingPrompt({ device: nextDevice });
+              } else {
+                setActiveSession({ device: nextDevice });
+              }
+            }}
+            onDeviceMetaUpdated={(deviceId, patch) => {
+              setDevices((prev) =>
+                prev.map((d) => (d.device_id === deviceId ? { ...d, ...patch } : d))
               );
-              return;
-            }
-            if (nextDevice.pairing_code_active) {
+              setActiveSession((prev) =>
+                prev && prev.device.device_id === deviceId
+                  ? { ...prev, device: { ...prev.device, ...patch } }
+                  : prev
+              );
+            }}
+            onExit={() => {
+              try {
+                sessionStorage.removeItem('kestrel_active_session_v1');
+              } catch {
+                // ignore
+              }
               setActiveSession(null);
-              setPairingInput('');
-              setPairingPrompt({ device: nextDevice });
-            } else {
-              setActiveSession({ device: nextDevice });
-            }
-          }}
-          onDeviceMetaUpdated={(deviceId, patch) => {
-            setDevices((prev) =>
-              prev.map((d) => (d.device_id === deviceId ? { ...d, ...patch } : d))
-            );
-            setActiveSession((prev) =>
-              prev && prev.device.device_id === deviceId
-                ? { ...prev, device: { ...prev.device, ...patch } }
-                : prev
-            );
-          }}
-          onExit={() => {
-            try {
-              sessionStorage.removeItem('kestrel_active_session_v1');
-            } catch {
-              // ignore
-            }
-            setActiveSession(null);
-            refreshDevices(false);
-          }}
-        />
+              refreshDevices(false);
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -241,7 +241,9 @@ fn main() -> anyhow::Result<()> {
         std::env::set_var("KESTREL_SERVICE_CHILD", "1");
     }
 
+    // 2 Tokio worker threads are plenty for a single WebSocket daemon (avoids 16-32 idle threads on high-core hosts)
     tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()?
         .block_on(async_main(cli))

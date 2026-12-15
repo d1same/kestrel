@@ -209,7 +209,6 @@ $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | 
 
 pub fn collect_full_report() -> FullDiagnosticsReport {
     let mut sys = System::new_all();
-    sys.refresh_all();
     // Brief delta sample so sysinfo reports real CPU & per-process CPU percentages instead of 0.0%
     std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     sys.refresh_cpu_usage();

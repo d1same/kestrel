@@ -269,7 +269,7 @@ pub async fn execute_job_run(state: Arc<AppState>, run: JobRunRecord) {
                         });
                     if res.ok && auto_reboot && res.reboot_required {
                         if let Some(a) = state.agents.get(&run.device_id) {
-                            let _ = a.tx.try_send(OutgoingWs::Signal(SignalMessage::HostAction {
+                            let _ = a.tx.try_send(OutgoingWs::signal(SignalMessage::HostAction {
                                 action: "reboot".into(),
                             }));
                         }
@@ -399,7 +399,7 @@ pub async fn execute_job_run(state: Arc<AppState>, run: JobRunRecord) {
             if let Some(a) = state.agents.get(&run.device_id) {
                 let sent = a
                     .tx
-                    .try_send(OutgoingWs::Signal(SignalMessage::HostAction {
+                    .try_send(OutgoingWs::signal(SignalMessage::HostAction {
                         action: "update_now".into(),
                     }))
                     .is_ok();
@@ -494,7 +494,7 @@ pub fn send_wol_for_device(state: &AppState, device_id: &str) -> bool {
     for entry in state.agents.iter() {
         let a = entry.value();
         if a.device_id != device_id && a.access_mode == AccessMode::Permanent {
-            let _ = a.tx.try_send(OutgoingWs::Signal(SignalMessage::WakeOnLan {
+            let _ = a.tx.try_send(OutgoingWs::signal(SignalMessage::WakeOnLan {
                 mac_address: mac.clone(),
             }));
         }
@@ -517,20 +517,23 @@ pub fn spawn_drain_offline_jobs(state: Arc<AppState>, device_id: String) {
             count = queued.len(),
             "Draining offline RMM job queue for reconnected host"
         );
-        for run in queued {
+        let mut iter = queued.into_iter();
+        while let Some(run) = iter.next() {
             if !state.agents.contains_key(&device_id) {
-                // Re-queue if agent disconnected mid-drain
-                let _ = state.db.update_job_run_state(
-                    &run.id,
-                    JobRunUpdate {
-                        status: "queued",
-                        exit_code: None,
-                        summary: "Re-queued: agent disconnected before execution",
-                        output: "",
-                        started_at: None,
-                        finished_at: None,
-                    },
-                );
+                // Re-queue this AND all remaining claimed jobs so none stay permanently stuck in 'running'
+                for remaining in std::iter::once(run).chain(iter) {
+                    let _ = state.db.update_job_run_state(
+                        &remaining.id,
+                        JobRunUpdate {
+                            status: "queued",
+                            exit_code: None,
+                            summary: "Re-queued: agent disconnected before execution",
+                            output: "",
+                            started_at: None,
+                            finished_at: None,
+                        },
+                    );
+                }
                 break;
             }
             execute_job_run(Arc::clone(&state), run).await;
@@ -581,7 +584,11 @@ pub async fn trigger_scheduled_job(
                 finished_at: None,
             };
             let _ = state.db.insert_job_run(&run);
-            tokio::spawn(execute_job_run(Arc::clone(&state), run));
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let Ok(_permit) = st.rmm_job_sem.acquire().await else { return };
+                execute_job_run(Arc::clone(&st), run).await;
+            });
             dispatched += 1;
             continue;
         }
@@ -605,7 +612,11 @@ pub async fn trigger_scheduled_job(
                 finished_at: None,
             };
             let _ = state.db.insert_job_run(&run);
-            tokio::spawn(execute_job_run(Arc::clone(&state), run));
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let Ok(_permit) = st.rmm_job_sem.acquire().await else { return };
+                execute_job_run(Arc::clone(&st), run).await;
+            });
             dispatched += 1;
         } else if job.queue_if_offline {
             let run = JobRunRecord {
@@ -652,10 +663,12 @@ pub fn spawn_rmm_supervisor(state: Arc<AppState>) {
             let now = Utc::now();
             let now_unix = now.timestamp();
 
-            // 1. Sample telemetry every 60s into 30-day SQLite ring buffer
+            // 1. Sample telemetry every 60s into 30-day SQLite ring buffer (single batched tx)
+            let mut sampled_devices: Option<Vec<kestrel_proto::DeviceSummary>> = None;
             if now_unix - last_sample_unix >= 60 {
                 last_sample_unix = now_unix;
                 let devices = state.list_device_summaries();
+                let mut batch: Vec<(String, f32, f32, f32, bool)> = Vec::with_capacity(devices.len());
                 for dev in &devices {
                     if dev.access_mode != AccessMode::Permanent {
                         continue;
@@ -671,26 +684,38 @@ pub fn spawn_rmm_supervisor(state: Arc<AppState>) {
                     } else {
                         (0.0, 0.0, 0.0)
                     };
-                    let _ = state.db.insert_telemetry_sample(
-                        &dev.device_id,
-                        now_unix,
-                        cpu,
-                        ram_pct,
-                        disk_pct,
-                        dev.online,
-                    );
+                    batch.push((dev.device_id.clone(), cpu, ram_pct, disk_pct, dev.online));
                 }
+                if !batch.is_empty() {
+                    let db_bg = Arc::clone(&state.db);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = db_bg.insert_telemetry_samples_batch(now_unix, &batch);
+                    })
+                    .await;
+                }
+                sampled_devices = Some(devices);
             }
 
-            // Prune samples older than 30 days once per hour
+            // Hourly DB hygiene: bounded telemetry prune + expired links/sessions + incremental vacuum + WAL checkpoint
             if now_unix - last_prune_unix >= 3600 {
                 last_prune_unix = now_unix;
                 let cutoff = now_unix - 30 * 86400;
-                let _ = state.db.prune_telemetry_older_than(cutoff);
+                let db_bg = Arc::clone(&state.db);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = db_bg.run_hourly_maintenance(cutoff);
+                })
+                .await;
             }
 
             // 2. Evaluate enabled alert rules + auto-remediation
-            evaluate_alerts(&state, now, &mut breach_since, &mut last_notified).await;
+            evaluate_alerts(
+                &state,
+                now,
+                sampled_devices,
+                &mut breach_since,
+                &mut last_notified,
+            )
+            .await;
 
             // 3. Execute due scheduled cron jobs
             if let Ok(jobs) = state.db.list_scheduled_jobs() {
@@ -724,28 +749,51 @@ pub fn spawn_rmm_supervisor(state: Arc<AppState>) {
 async fn evaluate_alerts(
     state: &Arc<AppState>,
     now: DateTime<Utc>,
+    cached_devices: Option<Vec<kestrel_proto::DeviceSummary>>,
     breach_since: &mut HashMap<(String, String), Instant>,
     last_notified: &mut HashMap<(String, String), Instant>,
 ) {
     let Ok(rules) = state.db.list_alert_rules() else {
         return;
     };
-    if rules.is_empty() {
+    let enabled_rules: Vec<AlertRuleRecord> = rules.into_iter().filter(|r| r.enabled).collect();
+    if enabled_rules.is_empty() {
+        breach_since.clear();
+        last_notified.clear();
         return;
     }
-    let devices = state.list_device_summaries();
-    let patch_map: HashMap<String, StoredPatchCache> = state
+    let devices = cached_devices.unwrap_or_else(|| state.list_device_summaries());
+    let needs_patches = enabled_rules
+        .iter()
+        .any(|r| r.metric == "reboot_required" || r.metric == "pending_patches");
+    let patch_map: HashMap<String, (u32, bool)> = if needs_patches {
+        state
+            .db
+            .list_patch_summaries()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(dev_id, cnt, reb)| (dev_id, (cnt, reb)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    // Load all currently firing alerts in ONE query instead of N*M queries per 30s tick
+    let firing_map: HashMap<(String, String), AlertEventRecord> = state
         .db
-        .list_patch_caches()
+        .list_firing_alerts()
         .unwrap_or_default()
         .into_iter()
-        .map(|p| (p.device_id.clone(), p))
+        .map(|ev| ((ev.rule_id.clone(), ev.device_id.clone()), ev))
         .collect();
+    let mut evaluated_keys: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let max_cooldown_secs: u64 = enabled_rules
+        .iter()
+        .map(|r| (r.cooldown_mins.max(1) as u64) * 60)
+        .max()
+        .unwrap_or(1800);
 
-    for rule in rules {
-        if !rule.enabled {
-            continue;
-        }
+    for rule in enabled_rules {
         for dev in &devices {
             if dev.access_mode != AccessMode::Permanent {
                 continue;
@@ -819,21 +867,21 @@ async fn evaluate_alerts(
                             "critical",
                         )
                     }),
-                "reboot_required" => patch_map.get(&dev.device_id).map(|p| {
+                "reboot_required" => patch_map.get(&dev.device_id).map(|&(_, reboot_required)| {
                     (
-                        p.reboot_required,
+                        reboot_required,
                         format!("{} has a pending reboot after patching", dev.name),
                         "warning",
                     )
                 }),
-                "pending_patches" => patch_map.get(&dev.device_id).map(|p| {
-                    let v = p.pending_count as f64;
+                "pending_patches" => patch_map.get(&dev.device_id).map(|&(pending_count, _)| {
+                    let v = pending_count as f64;
                     let hit = compare_threshold(v, &rule.operator, rule.threshold);
                     (
                         hit,
                         format!(
                             "{} has {} pending updates (threshold: {:.0})",
-                            dev.name, p.pending_count, rule.threshold
+                            dev.name, pending_count, rule.threshold
                         ),
                         "warning",
                     )
@@ -845,18 +893,14 @@ async fn evaluate_alerts(
                 continue;
             };
             let key = (rule.id.clone(), dev.device_id.clone());
+            evaluated_keys.insert(key.clone());
             if breached {
                 let first_seen = *breach_since.entry(key.clone()).or_insert_with(Instant::now);
                 let required_secs = rule.duration_secs.max(0) as u64;
                 if first_seen.elapsed().as_secs() < required_secs {
                     continue;
                 }
-                let existing = state
-                    .db
-                    .find_firing_alert(&rule.id, &dev.device_id)
-                    .ok()
-                    .flatten();
-                if existing.is_none() {
+                if !firing_map.contains_key(&key) {
                     let cooldown = Duration::from_secs((rule.cooldown_mins.max(1) as u64) * 60);
                     let in_cooldown = last_notified
                         .get(&key)
@@ -897,7 +941,7 @@ async fn evaluate_alerts(
                 }
             } else {
                 breach_since.remove(&key);
-                if let Ok(Some(firing)) = state.db.find_firing_alert(&rule.id, &dev.device_id) {
+                if let Some(firing) = firing_map.get(&key) {
                     let resolved_iso = now.to_rfc3339();
                     let _ = state.db.resolve_alert_event(&firing.id, &resolved_iso);
                     notify_webhook(
@@ -910,6 +954,12 @@ async fn evaluate_alerts(
             }
         }
     }
+
+    // Prune stale breach/cooldown timers for deleted/disabled rules or offline/deleted devices
+    breach_since.retain(|k, _| evaluated_keys.contains(k));
+    last_notified.retain(|k, t| {
+        evaluated_keys.contains(k) && t.elapsed().as_secs() < max_cooldown_secs
+    });
 }
 
 fn run_auto_remediation(

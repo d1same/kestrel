@@ -1,0 +1,62 @@
+# One-Click Import for ZimaOS & CasaOS
+# In ZimaOS / CasaOS: App Store -> "+ Custom Install" -> "Import" -> paste this file!
+name: kestrel
+services:
+  kestrel-server:
+    image: ghcr.io/d1same/kestrel:latest
+    container_name: kestrel-server
+    restart: unless-stopped
+    ports:
+      - target: 8443
+        published: "8443"
+        protocol: tcp
+    environment:
+      - KESTREL_BIND=0.0.0.0:8443
+      - KESTREL_DATA_DIR=/data
+      - KESTREL_WEB_DIR=/app/web
+      - KESTREL_BIN_DIR=/bins
+      # Optional: set your public HTTPS domain (e.g. https://remote.example.com).
+      # Leave empty to auto-detect from the browser URL.
+      - KESTREL_PUBLIC_URL=
+    volumes:
+      - type: bind
+        source: /DATA/AppData/kestrel/data
+        target: /data
+      - type: bind
+        source: /DATA/AppData/kestrel/bins
+        target: /bins
+    x-casaos:
+      envs:
+        - container: KESTREL_PUBLIC_URL
+          description:
+            en_us: "Optional public HTTPS URL (e.g. https://remote.example.com). Leave blank for LAN/VPN auto-detect."
+      ports:
+        - container: "8443"
+          description:
+            en_us: "Kestrel Web Console & Relay Port"
+      volumes:
+        - container: /data
+          description:
+            en_us: "SQLite database, vault settings, and audit logs"
+        - container: /bins
+          description:
+            en_us: "Pre-bundled platform installers & auto-update binaries"
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: kestrel-server
+  author: d1same
+  category: Remote Access
+  description:
+    en_us: "Lightweight, self-hosted, zero-open-port remote desktop & RMM built in Rust with relay-blind end-to-end encryption. Control Windows, macOS, and Linux computers with ~10 MB RAM."
+  tagline:
+    en_us: "Zero-open-port E2EE remote desktop & RMM in Rust"
+  developer: d1same
+  icon: https://raw.githubusercontent.com/d1same/kestrel/main/apps/web/public/icon-192.png
+  index: /
+  port_map: "8443"
+  scheme: http
+  store_app_id: kestrel
+  title:
+    en_us: Kestrel Remote & RMM

@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::{Disks, Networks, System};
+use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 use tracing::{error, info, warn};
@@ -42,6 +42,7 @@ pub enum AgentOutbound {
     Signal(SignalMessage),
     BulkSignal(SignalMessage),
     Binary(Vec<u8>),
+    AudioBinary(Vec<u8>),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
 }
@@ -374,51 +375,101 @@ pub fn agent_build_label() -> String {
     }
 }
 
-fn collect_telemetry(sys: &mut System) -> DeviceTelemetry {
-    sys.refresh_cpu_usage();
-    sys.refresh_memory();
-    let cpu = sys.global_cpu_usage();
-    let ram_used = sys.used_memory() / (1024 * 1024);
-    let ram_total = sys.total_memory() / (1024 * 1024);
-    let uptime = System::uptime();
-    let networks = Networks::new_with_refreshed_list();
-    let macs: Vec<String> = networks
-        .values()
-        .map(|n| n.mac_address().to_string())
-        .filter(|m| m != "00:00:00:00:00:00")
-        .collect();
-    let perms = macos_permissions::check_permissions();
-    let disks = Disks::new_with_refreshed_list();
-    let mut worst_disk_pct: Option<f32> = None;
-    let mut worst_disk_free_gb: Option<f32> = None;
-    for d in disks.list() {
-        let total = d.total_space();
-        if total < 1024 * 1024 * 1024 {
-            continue;
-        }
-        let avail = d.available_space();
-        let used = total.saturating_sub(avail);
-        let pct = ((used as f64 / total as f64) * 1000.0).round() as f32 / 10.0;
-        let free_gb = ((avail as f64 / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() as f32 / 10.0;
-        if worst_disk_pct.map(|cur| pct > cur).unwrap_or(true) {
-            worst_disk_pct = Some(pct);
-            worst_disk_free_gb = Some(free_gb);
+/// Lightweight telemetry collector that keeps only CPU/RAM in `sysinfo::System` (never retaining
+/// the entire OS process table in RAM while idle) and refreshes slow hardware probes (disks, MACs,
+/// monitors, macOS TCC permissions) every 60s instead of every 8s.
+struct TelemetryCollector {
+    sys: System,
+    networks: Networks,
+    disks: Disks,
+    last_slow_refresh: Option<Instant>,
+    cached_macs: Vec<String>,
+    cached_monitors: Vec<kestrel_proto::MonitorInfo>,
+    cached_disk_pct: Option<f32>,
+    cached_disk_free_gb: Option<f32>,
+    cached_perms: macos_permissions::MacPermissions,
+}
+
+impl TelemetryCollector {
+    fn new() -> Self {
+        let sys = System::new_with_specifics(
+            RefreshKind::nothing()
+                .with_cpu(CpuRefreshKind::everything())
+                .with_memory(MemoryRefreshKind::everything()),
+        );
+        Self {
+            sys,
+            networks: Networks::new(),
+            disks: Disks::new(),
+            last_slow_refresh: None,
+            cached_macs: Vec::new(),
+            cached_monitors: Vec::new(),
+            cached_disk_pct: None,
+            cached_disk_free_gb: None,
+            cached_perms: macos_permissions::check_permissions(),
         }
     }
-    DeviceTelemetry {
-        cpu_percent: (cpu * 10.0).round() / 10.0,
-        ram_used_mb: ram_used,
-        ram_total_mb: ram_total,
-        uptime_secs: uptime,
-        monitors: capture::list_monitors(),
-        mac_addresses: macs,
-        // Never wake up screen capture or JPEG-encode desktop thumbnails while idle
-        preview_jpeg_b64: None,
-        agent_build: Some(agent_build_label()),
-        input_ready: Some(perms.accessibility),
-        screen_ready: Some(perms.screen_recording),
-        disk_percent: worst_disk_pct,
-        disk_free_gb: worst_disk_free_gb,
+
+    fn collect(&mut self) -> DeviceTelemetry {
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        let cpu = self.sys.global_cpu_usage();
+        let ram_used = self.sys.used_memory() / (1024 * 1024);
+        let ram_total = self.sys.total_memory() / (1024 * 1024);
+        let uptime = System::uptime();
+
+        let slow_due = self
+            .last_slow_refresh
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(true);
+        if slow_due {
+            self.last_slow_refresh = Some(Instant::now());
+            self.networks.refresh(true);
+            self.cached_macs = self
+                .networks
+                .values()
+                .map(|n| n.mac_address().to_string())
+                .filter(|m| m != "00:00:00:00:00:00")
+                .collect();
+            self.cached_perms = macos_permissions::check_permissions();
+            self.cached_monitors = capture::list_monitors();
+            self.disks.refresh(true);
+            let mut worst_disk_pct: Option<f32> = None;
+            let mut worst_disk_free_gb: Option<f32> = None;
+            for d in self.disks.list() {
+                let total = d.total_space();
+                if total < 1024 * 1024 * 1024 {
+                    continue;
+                }
+                let avail = d.available_space();
+                let used = total.saturating_sub(avail);
+                let pct = ((used as f64 / total as f64) * 1000.0).round() as f32 / 10.0;
+                let free_gb =
+                    ((avail as f64 / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() as f32 / 10.0;
+                if worst_disk_pct.map(|cur| pct > cur).unwrap_or(true) {
+                    worst_disk_pct = Some(pct);
+                    worst_disk_free_gb = Some(free_gb);
+                }
+            }
+            self.cached_disk_pct = worst_disk_pct;
+            self.cached_disk_free_gb = worst_disk_free_gb;
+        }
+
+        DeviceTelemetry {
+            cpu_percent: (cpu * 10.0).round() / 10.0,
+            ram_used_mb: ram_used,
+            ram_total_mb: ram_total,
+            uptime_secs: uptime,
+            monitors: self.cached_monitors.clone(),
+            mac_addresses: self.cached_macs.clone(),
+            // Never wake up screen capture or JPEG-encode desktop thumbnails while idle
+            preview_jpeg_b64: None,
+            agent_build: Some(agent_build_label()),
+            input_ready: Some(self.cached_perms.accessibility),
+            screen_ready: Some(self.cached_perms.screen_recording),
+            disk_percent: self.cached_disk_pct,
+            disk_free_gb: self.cached_disk_free_gb,
+        }
     }
 }
 
@@ -701,8 +752,10 @@ async fn run_connection_once(
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<AgentOutbound>();
     let pending_video = Arc::new(AtomicUsize::new(0));
+    let pending_audio = Arc::new(AtomicUsize::new(0));
     let pending_bulk = Arc::new(AtomicUsize::new(0));
     let writer_pending_video = Arc::clone(&pending_video);
+    let writer_pending_audio = Arc::clone(&pending_audio);
     let writer_pending_bulk = Arc::clone(&pending_bulk);
 
     let mut writer = tokio::spawn(async move {
@@ -721,8 +774,9 @@ async fn run_connection_once(
             }
         };
 
+        let mut batch = Vec::with_capacity(8);
         while let Some(first) = out_rx.recv().await {
-            let mut batch = Vec::with_capacity(8);
+            batch.clear();
             batch.push(first);
             while batch.len() < 8 {
                 match out_rx.try_recv() {
@@ -731,7 +785,7 @@ async fn run_connection_once(
                 }
             }
             let mut write_failed = false;
-            for out in batch {
+            for out in batch.drain(..) {
                 let res = match out {
                     AgentOutbound::Signal(msg) => match serde_json::to_string(&msg) {
                         Ok(text) => ws_tx.feed(Message::Text(text.into())).await,
@@ -751,6 +805,11 @@ async fn run_connection_once(
                     AgentOutbound::Binary(bin) => {
                         let r = ws_tx.feed(Message::Binary(bin.into())).await;
                         dec_sat(&writer_pending_video);
+                        r
+                    }
+                    AgentOutbound::AudioBinary(bin) => {
+                        let r = ws_tx.feed(Message::Binary(bin.into())).await;
+                        dec_sat(&writer_pending_audio);
                         r
                     }
                     AgentOutbound::Ping(data) => ws_tx.feed(Message::Ping(data.into())).await,
@@ -805,8 +864,10 @@ async fn run_connection_once(
         signature_b64,
     }));
 
-    let sys = Arc::new(Mutex::new(System::new_all()));
+    let telemetry_col = Arc::new(Mutex::new(TelemetryCollector::new()));
+    let telemetry_in_flight = Arc::new(AtomicBool::new(false));
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(8));
+    heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut keepalive_tick = tokio::time::interval(Duration::from_secs(15));
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_server_activity = Instant::now();
@@ -891,15 +952,21 @@ async fn run_connection_once(
             }
 
             _ = heartbeat_tick.tick() => {
+                // Prevent blocking-thread pileup if a slow/hung SMB/NFS mount stalls disk refresh
+                if telemetry_in_flight.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
                 let live_caps = *control.capabilities.lock().unwrap();
-                let sys_bg = Arc::clone(&sys);
+                let col_bg = Arc::clone(&telemetry_col);
+                let flag_bg = Arc::clone(&telemetry_in_flight);
                 let out_bg = out_tx.clone();
                 let dev_id_bg = device_id.clone();
                 tokio::task::spawn_blocking(move || {
                     let telemetry = {
-                        let mut guard = sys_bg.lock().unwrap();
-                        collect_telemetry(&mut guard)
+                        let mut guard = col_bg.lock().unwrap();
+                        guard.collect()
                     };
+                    flag_bg.store(false, Ordering::Release);
                     let _ = out_bg.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
                         device_id: dev_id_bg,
                         telemetry,
@@ -934,13 +1001,13 @@ async fn run_connection_once(
                             st.status_text = "Encrypted & Ready (0 open ports)".into();
                         }
                         let live_caps = *control.capabilities.lock().unwrap();
-                        let sys_bg = Arc::clone(&sys);
+                        let col_bg = Arc::clone(&telemetry_col);
                         let out_bg = out_tx.clone();
                         let dev_id_bg = device_id.clone();
                         tokio::task::spawn_blocking(move || {
                             let telemetry = {
-                                let mut guard = sys_bg.lock().unwrap();
-                                collect_telemetry(&mut guard)
+                                let mut guard = col_bg.lock().unwrap();
+                                guard.collect()
                             };
                             let _ = out_bg.send(AgentOutbound::Signal(SignalMessage::AgentHeartbeat {
                                 device_id: dev_id_bg,
@@ -1209,6 +1276,7 @@ async fn run_connection_once(
                             sess,
                             &input_ctrl,
                             &pending_bulk,
+                            &pending_audio,
                             &out_tx,
                             control,
                         );
@@ -1369,6 +1437,13 @@ fn spawn_clipboard_watcher(
     stop_rx: watch::Receiver<bool>,
 ) {
     std::thread::spawn(move || {
+        #[cfg(windows)]
+        let mut last_win_seq: u32 = {
+            extern "system" {
+                fn GetClipboardSequenceNumber() -> u32;
+            }
+            unsafe { GetClipboardSequenceNumber() }
+        };
         if let Ok(mut cb) = arboard::Clipboard::new() {
             clipboard::seed_tracker(&mut cb, &tracker);
         }
@@ -1383,6 +1458,18 @@ fn spawn_clipboard_watcher(
                 .intersect(*live_host_caps.lock().unwrap());
             if !eff.clipboard {
                 continue;
+            }
+            // On Windows, skip opening/decoding the clipboard completely if OS sequence counter hasn't changed!
+            #[cfg(windows)]
+            {
+                extern "system" {
+                    fn GetClipboardSequenceNumber() -> u32;
+                }
+                let seq = unsafe { GetClipboardSequenceNumber() };
+                if seq != 0 && seq == last_win_seq {
+                    continue;
+                }
+                last_win_seq = seq;
             }
             if let Ok(mut cb) = arboard::Clipboard::new() {
                 if let Some(change) =
@@ -1875,6 +1962,7 @@ fn handle_e2ee_payload(
     sess: &PeerSession,
     input_ctrl: &input::InputController,
     pending_bulk: &Arc<AtomicUsize>,
+    pending_audio: &Arc<AtomicUsize>,
     out_tx: &mpsc::UnboundedSender<AgentOutbound>,
     control: &AgentControl,
 ) {
@@ -1911,6 +1999,7 @@ fn handle_e2ee_payload(
                     session_id.to_string(),
                     Arc::clone(&sess.cipher),
                     out_tx.clone(),
+                    Arc::clone(pending_audio),
                     arx,
                     Arc::clone(&control.capabilities),
                     Arc::clone(&sess.granted_caps),
@@ -2104,7 +2193,7 @@ fn handle_e2ee_payload(
             cols,
             rows,
         } if caps.shell => {
-            let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<E2eePayload>();
+            let (sh_tx, mut sh_rx) = mpsc::channel::<E2eePayload>(64);
             if sess
                 .shell_mgr
                 .lock()
@@ -2117,8 +2206,21 @@ fn handle_e2ee_payload(
                 let out = out_tx.clone();
                 let live_caps_ref = Arc::clone(&control.capabilities);
                 let granted_caps_ref = Arc::clone(&sess.granted_caps);
+                let mut stop_rx = sess.stop_tx.subscribe();
                 tokio::spawn(async move {
-                    while let Some(ev) = sh_rx.recv().await {
+                    loop {
+                        let ev = tokio::select! {
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            maybe = sh_rx.recv() => match maybe {
+                                Some(ev) => ev,
+                                None => break,
+                            }
+                        };
                         let shell_allowed = granted_caps_ref
                             .lock()
                             .unwrap()
@@ -2194,13 +2296,19 @@ fn handle_e2ee_payload(
                     .ok()
                     .and_then(|v| v.get("cmd").and_then(|c| c.as_str()).map(|s| s.to_string()))
                     .unwrap_or_default();
-                let (ok, message) = diagnostics::run_maintenance_command(&cmd);
-                let resp = E2eePayload::PluginMessage {
-                    plugin_id: "system-inspector".into(),
-                    action: "action_result".into(),
-                    payload_json: serde_json::json!({ "ok": ok, "message": message }).to_string(),
-                };
-                send_encrypted_payload(session_id, ChannelId::Plugin, &resp, &sess.cipher, out_tx);
+                let sid = session_id.to_string();
+                let cipher = Arc::clone(&sess.cipher);
+                let tx = out_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let (ok, message) = diagnostics::run_maintenance_command(&cmd);
+                    let resp = E2eePayload::PluginMessage {
+                        plugin_id: "system-inspector".into(),
+                        action: "action_result".into(),
+                        payload_json: serde_json::json!({ "ok": ok, "message": message })
+                            .to_string(),
+                    };
+                    send_encrypted_payload(&sid, ChannelId::Plugin, &resp, &cipher, &tx);
+                });
             }
             _ => {}
         },

@@ -1,0 +1,30 @@
+manifestVersion: 1
+id: d1same-kestrel
+category: networking
+name: Kestrel Remote & RMM
+version: "0.4.0"
+tagline: Zero-open-port E2EE remote desktop & fleet RMM in Rust
+description: >-
+  Control your Windows, macOS, and Linux computers from anywhere with zero
+  router port forwarding, relay-blind end-to-end encryption (Ed25519 + X25519 +
+  AES-256-GCM), 60 FPS H.264 streaming, bidirectional text/image/file clipboard,
+  Friends & Family Quick Support, and a full Fleet RMM suite (patching,
+  alerting, cron schedules, offline job queue, software inventory, RBAC, and
+  white-label branding) in ~10 MB RAM.
+developer: d1same
+website: https://github.com/d1same/kestrel
+dependencies: []
+repo: https://github.com/d1same/kestrel
+support: https://github.com/d1same/kestrel/issues
+port: 8443
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+releaseNotes: >-
+  v0.4.0 adds multi-arch amd64/arm64 support, Alerting & Auto-Remediation,
+  Cron Maintenance & WoL Schedules, Offline Job Queue, Software Inventory,
+  30-Day Metrics, Event Logs & Disk SMART Health, Multi-User RBAC, Asset Export,
+  and White-Label Branding.
+submitter: d1same
+submission: https://github.com/d1same/kestrel

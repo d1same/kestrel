@@ -174,8 +174,10 @@ pub(crate) fn run_command_bounded(mut cmd: Command, timeout: Duration) -> (bool,
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
 
-    let out_handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut r) = stdout_pipe {
             let mut chunk = [0u8; 4096];
@@ -189,10 +191,10 @@ pub(crate) fn run_command_bounded(mut cmd: Command, timeout: Duration) -> (bool,
                 }
             }
         }
-        buf
+        let _ = out_tx.send(buf);
     });
 
-    let err_handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut r) = stderr_pipe {
             let mut chunk = [0u8; 4096];
@@ -206,7 +208,7 @@ pub(crate) fn run_command_bounded(mut cmd: Command, timeout: Duration) -> (bool,
                 }
             }
         }
-        buf
+        let _ = err_tx.send(buf);
     });
 
     let start = Instant::now();
@@ -223,12 +225,23 @@ pub(crate) fn run_command_bounded(mut cmd: Command, timeout: Duration) -> (bool,
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(_) => break None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
         }
     };
 
-    let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
+    // Bounded pipe drain: if a grandchild process inherited stdout/stderr after timeout,
+    // never hang forever waiting for EOF (which would permanently exhaust `rmm_sem` permits).
+    let drain_wait = if timed_out {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(2)
+    };
+    let stdout_bytes = out_rx.recv_timeout(drain_wait).unwrap_or_default();
+    let stderr_bytes = err_rx.recv_timeout(drain_wait).unwrap_or_default();
     let exit_code = status.and_then(|s| s.code()).unwrap_or(if timed_out { -1 } else { 1 });
     let ok = !timed_out && status.map(|s| s.success()).unwrap_or(false);
     (

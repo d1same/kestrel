@@ -1,0 +1,21 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      APP_HOST: d1same-kestrel_server_1
+      APP_PORT: 8443
+      PROXY_AUTH_ADD: "false"
+
+  server:
+    image: ghcr.io/d1same/kestrel:latest
+    restart: on-failure
+    stop_grace_period: 15s
+    environment:
+      KESTREL_BIND: "0.0.0.0:8443"
+      KESTREL_DATA_DIR: "/data"
+      KESTREL_WEB_DIR: "/app/web"
+      KESTREL_BIN_DIR: "/bins"
+    volumes:
+      - ${APP_DATA_DIR}/data:/data
+      - ${APP_DATA_DIR}/bins:/bins

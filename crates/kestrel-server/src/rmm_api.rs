@@ -133,7 +133,7 @@ pub async fn api_update_device_agent(
     let device_name = agent.name.clone();
     let sent = agent
         .tx
-        .try_send(OutgoingWs::Signal(SignalMessage::HostAction {
+        .try_send(OutgoingWs::signal(SignalMessage::HostAction {
             action: "update_now".into(),
         }))
         .is_ok();
@@ -186,7 +186,7 @@ pub async fn api_update_all_agents(
             continue;
         }
         if a.tx
-            .try_send(OutgoingWs::Signal(SignalMessage::HostAction {
+            .try_send(OutgoingWs::signal(SignalMessage::HostAction {
                 action: "update_now".into(),
             }))
             .is_ok()
@@ -772,7 +772,7 @@ pub async fn api_bulk_action(
                         }
                         let ok = a
                             .tx
-                            .try_send(OutgoingWs::Signal(SignalMessage::HostAction {
+                            .try_send(OutgoingWs::signal(SignalMessage::HostAction {
                                 action: host_act.into(),
                             }))
                             .is_ok();

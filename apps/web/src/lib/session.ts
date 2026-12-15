@@ -358,10 +358,24 @@ export class E2eeRemoteSession {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    if (this.ws) {
+      const ws = this.ws;
+      this.ws = null;
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        try {
+          ws.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+    }
     if (this.cipher) {
       this.cipher.destroy();
       this.cipher = null;
     }
-    this.ws = null;
   }
 }

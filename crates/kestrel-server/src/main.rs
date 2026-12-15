@@ -29,6 +29,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
+use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::info;
 
@@ -1268,6 +1269,7 @@ async fn api_update_device_meta(
     {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    state.invalidate_device_meta_cache();
     Json(payload).into_response()
 }
 
@@ -1285,7 +1287,7 @@ async fn api_delete_device(
     }
     let user = auth.username;
     if let Some((_, agent)) = state.agents.remove(&device_id) {
-        let _ = agent.tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
+        let _ = agent.tx.try_send(OutgoingWs::signal(SignalMessage::Error {
             message: "device revoked by admin".into(),
         }));
     }
@@ -1297,17 +1299,18 @@ async fn api_delete_device(
         .collect();
     for sid in active_sids {
         if let Some((_, sess)) = state.sessions.remove(&sid) {
-            let _ = sess.client_tx.try_send(OutgoingWs::Signal(SignalMessage::SessionClose {
+            let _ = sess.client_tx.try_send(OutgoingWs::signal(SignalMessage::SessionClose {
                 session_id: sid.clone(),
                 reason: "device revoked by admin".into(),
             }));
-            let _ = sess.agent_tx.try_send(OutgoingWs::Signal(SignalMessage::SessionClose {
+            let _ = sess.agent_tx.try_send(OutgoingWs::signal(SignalMessage::SessionClose {
                 session_id: sid,
                 reason: "device revoked by admin".into(),
             }));
         }
     }
     let deleted = state.db.delete_device(&device_id).unwrap_or(false);
+    state.invalidate_device_meta_cache();
     let ip = extract_client_ip(&state, &headers, addr);
     let _ = state.db.append_audit(
         &user,
@@ -1348,7 +1351,7 @@ async fn api_wake_device(
     let mut relays_notified = 0usize;
     for entry in state.agents.iter() {
         if entry.key() != &device_id {
-            let _ = entry.value().tx.try_send(OutgoingWs::Signal(SignalMessage::WakeOnLan {
+            let _ = entry.value().tx.try_send(OutgoingWs::signal(SignalMessage::WakeOnLan {
                 mac_address: mac.clone(),
             }));
             relays_notified += 1;
@@ -1395,7 +1398,7 @@ async fn api_reboot_device(
     let device_name = agent.name.clone();
     let sent = agent
         .tx
-        .try_send(OutgoingWs::Signal(SignalMessage::HostAction {
+        .try_send(OutgoingWs::signal(SignalMessage::HostAction {
             action: "reboot".into(),
         }))
         .is_ok();
@@ -1580,13 +1583,30 @@ async fn api_public_support_info(
 }
 
 fn sha256_file(path: &std::path::Path) -> Option<(u64, String)> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 1024 {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let size = meta.len();
+    if size < 1024 {
         return None;
     }
-    let size = bytes.len() as u64;
-    let hash = hex::encode(Sha256::digest(&bytes));
-    Some((size, hash))
+    // Stream in 64 KiB chunks so hashing 20-64 MB installers never spikes server RAM.
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    if total < 1024 {
+        return None;
+    }
+    Some((total, hex::encode(hasher.finalize())))
 }
 
 /// Stat-cached SHA-256 lookup so repeated `/api/downloads` and `/api/downloads/manifest.json`
@@ -2384,6 +2404,11 @@ async fn main() -> anyhow::Result<()> {
         .filter(|s| !s.trim().is_empty());
 
     let db = Arc::new(Database::open(&data_dir.join("kestrel.db"))?);
+    if let Ok(recovered) = db.recover_stale_running_jobs() {
+        if recovered > 0 {
+            info!(recovered, "Recovered stale 'running' RMM job rows from prior restart");
+        }
+    }
     let sync_report = sync_bundled_bins(&bundled_bin_dir, &bin_dir, &db, false);
     if sync_report.bundled_available > 0 {
         info!(
@@ -2444,9 +2469,11 @@ async fn main() -> anyhow::Result<()> {
         bundled_bin_dir,
         argon2_sem: Arc::new(tokio::sync::Semaphore::new(3)),
         unauth_agent_sem: Arc::new(tokio::sync::Semaphore::new(64)),
+        rmm_job_sem: Arc::new(tokio::sync::Semaphore::new(24)),
         download_tickets: dashmap::DashMap::new(),
         ws_tickets: dashmap::DashMap::new(),
         sha256_cache: dashmap::DashMap::new(),
+        device_meta_cache: RwLock::new(None),
     });
 
     rmm_engine::spawn_rmm_supervisor(Arc::clone(&state));
@@ -2590,6 +2617,7 @@ async fn main() -> anyhow::Result<()> {
     let index_file = web_dir.join("index.html");
     let app = api_router
         .fallback_service(ServeDir::new(&web_dir).fallback(ServeFile::new(index_file)))
+        .layer(CompressionLayer::new())
         .layer(middleware::from_fn(security_headers_middleware));
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;

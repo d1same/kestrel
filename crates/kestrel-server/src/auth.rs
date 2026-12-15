@@ -159,10 +159,10 @@ impl AuthManager {
     }
 
     pub fn store_pending_totp(&self, username: &str, secret: String) {
-        self.pending_totp.insert(
-            username.to_string(),
-            (secret, Utc::now() + Duration::minutes(10)),
-        );
+        let now = Utc::now();
+        self.pending_totp.retain(|_, (_, exp)| *exp > now);
+        self.pending_totp
+            .insert(username.to_string(), (secret, now + Duration::minutes(10)));
     }
 
     pub fn take_pending_totp(&self, username: &str) -> Option<String> {

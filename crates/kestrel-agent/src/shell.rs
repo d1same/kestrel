@@ -43,7 +43,7 @@ impl ShellManager {
         shell_id: String,
         cols: u16,
         rows: u16,
-        out_tx: mpsc::UnboundedSender<E2eePayload>,
+        out_tx: mpsc::Sender<E2eePayload>,
     ) -> Result<()> {
         // Prune exited shells first so typing `exit` never permanently consumes MAX_SHELLS slots
         self.shells
@@ -83,7 +83,7 @@ impl ShellManager {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if out_tx
-                            .send(E2eePayload::ShellOutput {
+                            .blocking_send(E2eePayload::ShellOutput {
                                 shell_id: sid.clone(),
                                 data_b64: B64.encode(&buf[..n]),
                             })

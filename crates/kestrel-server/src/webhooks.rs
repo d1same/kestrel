@@ -235,7 +235,10 @@ pub async fn send_webhook_now(
     }
 }
 
-/// Fire-and-forget async webhook dispatch gated by stored `WebhookConfig`.
+static WEBHOOK_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+
+/// Fire-and-forget async webhook dispatch gated by stored `WebhookConfig` and a bounded concurrency
+/// semaphore (max 4 in-flight HTTP/TLS deliveries) so fleet-wide disconnects never cause a task storm.
 pub fn notify_webhook(db: Arc<Database>, event: &'static str, title: String, message: String) {
     let cfg = load_webhook_config(&db);
     if !cfg.enabled || cfg.url.trim().is_empty() {
@@ -255,8 +258,15 @@ pub fn notify_webhook(db: Arc<Database>, event: &'static str, title: String, mes
     if !allowed {
         return;
     }
+    let sem = WEBHOOK_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+        .clone();
+    let Ok(permit) = sem.try_acquire_owned() else {
+        return;
+    };
     let url = cfg.url;
     tokio::spawn(async move {
+        let _permit = permit;
         if let Err(e) = send_webhook_now(&url, event, &title, &message).await {
             warn!(event = event, error = %e, "webhook delivery failed");
         }

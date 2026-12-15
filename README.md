@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  Control your Windows, macOS, and Linux computers from anywhere — with <strong>no router port forwarding</strong>, <strong>relay-blind end-to-end encryption</strong>, and a <strong>~20 MB RAM</strong> server footprint on Docker or Unraid.
+  Control your Windows, macOS, and Linux computers from anywhere — with <strong>no router port forwarding</strong>, <strong>relay-blind end-to-end encryption</strong>, and a <strong>~10 MB RAM</strong> multi-arch server (`amd64` + `arm64`) for Docker, Unraid, ZimaOS / CasaOS, and Umbrel.
 </p>
 
 ---
@@ -35,9 +35,17 @@
 
 ---
 
-## Quick Start (3 Steps)
+## Quick Start (One-Click & Lazy Install Options)
 
-### 1. Start the Server (Docker / Unraid)
+Pick whichever fits your home server or NAS (`ghcr.io/d1same/kestrel:latest` supports both **`linux/amd64`** and **`linux/arm64`** / Raspberry Pi):
+
+### Option A: One-Line Install (Any Linux, VPS, Raspberry Pi, or Docker Host)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/d1same/kestrel/main/deploy/install.sh | bash
+```
+
+Or run a single `docker run` command directly:
 
 ```bash
 docker run -d \
@@ -50,15 +58,26 @@ docker run -d \
   ghcr.io/d1same/kestrel:latest
 ```
 
-Or with Docker Compose (`deploy/docker-compose.yml`):
+### Option B: ZimaOS & CasaOS (1-Click Custom App Import)
+
+1. Open **App Store → `+ Custom Install` → `Import`**.
+2. Paste [`deploy/zimaos-compose.yml`](deploy/zimaos-compose.yml) (pre-configured with Kestrel icon, port `8443`, and `/DATA/AppData/kestrel` volumes) and click **Install**.
+
+### Option C: Unraid
+
+- Import [`deploy/unraid-kestrel-server.xml`](deploy/unraid-kestrel-server.xml), or follow the step-by-step **[Unraid + Pangolin Guide](deploy/pangolin-unraid-setup.md)** or **[Tailscale / WireGuard VPN Guide](deploy/vpn-setup.md)**.
+
+### Option D: Umbrel (x86_64 & Raspberry Pi ARM64)
+
+- Ready-to-use Umbrel app template included in [`deploy/umbrel/`](deploy/umbrel/d1same-kestrel/umbrel-app.yml) (with `app_proxy` sidecar and multi-arch `amd64`/`arm64` support).
+
+### Option E: Docker Compose
 
 ```bash
 cp .env.example .env
 # Edit KESTREL_PUBLIC_URL in .env, then start:
 docker compose -f deploy/docker-compose.yml up -d
 ```
-
-> **Unraid Users:** Import [`deploy/unraid-kestrel-server.xml`](deploy/unraid-kestrel-server.xml) or follow the step-by-step **[Unraid + Pangolin Guide](deploy/pangolin-unraid-setup.md)** or **[Tailscale / WireGuard VPN Guide](deploy/vpn-setup.md)**.
 
 ### 2. Create Your Admin Vault
 

@@ -362,7 +362,7 @@ impl H264StreamEncoder {
         let stdin = child.stdin.take().context("ffmpeg stdin")?;
         let mut stdout = child.stdout.take().context("ffmpeg stdout")?;
 
-        let (au_tx, au_rx) = mpsc::channel::<EncodedH264Unit>();
+        let (au_tx, au_rx) = mpsc::sync_channel::<EncodedH264Unit>(8);
         std::thread::spawn(move || {
             let mut buf = [0u8; 65536];
             let mut acc: Vec<u8> = Vec::with_capacity(128 * 1024);
@@ -488,8 +488,9 @@ pub fn drain_annex_b_nals(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
         nals.push(buf[w[0]..w[1]].to_vec());
     }
     let last_start = *starts.last().unwrap();
-    let remaining = buf[last_start..].to_vec();
-    *buf = remaining;
+    let rem_len = buf.len() - last_start;
+    buf.copy_within(last_start.., 0);
+    buf.truncate(rem_len);
     nals
 }
 

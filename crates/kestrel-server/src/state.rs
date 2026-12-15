@@ -8,9 +8,16 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
 pub enum OutgoingWs {
-    Signal(SignalMessage),
+    Signal(Box<SignalMessage>),
     Binary(Bytes),
     Ping(Bytes),
+}
+
+impl OutgoingWs {
+    #[inline]
+    pub fn signal(msg: SignalMessage) -> Self {
+        Self::Signal(Box::new(msg))
+    }
 }
 
 pub type WsSender = mpsc::Sender<OutgoingWs>;
@@ -38,6 +45,7 @@ pub struct ConnectedAgent {
     pub latency_ms: Option<u32>,
     pub remote_ip: String,
     pub tx: WsSender,
+    pub last_persisted: std::time::Instant,
 }
 
 #[derive(Clone)]
@@ -64,12 +72,29 @@ pub struct RmmReply {
     pub error: Option<String>,
 }
 
+pub struct PendingRmmEntry {
+    pub device_id: String,
+    pub agent_conn_id: u64,
+    pub reply_tx: tokio::sync::oneshot::Sender<RmmReply>,
+}
+
+struct PendingRmmGuard<'a> {
+    map: &'a DashMap<String, PendingRmmEntry>,
+    req_id: String,
+}
+
+impl Drop for PendingRmmGuard<'_> {
+    fn drop(&mut self) {
+        self.map.remove(&self.req_id);
+    }
+}
+
 pub struct AppState {
     pub db: Arc<Database>,
     pub auth: Arc<AuthManager>,
     pub agents: DashMap<String, ConnectedAgent>,
     pub sessions: DashMap<String, ActiveSession>,
-    pub pending_rmm: DashMap<String, tokio::sync::oneshot::Sender<RmmReply>>,
+    pub pending_rmm: DashMap<String, PendingRmmEntry>,
     pub enroll_token: std::sync::RwLock<String>,
     pub trust_proxy_header: Option<String>,
     pub trusted_proxies: Vec<std::net::IpAddr>,
@@ -79,9 +104,12 @@ pub struct AppState {
     pub argon2_sem: Arc<tokio::sync::Semaphore>,
     /// Caps concurrent unauthenticated `/ws/agent` sockets waiting for `AgentHello` (prevents FD/RAM DoS).
     pub unauth_agent_sem: Arc<tokio::sync::Semaphore>,
+    /// Caps concurrent scheduled/bulk RMM job executions so large fleets cannot saturate SQLite/tasks.
+    pub rmm_job_sem: Arc<tokio::sync::Semaphore>,
     pub download_tickets: DashMap<String, chrono::DateTime<chrono::Utc>>,
     pub ws_tickets: DashMap<String, WsTicketEntry>,
     pub sha256_cache: DashMap<std::path::PathBuf, (u64, std::time::SystemTime, String)>,
+    pub device_meta_cache: std::sync::RwLock<Option<Arc<std::collections::HashMap<String, StoredDeviceMeta>>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -216,7 +244,18 @@ impl AppState {
         list
     }
 
-    pub fn load_all_device_meta(&self) -> std::collections::HashMap<String, StoredDeviceMeta> {
+    pub fn invalidate_device_meta_cache(&self) {
+        if let Ok(mut guard) = self.device_meta_cache.write() {
+            *guard = None;
+        }
+    }
+
+    pub fn load_all_device_meta(&self) -> Arc<std::collections::HashMap<String, StoredDeviceMeta>> {
+        if let Ok(guard) = self.device_meta_cache.read() {
+            if let Some(ref cached) = *guard {
+                return Arc::clone(cached);
+            }
+        }
         let mut map = std::collections::HashMap::new();
         if let Ok(rows) = self.db.list_settings_with_prefix("device_meta:") {
             for (k, raw) in rows {
@@ -270,7 +309,11 @@ impl AppState {
                 }
             }
         }
-        map
+        let arc = Arc::new(map);
+        if let Ok(mut guard) = self.device_meta_cache.write() {
+            *guard = Some(Arc::clone(&arc));
+        }
+        arc
     }
 
     pub fn persist_connected_agent(&self, agent: &ConnectedAgent) {
@@ -303,7 +346,7 @@ impl AppState {
         op: kestrel_proto::RmmOp,
         timeout: std::time::Duration,
     ) -> Result<(String, RmmReply), (axum::http::StatusCode, String)> {
-        let (device_name, tx) = {
+        let (device_name, agent_conn_id, tx) = {
             let Some(agent) = self.agents.get(device_id) else {
                 return Err((
                     axum::http::StatusCode::NOT_FOUND,
@@ -316,22 +359,33 @@ impl AppState {
                     "RMM is only available on Permanent Host Agents".into(),
                 ));
             }
-            (agent.name.clone(), agent.tx.clone())
+            (agent.name.clone(), agent.conn_id, agent.tx.clone())
         };
 
         let req_id = format!("rmm_{}", AuthManager::random_token(12));
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<RmmReply>();
-        self.pending_rmm.insert(req_id.clone(), reply_tx);
+        self.pending_rmm.insert(
+            req_id.clone(),
+            PendingRmmEntry {
+                device_id: device_id.to_string(),
+                agent_conn_id,
+                reply_tx,
+            },
+        );
+        // RAII guard ensures `pending_rmm` never leaks if the HTTP caller cancels mid-flight
+        let _guard = PendingRmmGuard {
+            map: &self.pending_rmm,
+            req_id: req_id.clone(),
+        };
 
         if tx
-            .send(OutgoingWs::Signal(SignalMessage::RmmRequest {
+            .send(OutgoingWs::signal(SignalMessage::RmmRequest {
                 request_id: req_id.clone(),
                 op,
             }))
             .await
             .is_err()
         {
-            self.pending_rmm.remove(&req_id);
             return Err((
                 axum::http::StatusCode::BAD_GATEWAY,
                 "Failed to deliver RMM request to agent".into(),
@@ -340,24 +394,18 @@ impl AppState {
 
         match tokio::time::timeout(timeout, reply_rx).await {
             Ok(Ok(reply)) => Ok((device_name, reply)),
-            Ok(Err(_)) => {
-                self.pending_rmm.remove(&req_id);
-                Err((
-                    axum::http::StatusCode::BAD_GATEWAY,
-                    "Agent disconnected before completing RMM task".into(),
-                ))
-            }
-            Err(_) => {
-                self.pending_rmm.remove(&req_id);
-                Err((
-                    axum::http::StatusCode::GATEWAY_TIMEOUT,
-                    format!(
-                        "RMM task on {} timed out after {}s (update agent to v0.3.0+ if older)",
-                        device_name,
-                        timeout.as_secs()
-                    ),
-                ))
-            }
+            Ok(Err(_)) => Err((
+                axum::http::StatusCode::BAD_GATEWAY,
+                "Agent disconnected before completing RMM task".into(),
+            )),
+            Err(_) => Err((
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "RMM task on {} timed out after {}s (update agent to v0.3.0+ if older)",
+                    device_name,
+                    timeout.as_secs()
+                ),
+            )),
         }
     }
 }

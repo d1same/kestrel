@@ -1,9 +1,14 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { api } from './lib/api';
 import { AuthStatus, BrandingConfig } from './lib/types';
 import { AuthGate } from './components/AuthGate';
-import { Dashboard } from './components/Dashboard';
-import { PublicHelpPortal } from './components/PublicHelpPortal';
+
+const Dashboard = lazy(() =>
+  import('./components/Dashboard').then((m) => ({ default: m.Dashboard }))
+);
+const PublicHelpPortal = lazy(() =>
+  import('./components/PublicHelpPortal').then((m) => ({ default: m.PublicHelpPortal }))
+);
 
 export const App: React.FC = () => {
   const [status, setStatus] = useState<AuthStatus | null>(null);
@@ -17,7 +22,7 @@ export const App: React.FC = () => {
     }
   });
 
-  const helpMatch = window.location.pathname.match(/^\/help\/([A-Za-z0-9_-]+)/);
+  const helpToken = window.location.pathname.match(/^\/help\/([A-Za-z0-9_-]+)/)?.[1] ?? null;
 
   useEffect(() => {
     const root = document.documentElement;
@@ -56,10 +61,10 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!helpMatch) {
+    if (!helpToken) {
       loadStatus();
     }
-  }, [helpMatch, loadStatus]);
+  }, [helpToken, loadStatus]);
 
   const handleAuthenticated = useCallback(
     (username: string, ephemeral: boolean, enrollToken?: string | null, publicUrl?: string | null) => {
@@ -82,8 +87,12 @@ export const App: React.FC = () => {
     [loadStatus]
   );
 
-  if (helpMatch) {
-    return <PublicHelpPortal token={helpMatch[1]} branding={branding} />;
+  if (helpToken) {
+    return (
+      <Suspense fallback={<div className="min-h-screen bg-[var(--k-bg)]" />}>
+        <PublicHelpPortal token={helpToken} branding={branding} />
+      </Suspense>
+    );
   }
 
   if (err) {
@@ -124,26 +133,35 @@ export const App: React.FC = () => {
   }
 
   return (
-    <Dashboard
-      username={status.username}
-      role={status.role ?? 'admin'}
-      branding={branding}
-      ephemeral={status.ephemeral}
-      totpEnabled={status.totp_enabled}
-      pangolinDetected={status.pangolin_proxy_detected}
-      publicUrl={status.public_url}
-      enrollToken={status.enroll_token ?? null}
-      serverVersion={status.server_version}
-      theme={theme}
-      onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-      onTotpChange={(enabled) => setStatus((prev) => (prev ? { ...prev, totp_enabled: enabled } : prev))}
-      onEnrollTokenChange={(next) => setStatus((prev) => (prev ? { ...prev, enroll_token: next } : prev))}
-      onBrandingUpdated={(cfg) => {
-        setBranding(cfg);
-        if (cfg.brand_name) document.title = cfg.brand_name;
-      }}
-      onLogout={() => loadStatus()}
-    />
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-[var(--k-bg)] text-[var(--k-text-muted)] flex items-center justify-center gap-2.5 text-xs">
+          <span className="w-2 h-2 rounded-full bg-[var(--k-accent)] animate-pulse" />
+          Loading workspace…
+        </div>
+      }
+    >
+      <Dashboard
+        username={status.username}
+        role={status.role ?? 'admin'}
+        branding={branding}
+        ephemeral={status.ephemeral}
+        totpEnabled={status.totp_enabled}
+        pangolinDetected={status.pangolin_proxy_detected}
+        publicUrl={status.public_url}
+        enrollToken={status.enroll_token ?? null}
+        serverVersion={status.server_version}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onTotpChange={(enabled) => setStatus((prev) => (prev ? { ...prev, totp_enabled: enabled } : prev))}
+        onEnrollTokenChange={(next) => setStatus((prev) => (prev ? { ...prev, enroll_token: next } : prev))}
+        onBrandingUpdated={(cfg) => {
+          setBranding(cfg);
+          if (cfg.brand_name) document.title = cfg.brand_name;
+        }}
+        onLogout={() => loadStatus()}
+      />
+    </Suspense>
   );
 };
 

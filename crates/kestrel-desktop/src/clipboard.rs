@@ -640,6 +640,11 @@ impl DesktopClipboard {
 
     pub fn set_watching(&self, enabled: bool) {
         let was = self.watching.swap(enabled, Ordering::SeqCst);
+        if !enabled {
+            let mut g = self.tracker.lock().unwrap();
+            g.allowed_read_paths.clear();
+            return;
+        }
         if enabled && !was {
             let mut g = self.tracker.lock().unwrap();
             let files = read_os_clipboard_files();
@@ -676,6 +681,7 @@ impl DesktopClipboard {
             g.last_text_hash = Some(hash_text(&text));
             g.last_image_hash = None;
             g.last_files_hash = None;
+            g.allowed_read_paths.clear();
         }
         if let Ok(mut cb) = Clipboard::new() {
             let _ = cb.set_text(text);
@@ -692,6 +698,7 @@ impl DesktopClipboard {
             g.last_image_hash = Some(digest);
             g.last_text_hash = None;
             g.last_files_hash = None;
+            g.allowed_read_paths.clear();
         }
         if let Ok(mut cb) = Clipboard::new() {
             let img = ImageData {
@@ -956,6 +963,7 @@ impl DesktopClipboard {
                     g.last_text_hash = Some(h);
                     g.last_image_hash = None;
                     g.last_files_hash = None;
+                    g.allowed_read_paths.clear();
                     true
                 } else {
                     false
@@ -984,6 +992,7 @@ impl DesktopClipboard {
                     g.last_image_hash = Some(digest);
                     g.last_text_hash = None;
                     g.last_files_hash = None;
+                    g.allowed_read_paths.clear();
                     true
                 } else {
                     false
@@ -1014,6 +1023,20 @@ impl DesktopClipboard {
     pub fn poll_change(&self) -> Option<NativeClipboardEvent> {
         if !self.is_watching() {
             return None;
+        }
+        // On Windows, skip opening/decoding the clipboard completely when the OS sequence number
+        // hasn't changed (eliminates 450ms RGBA image decode / arboard churn during active sessions).
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::AtomicU32;
+            static LAST_WIN_CLIP_SEQ: AtomicU32 = AtomicU32::new(0);
+            extern "system" {
+                fn GetClipboardSequenceNumber() -> u32;
+            }
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            if seq != 0 && LAST_WIN_CLIP_SEQ.swap(seq, Ordering::Relaxed) == seq {
+                return None;
+            }
         }
         match self.read_current(None, false) {
             NativeClipboardEvent::Empty { .. } => None,

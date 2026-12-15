@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import QRCode from 'qrcode';
 import {
   ShieldCheck,
   KeyRound,
@@ -140,8 +139,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const handleBeginTotp = async () => {
     setTotpMsg(null);
     try {
-      const res = await api.totpSetup();
-      const qrUrl = await QRCode.toDataURL(res.otpauth_uri, {
+      const [res, QRCodeMod] = await Promise.all([api.totpSetup(), import('qrcode')]);
+      const qrUrl = await QRCodeMod.default.toDataURL(res.otpauth_uri, {
         width: 180,
         margin: 2,
         color: { dark: '#09090B', light: '#FAFAFA' },

@@ -2,6 +2,7 @@ use kestrel_crypto::SessionCipher;
 use kestrel_proto::{Capabilities, ChannelId};
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 use tracing::debug;
@@ -55,14 +56,17 @@ fn find_macos_loopback_audio_index() -> Option<String> {
 /// Low-latency stereo 48kHz Int16 PCM audio loopback streamer over Raw Binary E2EE Channel `0x06`.
 /// Strictly captures system speaker loopback (never physical microphones) via `ffmpeg` when available,
 /// and degrades silently if no loopback device or ffmpeg is present.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_audio_streamer(
     session_id: String,
     cipher: Arc<Mutex<SessionCipher>>,
     out_tx: mpsc::UnboundedSender<AgentOutbound>,
+    pending_audio: Arc<AtomicUsize>,
     stop_rx: watch::Receiver<bool>,
     live_caps: Arc<Mutex<Capabilities>>,
     granted_caps: Arc<Mutex<Capabilities>>,
 ) {
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         let Some(macos_loopback) = find_macos_loopback_audio_index() else {
@@ -108,6 +112,7 @@ pub fn spawn_audio_streamer(
         };
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill();
+            let _ = child.wait();
             return;
         };
 
@@ -116,9 +121,31 @@ pub fn spawn_audio_streamer(
         let sid_bytes = session_id.as_bytes();
         if sid_bytes.len() > 255 {
             let _ = child.kill();
+            let _ = child.wait();
             return;
         }
 
+        // Kill ffmpeg immediately when `stop_rx` signals disconnect/mute so a silent/stalled loopback
+        // device never leaks the ffmpeg subprocess or audio reader thread.
+        let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(Some(child)));
+        if let Some(handle) = rt_handle {
+            let killer_slot = Arc::clone(&child_slot);
+            let mut killer_stop = stop_rx.clone();
+            handle.spawn(async move {
+                while !*killer_stop.borrow() {
+                    if killer_stop.changed().await.is_err() {
+                        break;
+                    }
+                }
+                if let Ok(mut guard) = killer_slot.lock() {
+                    if let Some(ref mut c) = *guard {
+                        let _ = c.kill();
+                    }
+                }
+            });
+        }
+
+        let mut pt = Vec::with_capacity(6 + pcm_buf.len());
         while !*stop_rx.borrow() {
             if !granted_caps
                 .lock()
@@ -131,16 +158,21 @@ pub fn spawn_audio_streamer(
             if stdout.read_exact(&mut pcm_buf).is_err() {
                 break;
             }
-            if !granted_caps
-                .lock()
-                .unwrap()
-                .intersect(*live_caps.lock().unwrap())
-                .audio
+            if *stop_rx.borrow()
+                || !granted_caps
+                    .lock()
+                    .unwrap()
+                    .intersect(*live_caps.lock().unwrap())
+                    .audio
             {
                 break;
             }
+            // Drop audio frames under backpressure instead of letting out_tx grow unbounded
+            if pending_audio.load(Ordering::Relaxed) >= 4 {
+                continue;
+            }
             // Binary audio payload header: [sample_rate_u32_be (4)][channels_u8 (1)][format_u8=0 s16le (1)] + PCM bytes
-            let mut pt = Vec::with_capacity(6 + pcm_buf.len());
+            pt.clear();
             pt.extend_from_slice(&48000u32.to_be_bytes());
             pt.push(2u8);
             pt.push(0u8);
@@ -158,7 +190,13 @@ pub fn spawn_audio_streamer(
                         pkt.push(ChannelId::Audio as u8);
                         pkt.extend_from_slice(&seq.to_be_bytes());
                         pkt.extend_from_slice(&ct);
-                        out_tx.send(AgentOutbound::Binary(pkt)).is_ok()
+                        pending_audio.fetch_add(1, Ordering::SeqCst);
+                        if out_tx.send(AgentOutbound::AudioBinary(pkt)).is_ok() {
+                            true
+                        } else {
+                            pending_audio.fetch_sub(1, Ordering::SeqCst);
+                            false
+                        }
                     }
                     Err(_) => true,
                 }
@@ -168,7 +206,11 @@ pub fn spawn_audio_streamer(
             }
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
+        if let Ok(mut guard) = child_slot.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        };
     });
 }
