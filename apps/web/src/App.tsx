@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from './lib/api';
-import { AuthStatus } from './lib/types';
+import { AuthStatus, BrandingConfig } from './lib/types';
 import { AuthGate } from './components/AuthGate';
 import { Dashboard } from './components/Dashboard';
 import { PublicHelpPortal } from './components/PublicHelpPortal';
 
 export const App: React.FC = () => {
   const [status, setStatus] = useState<AuthStatus | null>(null);
+  const [branding, setBranding] = useState<BrandingConfig | undefined>(undefined);
   const [err, setErr] = useState<string | null>(null);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
@@ -45,6 +46,16 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    api
+      .getPublicBranding()
+      .then((b) => {
+        setBranding(b);
+        if (b.brand_name) document.title = b.brand_name;
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (!helpMatch) {
       loadStatus();
     }
@@ -72,7 +83,7 @@ export const App: React.FC = () => {
   );
 
   if (helpMatch) {
-    return <PublicHelpPortal token={helpMatch[1]} />;
+    return <PublicHelpPortal token={helpMatch[1]} branding={branding} />;
   }
 
   if (err) {
@@ -106,6 +117,7 @@ export const App: React.FC = () => {
       <AuthGate
         initialized={status.initialized}
         publicUrl={status.public_url}
+        branding={branding}
         onAuthenticated={handleAuthenticated}
       />
     );
@@ -114,6 +126,8 @@ export const App: React.FC = () => {
   return (
     <Dashboard
       username={status.username}
+      role={status.role ?? 'admin'}
+      branding={branding}
       ephemeral={status.ephemeral}
       totpEnabled={status.totp_enabled}
       pangolinDetected={status.pangolin_proxy_detected}
@@ -124,6 +138,10 @@ export const App: React.FC = () => {
       onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
       onTotpChange={(enabled) => setStatus((prev) => (prev ? { ...prev, totp_enabled: enabled } : prev))}
       onEnrollTokenChange={(next) => setStatus((prev) => (prev ? { ...prev, enroll_token: next } : prev))}
+      onBrandingUpdated={(cfg) => {
+        setBranding(cfg);
+        if (cfg.brand_name) document.title = cfg.brand_name;
+      }}
       onLogout={() => loadStatus()}
     />
   );

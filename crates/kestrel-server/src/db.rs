@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 pub struct Database {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,8 +160,100 @@ impl Database {
                 reboot_required INTEGER NOT NULL DEFAULT 0,
                 report_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS alert_rules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                metric TEXT NOT NULL,
+                operator TEXT NOT NULL DEFAULT 'gt',
+                threshold REAL NOT NULL DEFAULT 90.0,
+                duration_secs INTEGER NOT NULL DEFAULT 60,
+                group_filter TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                cooldown_mins INTEGER NOT NULL DEFAULT 30,
+                auto_remediate_action TEXT NOT NULL DEFAULT '',
+                auto_remediate_target TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS alert_events (
+                id TEXT PRIMARY KEY,
+                rule_id TEXT NOT NULL,
+                rule_name TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                device_name TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'warning',
+                state TEXT NOT NULL DEFAULT 'firing',
+                message TEXT NOT NULL,
+                triggered_at TEXT NOT NULL,
+                resolved_at TEXT,
+                acknowledged INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_alert_events_state ON alert_events(state, triggered_at DESC);
+
+            CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                cron_expr TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target_type TEXT NOT NULL DEFAULT 'all',
+                target_value TEXT NOT NULL DEFAULT '',
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                queue_if_offline INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_at TEXT,
+                next_run_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS job_runs (
+                id TEXT PRIMARY KEY,
+                job_id TEXT,
+                job_name TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                device_name TEXT NOT NULL,
+                action TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'queued',
+                exit_code INTEGER,
+                summary TEXT NOT NULL DEFAULT '',
+                output TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT 'scheduler',
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_job_runs_dev_status ON job_runs(device_id, status, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_job_runs_created ON job_runs(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS telemetry_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id TEXT NOT NULL,
+                ts_unix INTEGER NOT NULL,
+                cpu_percent REAL NOT NULL,
+                ram_percent REAL NOT NULL,
+                disk_percent REAL NOT NULL DEFAULT 0.0,
+                online INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_telemetry_dev_ts ON telemetry_history(device_id, ts_unix DESC);
+
+            CREATE TABLE IF NOT EXISTS device_software_cache (
+                device_id TEXT PRIMARY KEY,
+                collected_at TEXT NOT NULL,
+                package_manager TEXT NOT NULL,
+                item_count INTEGER NOT NULL DEFAULT 0,
+                report_json TEXT NOT NULL
+            );
             ",
         )?;
+        // Idempotent RBAC columns on users (existing admin accounts default cleanly to 'admin')
+        let _ = conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'", []);
+        let _ = conn.execute(
+            "ALTER TABLE users ADD COLUMN allowed_groups_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
         let db = Self {
             conn: Mutex::new(conn),
         };

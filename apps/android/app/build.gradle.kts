@@ -11,8 +11,8 @@ android {
         applicationId = "io.kestrel.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 306
-        versionName = "0.3.6"
+        versionCode = 400
+        versionName = "0.4.0"
     }
 
     signingConfigs {

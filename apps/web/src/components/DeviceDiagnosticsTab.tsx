@@ -11,8 +11,10 @@ import {
 } from 'lucide-react';
 import { copyText } from '../lib/clipboard';
 import { FullDiagnosticsReport } from '../lib/types';
+import { DeviceHealthPanels } from './rmm/DeviceHealthPanels';
 
 interface DeviceDiagnosticsTabProps {
+  deviceId?: string;
   report: FullDiagnosticsReport | null;
   loading: boolean;
   latencyHistory: number[];
@@ -31,6 +33,7 @@ function formatUptime(secs: number): string {
 }
 
 export const DeviceDiagnosticsTab: React.FC<DeviceDiagnosticsTabProps> = ({
+  deviceId,
   report,
   loading,
   latencyHistory,
@@ -328,6 +331,8 @@ export const DeviceDiagnosticsTab: React.FC<DeviceDiagnosticsTabProps> = ({
           ))}
         </div>
       </div>
+
+      {deviceId && <DeviceHealthPanels deviceId={deviceId} />}
     </div>
   );
 };

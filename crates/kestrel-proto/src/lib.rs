@@ -143,6 +143,10 @@ pub struct DeviceTelemetry {
     pub input_ready: Option<bool>,
     #[serde(default)]
     pub screen_ready: Option<bool>,
+    #[serde(default)]
+    pub disk_percent: Option<f32>,
+    #[serde(default)]
+    pub disk_free_gb: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -548,10 +552,35 @@ pub enum RmmOp {
         #[serde(default = "default_rmm_script_timeout")]
         timeout_secs: u16,
     },
+    ListSoftware,
+    SoftwareAction {
+        action: String,
+        package_id: String,
+        #[serde(default)]
+        manager: Option<String>,
+    },
+    EventLogs {
+        #[serde(default = "default_event_log_limit")]
+        max_entries: u16,
+        #[serde(default = "default_event_log_level")]
+        level: String,
+    },
+    DiskHealth,
+    PowerAction {
+        action: String,
+    },
 }
 
 fn default_rmm_script_timeout() -> u16 {
     60
+}
+
+fn default_event_log_limit() -> u16 {
+    50
+}
+
+fn default_event_log_level() -> String {
+    "error".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -600,6 +629,134 @@ pub struct ScriptRunResult {
     pub stderr: String,
     pub duration_ms: u64,
     pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledSoftwareItem {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub package_id: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub install_date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SoftwareInventoryReport {
+    pub collected_at: String,
+    pub package_manager: String,
+    pub items: Vec<InstalledSoftwareItem>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SoftwareActionResult {
+    pub ok: bool,
+    pub action: String,
+    pub package_id: String,
+    pub summary: String,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemEventEntry {
+    pub timestamp: String,
+    pub level: String,
+    pub source: String,
+    #[serde(default)]
+    pub event_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventLogsReport {
+    pub collected_at: String,
+    pub log_source: String,
+    pub entries: Vec<SystemEventEntry>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskHealthItem {
+    pub name: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub media_type: String,
+    pub health_status: String,
+    #[serde(default)]
+    pub size_gb: f32,
+    #[serde(default)]
+    pub temperature_c: Option<i32>,
+    #[serde(default)]
+    pub wear_percent: Option<u8>,
+    #[serde(default)]
+    pub power_on_hours: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskHealthReport {
+    pub collected_at: String,
+    pub encryption_status: String,
+    #[serde(default)]
+    pub encryption_details: String,
+    pub disks: Vec<DiskHealthItem>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UserRole {
+    #[default]
+    Admin,
+    Technician,
+    Viewer,
+}
+
+impl UserRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Technician => "technician",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "admin" => Some(Self::Admin),
+            "technician" | "tech" => Some(Self::Technician),
+            "viewer" | "readonly" | "read_only" => Some(Self::Viewer),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrandingConfig {
+    pub brand_name: String,
+    pub tagline: String,
+    pub accent_color: String,
+    #[serde(default)]
+    pub logo_data_url: Option<String>,
+}
+
+impl Default for BrandingConfig {
+    fn default() -> Self {
+        Self {
+            brand_name: "Kestrel".into(),
+            tagline: "Zero-Port E2EE Remote Desktop & RMM".into(),
+            accent_color: "#f97316".into(),
+            logo_data_url: None,
+        }
+    }
 }
 
 /// Portal bootstrap configuration embedded into a downloaded installer or executable filename

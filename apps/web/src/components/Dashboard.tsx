@@ -56,11 +56,13 @@ import {
 import { buildAgentWsUrl, buildPublicBaseUrl, copyText } from '../lib/clipboard';
 import {
   AuditLogEntry,
+  BrandingConfig,
   Capabilities,
   DevicePatchCacheEntry,
   DeviceSummary,
   FleetPolicies,
   SupportLinkRecord,
+  UserRole,
 } from '../lib/types';
 import { SupportLinkModal } from './SupportLinkModal';
 import { RemoteSessionView } from './RemoteSessionView';
@@ -70,6 +72,8 @@ import { RmmBackgroundStatus, RmmPanel } from './RmmPanel';
 
 interface DashboardProps {
   username: string;
+  role?: UserRole;
+  branding?: BrandingConfig;
   ephemeral: boolean;
   totpEnabled: boolean;
   pangolinDetected: boolean;
@@ -80,6 +84,7 @@ interface DashboardProps {
   onToggleTheme: () => void;
   onTotpChange: (enabled: boolean) => void;
   onEnrollTokenChange: (next: string) => void;
+  onBrandingUpdated?: (cfg: BrandingConfig) => void;
   onLogout: () => void;
 }
 
@@ -88,6 +93,8 @@ type OsFilter = 'all' | 'windows' | 'macos' | 'linux' | 'online';
 
 export const Dashboard: React.FC<DashboardProps> = ({
   username,
+  role = 'admin',
+  branding,
   ephemeral,
   totpEnabled,
   pangolinDetected,
@@ -98,6 +105,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onToggleTheme,
   onTotpChange,
   onEnrollTokenChange,
+  onBrandingUpdated,
   onLogout,
 }) => {
   const [nav, setNav] = useState<NavTab>('devices');
@@ -762,9 +770,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
           } border-b border-[var(--k-border)] shrink-0`}
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            <img src="/icon-192.png" alt="Kestrel" className="w-6 h-6 rounded shrink-0" />
+            <img
+              src={branding?.logo_data_url || '/icon-192.png'}
+              alt={branding?.brand_name || 'Kestrel'}
+              className="w-6 h-6 rounded shrink-0 object-contain"
+            />
             <div className={`flex items-baseline gap-1.5 min-w-0 ${sidebarCollapsed ? 'md:hidden' : ''}`}>
-              <span className="font-semibold text-[14px] tracking-tight truncate">Kestrel</span>
+              <span className="font-semibold text-[14px] tracking-tight truncate">
+                {branding?.brand_name || 'Kestrel'}
+              </span>
               <span className="text-[10px] font-mono text-[var(--k-text-subtle)]">{serverVersion}</span>
             </div>
           </div>
@@ -1962,6 +1976,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <div className={nav === 'rmm' ? '' : 'hidden'}>
             <RmmPanel
               devices={devices}
+              canOperate={role !== 'viewer'}
               focusDeviceId={rmmFocus.deviceId}
               focusNonce={rmmFocus.nonce}
               onToast={showToast}
@@ -2305,11 +2320,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
           {nav === 'settings' && (
             <SettingsPanel
+              username={username}
+              role={role}
               enrollToken={enrollToken}
               publicUrl={publicUrl}
               totpEnabled={totpEnabled}
               onTotpChange={onTotpChange}
               onEnrollTokenRotated={onEnrollTokenChange}
+              onBrandingUpdated={onBrandingUpdated}
               onToast={showToast}
             />
           )}

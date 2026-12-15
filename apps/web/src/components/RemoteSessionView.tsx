@@ -4108,6 +4108,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <div className="flex-1 overflow-y-auto p-3">
               {drawerTab === 'info' && (
                 <DeviceDiagnosticsTab
+                  deviceId={device.device_id}
                   report={diagReport}
                   loading={diagLoading}
                   latencyHistory={latencyHistory}

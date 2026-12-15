@@ -152,6 +152,8 @@ impl AppState {
                                 agent_build: None,
                                 input_ready: None,
                                 screen_ready: None,
+                                disk_percent: None,
+                                disk_free_gb: None,
                             })
                         },
                         pairing_code_active: false,

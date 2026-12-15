@@ -25,7 +25,13 @@ import {
   Server,
   MonitorPlay,
   Loader2,
+  BellRing,
+  CalendarClock,
+  Boxes,
 } from 'lucide-react';
+import { AlertsTab } from './rmm/AlertsTab';
+import { SchedulesJobsTab } from './rmm/SchedulesJobsTab';
+import { SoftwareInventoryTab } from './rmm/SoftwareInventoryTab';
 import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import {
@@ -45,6 +51,7 @@ export interface RmmBackgroundStatus {
 
 interface RmmPanelProps {
   devices: DeviceSummary[];
+  canOperate?: boolean;
   focusDeviceId?: string | null;
   focusNonce?: number;
   onToast: (msg: string) => void;
@@ -54,7 +61,7 @@ interface RmmPanelProps {
   onActivityChange?: (status: RmmBackgroundStatus) => void;
 }
 
-type RmmSubTab = 'patches' | 'services' | 'scripts';
+type RmmSubTab = 'patches' | 'services' | 'scripts' | 'alerts' | 'schedules' | 'software';
 type PatchCardFilter = 'all' | 'pending' | 'up_to_date' | 'reboot';
 type ServiceStatusFilter = 'all' | 'running' | 'stopped';
 
@@ -105,6 +112,7 @@ function osTargetLabel(shell: string, osTarget: string): string {
 
 export const RmmPanel: React.FC<RmmPanelProps> = ({
   devices,
+  canOperate = true,
   focusDeviceId,
   focusNonce = 0,
   onToast,
@@ -634,6 +642,9 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
               ['patches', 'Updates & Patches', PackageCheck, totalPendingPatches > 0 ? totalPendingPatches : null],
               ['services', 'Services', Cog, null],
               ['scripts', 'Scripts & Commands', FileCode2, null],
+              ['alerts', 'Alerts & Auto-Fix', BellRing, null],
+              ['schedules', 'Schedules & Queue', CalendarClock, null],
+              ['software', 'Software & Export', Boxes, null],
             ] as const
           ).map(([id, label, Icon, badge]) => {
             const active = subTab === id;
@@ -1625,6 +1636,32 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {subTab === 'alerts' && (
+        <AlertsTab
+          devices={permanentDevices}
+          scripts={scripts}
+          canOperate={canOperate}
+          onToast={onToast}
+        />
+      )}
+
+      {subTab === 'schedules' && (
+        <SchedulesJobsTab
+          devices={permanentDevices}
+          scripts={scripts}
+          canOperate={canOperate}
+          onToast={onToast}
+        />
+      )}
+
+      {subTab === 'software' && (
+        <SoftwareInventoryTab
+          devices={permanentDevices}
+          canOperate={canOperate}
+          onToast={onToast}
+        />
       )}
     </div>
   );

@@ -7,6 +7,7 @@ pub mod input;
 pub mod macos_permissions;
 pub mod privacy;
 pub mod rmm;
+pub mod rmm_extended;
 pub mod shell;
 pub mod tray;
 pub mod updater;
@@ -31,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::{Networks, System};
+use sysinfo::{Disks, Networks, System};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 use tracing::{error, info, warn};
@@ -387,6 +388,23 @@ fn collect_telemetry(sys: &mut System) -> DeviceTelemetry {
         .filter(|m| m != "00:00:00:00:00:00")
         .collect();
     let perms = macos_permissions::check_permissions();
+    let disks = Disks::new_with_refreshed_list();
+    let mut worst_disk_pct: Option<f32> = None;
+    let mut worst_disk_free_gb: Option<f32> = None;
+    for d in disks.list() {
+        let total = d.total_space();
+        if total < 1024 * 1024 * 1024 {
+            continue;
+        }
+        let avail = d.available_space();
+        let used = total.saturating_sub(avail);
+        let pct = ((used as f64 / total as f64) * 1000.0).round() as f32 / 10.0;
+        let free_gb = ((avail as f64 / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() as f32 / 10.0;
+        if worst_disk_pct.map(|cur| pct > cur).unwrap_or(true) {
+            worst_disk_pct = Some(pct);
+            worst_disk_free_gb = Some(free_gb);
+        }
+    }
     DeviceTelemetry {
         cpu_percent: (cpu * 10.0).round() / 10.0,
         ram_used_mb: ram_used,
@@ -399,6 +417,8 @@ fn collect_telemetry(sys: &mut System) -> DeviceTelemetry {
         agent_build: Some(agent_build_label()),
         input_ready: Some(perms.accessibility),
         screen_ready: Some(perms.screen_recording),
+        disk_percent: worst_disk_pct,
+        disk_free_gb: worst_disk_free_gb,
     }
 }
 

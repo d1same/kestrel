@@ -2,6 +2,19 @@
 
 All notable releases of **Kestrel Remote Desktop** are documented here.
 
+## [0.4.0] - 2026-12-15
+
+### Added — Complete Fleet RMM Suite, Multi-User RBAC & White-Label Branding
+- **Alerting & Auto-Remediation Rules**: Configure threshold rules (`offline_mins`, `cpu_percent`, `ram_percent`, `disk_percent`, `reboot_required`, `pending_patches`) with sustain duration, cooldown, group scoping, webhook firing/auto-resolve, event acknowledgment, and automatic remediation (`restart_service`, `run_script`, `wol`).
+- **Scheduled Maintenance, Power & WoL Jobs**: Zero-dependency 5-field UTC cron scheduler for recurring patch scans/installs (with optional auto-reboot), scripts, software scans, agent updates, Wake-on-LAN, reboot, and sleep policies across all hosts, a group, or a single machine.
+- **Offline Job Queue ("Run When Back Online")**: Queue tasks for offline devices; `kestrel-server` atomically claims and drains queued jobs in FIFO order the moment the agent reconnects, capturing exit code and stdout/stderr.
+- **Software Inventory, Fleet Search & Remote Package Control**: Cross-platform installed app indexing (Windows Registry/`winget`, macOS `/Applications` + Homebrew, Linux `dpkg`/`rpm`) with fleet-wide search and validated remote install/uninstall.
+- **30-Day Telemetry History, Event Logs & Disk Health**: SQLite 30-day ring buffer for CPU, RAM, Disk %, and uptime % with 24h/7d/30d SVG sparklines; Backstage **Event Logs Viewer** (Windows Event Log / macOS Unified Log / `journalctl`) and **Disk SMART & Full-Disk Encryption** inspection (BitLocker / FileVault / LUKS).
+- **Fleet Asset Export (CSV & JSON)**: Export fleet hardware/OS/patch/software/disk inventory with Excel/Sheets CSV formula-injection neutralization.
+- **Multi-User RBAC (`Admin` / `Technician` / `Viewer`)**: Create team accounts scoped to specific device groups, enforce view-only session capability clamping for Viewers at the WebSocket relay, and protect Admin-only routes (users, branding, policies, binary uploads, enroll token rotation).
+- **White-Label Branding**: Customize brand name, tagline, accent color, and raster PNG/JPG/WebP logo (strictly rejecting SVG/XSS) for Login, Dashboard, and `/help/<token>` Quick Support portals.
+- **9-Step Pre-Ship E2E Verification Gate (`scripts/verify.ps1`)**: Expanded live server+agent integration verification covering RBAC enforcement, branding XSS checks, alert/cron creation, live software/logs/disk/metrics/export endpoints, and offline job queue reconnect auto-drain.
+
 ## [0.3.6] - 2026-12-15
 
 ### Fixed — macOS Post-Reboot LoginWindow Keyboard & Mouse Control

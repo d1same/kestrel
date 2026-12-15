@@ -2,7 +2,7 @@
 ; Installs ONLY the background Host Agent on computers you want to connect TO 24/7.
 
 #define MyAppName "Kestrel Host Agent"
-#define MyAppVersion "0.3.6"
+#define MyAppVersion "0.4.0"
 #define MyAppPublisher "Kestrel Open Source"
 #define MyAppURL "https://github.com/d1same/kestrel"
 

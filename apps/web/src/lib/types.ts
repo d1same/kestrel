@@ -77,6 +77,8 @@ export interface DeviceTelemetry {
   agent_build?: string | null;
   input_ready?: boolean | null;
   screen_ready?: boolean | null;
+  disk_percent?: number | null;
+  disk_free_gb?: number | null;
 }
 
 export interface DeviceSummary {
@@ -181,7 +183,189 @@ export interface WebhookConfig {
     session_started: boolean;
     login_failed: boolean;
     patch_completed: boolean;
+    alert_triggered?: boolean;
+    alert_resolved?: boolean;
+    job_failed?: boolean;
   };
+}
+
+export type UserRole = 'admin' | 'technician' | 'viewer';
+
+export interface UserAccountRecord {
+  username: string;
+  role: UserRole;
+  allowed_groups: string[];
+  totp_enabled: boolean;
+  created_at: string;
+}
+
+export interface BrandingConfig {
+  brand_name: string;
+  tagline: string;
+  accent_color: string;
+  logo_data_url?: string | null;
+}
+
+export interface AlertRuleRecord {
+  id: string;
+  name: string;
+  metric:
+    | 'offline_mins'
+    | 'cpu_percent'
+    | 'ram_percent'
+    | 'disk_percent'
+    | 'reboot_required'
+    | 'pending_patches';
+  operator: 'gt' | 'gte' | 'eq' | 'lt' | 'lte';
+  threshold: number;
+  duration_secs: number;
+  group_filter: string;
+  enabled: boolean;
+  cooldown_mins: number;
+  auto_remediate_action: '' | 'restart_service' | 'run_script' | 'wol';
+  auto_remediate_target: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertEventRecord {
+  id: string;
+  rule_id: string;
+  rule_name: string;
+  device_id: string;
+  device_name: string;
+  severity: string;
+  state: 'firing' | 'resolved';
+  message: string;
+  triggered_at: string;
+  resolved_at?: string | null;
+  acknowledged: boolean;
+}
+
+export interface ScheduledJobRecord {
+  id: string;
+  name: string;
+  cron_expr: string;
+  action:
+    | 'patch_scan'
+    | 'patch_install'
+    | 'run_script'
+    | 'update_agent'
+    | 'wol'
+    | 'reboot'
+    | 'sleep'
+    | 'software_scan';
+  target_type: 'all' | 'group' | 'device';
+  target_value: string;
+  payload_json: string;
+  queue_if_offline: boolean;
+  enabled: boolean;
+  last_run_at?: string | null;
+  next_run_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JobRunRecord {
+  id: string;
+  job_id?: string | null;
+  job_name: string;
+  device_id: string;
+  device_name: string;
+  action: string;
+  payload_json: string;
+  status: 'queued' | 'running' | 'ok' | 'failed';
+  exit_code?: number | null;
+  summary: string;
+  output: string;
+  created_by: string;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface InstalledSoftwareItem {
+  name: string;
+  version: string;
+  publisher: string;
+  package_id: string;
+  source: string;
+  install_date: string;
+}
+
+export interface SoftwareInventoryReport {
+  collected_at: string;
+  package_manager: string;
+  items: InstalledSoftwareItem[];
+  note?: string | null;
+}
+
+export interface FleetSoftwareCacheEntry {
+  device_id: string;
+  collected_at: string;
+  package_manager: string;
+  item_count: number;
+  matched_count: number;
+  report?: SoftwareInventoryReport | null;
+}
+
+export interface SoftwareActionResult {
+  ok: boolean;
+  action: string;
+  package_id: string;
+  summary: string;
+  output: string;
+}
+
+export interface TelemetryPoint {
+  ts_unix: number;
+  cpu_percent: number;
+  ram_percent: number;
+  disk_percent: number;
+  online: boolean;
+}
+
+export interface DeviceMetricsResponse {
+  device_id: string;
+  hours: number;
+  uptime_percent: number;
+  avg_cpu_percent: number;
+  avg_ram_percent: number;
+  points: TelemetryPoint[];
+}
+
+export interface SystemEventEntry {
+  timestamp: string;
+  level: string;
+  source: string;
+  event_id?: string | null;
+  message: string;
+}
+
+export interface EventLogsReport {
+  collected_at: string;
+  log_source: string;
+  entries: SystemEventEntry[];
+  note?: string | null;
+}
+
+export interface DiskHealthItem {
+  name: string;
+  model: string;
+  media_type: string;
+  health_status: string;
+  size_gb: number;
+  temperature_c?: number | null;
+  wear_percent?: number | null;
+  power_on_hours?: number | null;
+}
+
+export interface DiskHealthReport {
+  collected_at: string;
+  encryption_status: string;
+  encryption_details: string;
+  disks: DiskHealthItem[];
+  note?: string | null;
 }
 
 export interface FullDiagnosticsReport {
@@ -268,6 +452,8 @@ export interface AuthStatus {
   initialized: boolean;
   authenticated: boolean;
   username?: string | null;
+  role?: UserRole | null;
+  allowed_groups?: string[];
   ephemeral: boolean;
   totp_enabled: boolean;
   pangolin_proxy_detected: boolean;

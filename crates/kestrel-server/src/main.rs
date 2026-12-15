@@ -1,7 +1,10 @@
 mod auth;
 mod db;
+mod db_rmm;
 mod relay;
 mod rmm_api;
+mod rmm_engine;
+mod rmm_extended_api;
 mod state;
 mod totp;
 mod webhooks;
@@ -19,7 +22,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Duration, Utc};
-use kestrel_proto::{Capabilities, SignalMessage};
+use kestrel_proto::{Capabilities, SignalMessage, UserRole};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -67,6 +70,8 @@ struct AuthStatusResp {
     initialized: bool,
     authenticated: bool,
     username: Option<String>,
+    role: Option<UserRole>,
+    allowed_groups: Vec<String>,
     ephemeral: bool,
     totp_enabled: bool,
     pangolin_proxy_detected: bool,
@@ -178,7 +183,7 @@ const MANAGED_BINS: &[&str] = &[
     "kestrel-quicksupport.exe",
     "Kestrel-Console-Setup.exe",
     "Kestrel-Console-macOS.dmg",
-    "kestrel-agent_0.3.6_amd64.deb",
+    "kestrel-agent_0.4.0_amd64.deb",
     "kestrel-android.apk",
     "kestrel-desktop.exe",
     "kestrel-desktop-macos",
@@ -304,7 +309,7 @@ async fn verify_password_bounded(state: &AppState, password: String, hash: Strin
         .unwrap_or(false)
 }
 
-async fn hash_password_bounded(state: &AppState, password: String) -> Result<String, String> {
+pub(crate) async fn hash_password_bounded(state: &AppState, password: String) -> Result<String, String> {
     let _permit = state
         .argon2_sem
         .acquire()
@@ -317,6 +322,8 @@ async fn hash_password_bounded(state: &AppState, password: String) -> Result<Str
 
 pub(crate) struct ResolvedAuth {
     pub(crate) username: String,
+    pub(crate) role: UserRole,
+    pub(crate) allowed_groups: Vec<String>,
     pub(crate) ephemeral: bool,
     pub(crate) token: Option<String>,
     pub(crate) revoked_rx: Option<watch::Receiver<bool>>,
@@ -338,8 +345,16 @@ fn resolve_auth_with_peer(
                     if !trimmed.is_empty()
                         && state.db.get_user_hash(trimmed).ok().flatten().is_some()
                     {
+                        let (role, allowed_groups) = state
+                            .db
+                            .get_user_access(trimmed)
+                            .ok()
+                            .flatten()
+                            .unwrap_or((UserRole::Admin, Vec::new()));
                         return Some(ResolvedAuth {
                             username: trimmed.to_string(),
+                            role,
+                            allowed_groups,
                             ephemeral: false,
                             token: None,
                             revoked_rx: None,
@@ -352,8 +367,16 @@ fn resolve_auth_with_peer(
     }
     let tok = extract_bearer(headers).or_else(|| query_token.map(|s| s.to_string()))?;
     let sess = state.auth.validate_token(&tok)?;
+    let (role, allowed_groups) = state
+        .db
+        .get_user_access(&sess.username)
+        .ok()
+        .flatten()
+        .unwrap_or((UserRole::Admin, Vec::new()));
     Some(ResolvedAuth {
         username: sess.username,
+        role,
+        allowed_groups,
         ephemeral: sess.ephemeral,
         token: Some(tok),
         revoked_rx: Some(sess.revoked_tx.subscribe()),
@@ -512,28 +535,38 @@ async fn api_auth_status(
     let pangolin = headers.contains_key("x-forwarded-for")
         || headers.contains_key("x-forwarded-proto")
         || state.public_base_url.is_some();
-    let (authenticated, username, ephemeral, enroll_token, totp_enabled) = match auth {
-        Some(a) => {
-            let has_totp = state
-                .db
-                .get_setting(&format!("totp:{}", a.username))
-                .ok()
-                .flatten()
-                .is_some();
-            (
-                true,
-                Some(a.username),
-                a.ephemeral,
-                Some(state.current_enroll_token()),
-                has_totp,
-            )
-        }
-        None => (false, None, false, None, false),
-    };
+    let (authenticated, username, role, allowed_groups, ephemeral, enroll_token, totp_enabled) =
+        match auth {
+            Some(a) => {
+                let has_totp = state
+                    .db
+                    .get_setting(&format!("totp:{}", a.username))
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let tok = if a.role == UserRole::Admin {
+                    Some(state.current_enroll_token())
+                } else {
+                    None
+                };
+                (
+                    true,
+                    Some(a.username),
+                    Some(a.role),
+                    a.allowed_groups,
+                    a.ephemeral,
+                    tok,
+                    has_totp,
+                )
+            }
+            None => (false, None, None, Vec::new(), false, None, false),
+        };
     Json(AuthStatusResp {
         initialized,
         authenticated,
         username,
+        role,
+        allowed_groups,
         ephemeral,
         totp_enabled,
         pangolin_proxy_detected: pangolin,
@@ -763,12 +796,25 @@ async fn api_auth_login(
     let _ = state
         .db
         .append_audit(&sess.username, "login_success", None, Some(&ip), mode_label);
+    let (role, allowed_groups) = state
+        .db
+        .get_user_access(&sess.username)
+        .ok()
+        .flatten()
+        .unwrap_or((UserRole::Admin, Vec::new()));
+    let login_enroll = if role == UserRole::Admin {
+        Some(state.current_enroll_token())
+    } else {
+        None
+    };
     Json(serde_json::json!({
         "token": raw_token,
         "username": sess.username,
+        "role": role,
+        "allowed_groups": allowed_groups,
         "ephemeral": sess.ephemeral,
         "device_trust_token": issued_device_trust,
-        "enroll_token": state.current_enroll_token(),
+        "enroll_token": login_enroll,
         "public_url": state.public_base_url,
     }))
     .into_response()
@@ -1089,6 +1135,9 @@ async fn api_rotate_enroll_token(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = rmm_extended_api::require_admin(&auth) {
+        return resp;
+    }
     let user = auth.username;
     let next = format!("ksl_enroll_{}", AuthManager::random_token(16));
     if state.db.set_setting("enroll_token", &next).is_err() {
@@ -1133,6 +1182,9 @@ async fn api_put_policies(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = rmm_extended_api::require_admin(&auth) {
+        return resp;
+    }
     let user = auth.username;
     let Ok(json) = serde_json::to_string(&policies) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -1156,10 +1208,15 @@ async fn api_list_devices(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if resolve_auth_req(&state, &headers, addr, None).is_none() {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
-    Json(state.list_device_summaries()).into_response()
+    };
+    let devices: Vec<_> = state
+        .list_device_summaries()
+        .into_iter()
+        .filter(|d| rmm_extended_api::can_access_group(&auth, &d.group))
+        .collect();
+    Json(devices).into_response()
 }
 
 async fn api_update_device_meta(
@@ -1169,8 +1226,14 @@ async fn api_update_device_meta(
     Path(device_id): Path<String>,
     Json(req): Json<DeviceMetaReq>,
 ) -> Response {
-    if resolve_auth_req(&state, &headers, addr, None).is_none() {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(resp) = rmm_extended_api::require_operator(&auth) {
+        return resp;
+    }
+    if !rmm_extended_api::can_access_device(&state, &auth, &device_id) {
+        return StatusCode::FORBIDDEN.into_response();
     }
     if !is_valid_device_id(&device_id) {
         return (
@@ -1217,6 +1280,9 @@ async fn api_delete_device(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = rmm_extended_api::require_admin(&auth) {
+        return resp;
+    }
     let user = auth.username;
     if let Some((_, agent)) = state.agents.remove(&device_id) {
         let _ = agent.tx.try_send(OutgoingWs::Signal(SignalMessage::Error {
@@ -1263,6 +1329,12 @@ async fn api_wake_device(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = rmm_extended_api::require_operator(&auth) {
+        return resp;
+    }
+    if !rmm_extended_api::can_access_device(&state, &auth, &device_id) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let user = auth.username;
     let mac = req.mac_address.trim().to_string();
     let Some(mac_bytes) = parse_mac_bytes(&mac) else {
@@ -1307,6 +1379,12 @@ async fn api_reboot_device(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = rmm_extended_api::require_operator(&auth) {
+        return resp;
+    }
+    if !rmm_extended_api::can_access_device(&state, &auth, &device_id) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(agent) = state.agents.get(&device_id) else {
         return (
             StatusCode::NOT_FOUND,
@@ -1344,6 +1422,11 @@ async fn api_reboot_device(
     .into_response()
 }
 
+pub(crate) fn send_wol_packet(mac_str: &str) -> anyhow::Result<()> {
+    let mac = parse_mac_bytes(mac_str).ok_or_else(|| anyhow::anyhow!("invalid MAC"))?;
+    send_wol_packet_bytes(&mac)
+}
+
 fn send_wol_packet_bytes(mac: &[u8; 6]) -> anyhow::Result<()> {
     let mut packet = [0xFFu8; 102];
     for i in 0..16 {
@@ -1364,6 +1447,9 @@ async fn api_create_support_link(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = rmm_extended_api::require_operator(&auth) {
+        return resp;
+    }
     let user = auth.username;
     let token = AuthManager::random_token(16);
     let mins = req.expires_in_mins.clamp(5, 60 * 24 * 7);
@@ -1680,7 +1766,7 @@ async fn api_list_downloads(
             "agent-linux-deb",
             "Kestrel Host Agent — Linux Package (.deb)",
             "Debian / Ubuntu x64",
-            "kestrel-agent_0.3.6_amd64.deb",
+            "kestrel-agent_0.4.0_amd64.deb",
             "Installs kestrel-agent + systemd background auto-start service on Linux desktops or servers you want to reach anytime.",
         ),
         (
@@ -1778,6 +1864,9 @@ async fn api_sync_bundled_bins(
     let Some(auth) = resolve_auth_no_proxy(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = rmm_extended_api::require_admin(&auth) {
+        return resp;
+    }
     let user = auth.username;
     let force = body.map(|b| b.0.force).unwrap_or(true);
     let report = sync_bundled_bins(&state.bundled_bin_dir, &state.bin_dir, &state.db, force);
@@ -1894,7 +1983,7 @@ async fn api_download_helper(
         "Kestrel-HostAgent-Setup.exe",
         "Kestrel-Console-macOS.dmg",
         "Kestrel-macOS.dmg",
-        "kestrel-agent_0.3.6_amd64.deb",
+        "kestrel-agent_0.4.0_amd64.deb",
         "kestrel-desktop.exe",
         "kestrel-desktop-macos",
         "kestrel-desktop-linux",
@@ -2114,6 +2203,9 @@ async fn api_upload_binary(
     let Some(auth) = resolve_auth_no_proxy(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = rmm_extended_api::require_admin(&auth) {
+        return resp;
+    }
     let user = auth.username;
     if !MANAGED_BINS.contains(&filename.as_str()) {
         return (
@@ -2200,16 +2292,34 @@ async fn ws_client_upgrade(
         match state.ws_tickets.remove(ticket) {
             Some((_, entry)) if entry.expires_at > Utc::now() => {
                 if let Some(ref tok) = entry.session_token {
-                    state.auth.validate_token(tok).map(|sess| ResolvedAuth {
-                        username: sess.username,
-                        ephemeral: sess.ephemeral,
-                        token: Some(tok.clone()),
-                        revoked_rx: Some(sess.revoked_tx.subscribe()),
-                        expires_at: Some(sess.expires_at),
+                    state.auth.validate_token(tok).map(|sess| {
+                        let (role, allowed_groups) = state
+                            .db
+                            .get_user_access(&sess.username)
+                            .ok()
+                            .flatten()
+                            .unwrap_or((UserRole::Admin, Vec::new()));
+                        ResolvedAuth {
+                            username: sess.username,
+                            role,
+                            allowed_groups,
+                            ephemeral: sess.ephemeral,
+                            token: Some(tok.clone()),
+                            revoked_rx: Some(sess.revoked_tx.subscribe()),
+                            expires_at: Some(sess.expires_at),
+                        }
                     })
                 } else {
+                    let (role, allowed_groups) = state
+                        .db
+                        .get_user_access(&entry.username)
+                        .ok()
+                        .flatten()
+                        .unwrap_or((UserRole::Admin, Vec::new()));
                     Some(ResolvedAuth {
                         username: entry.username,
+                        role,
+                        allowed_groups,
                         ephemeral: false,
                         token: None,
                         revoked_rx: None,
@@ -2227,7 +2337,18 @@ async fn ws_client_upgrade(
     };
     let ip = extract_client_ip(&state, &headers, addr);
     ws.max_message_size(16 * 1024 * 1024).on_upgrade(move |socket| {
-        relay::handle_client_ws(socket, state, auth.username, ip, auth.revoked_rx, auth.expires_at)
+        relay::handle_client_ws(
+            socket,
+            state,
+            relay::ClientWsAuth {
+                username: auth.username,
+                role: auth.role,
+                allowed_groups: auth.allowed_groups,
+                remote_ip: ip,
+                revoked_rx: auth.revoked_rx,
+                expires_at: auth.expires_at,
+            },
+        )
     })
 }
 
@@ -2328,6 +2449,8 @@ async fn main() -> anyhow::Result<()> {
         sha256_cache: dashmap::DashMap::new(),
     });
 
+    rmm_engine::spawn_rmm_supervisor(Arc::clone(&state));
+
     let api_router = Router::new()
         .route("/api/health", get(api_health))
         .route("/api/auth/status", get(api_auth_status))
@@ -2370,6 +2493,76 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/rmm/scripts/{id}",
             axum::routing::put(rmm_api::api_update_script).delete(rmm_api::api_delete_script),
+        )
+        .route(
+            "/api/rmm/alerts/rules",
+            get(rmm_extended_api::api_list_alert_rules).post(rmm_extended_api::api_create_alert_rule),
+        )
+        .route(
+            "/api/rmm/alerts/rules/{id}",
+            axum::routing::put(rmm_extended_api::api_update_alert_rule)
+                .delete(rmm_extended_api::api_delete_alert_rule),
+        )
+        .route("/api/rmm/alerts/events", get(rmm_extended_api::api_list_alert_events))
+        .route(
+            "/api/rmm/alerts/events/{id}/ack",
+            post(rmm_extended_api::api_ack_alert_event),
+        )
+        .route(
+            "/api/rmm/schedules",
+            get(rmm_extended_api::api_list_schedules).post(rmm_extended_api::api_create_schedule),
+        )
+        .route(
+            "/api/rmm/schedules/{id}",
+            axum::routing::put(rmm_extended_api::api_update_schedule)
+                .delete(rmm_extended_api::api_delete_schedule),
+        )
+        .route(
+            "/api/rmm/schedules/{id}/run",
+            post(rmm_extended_api::api_run_schedule_now),
+        )
+        .route("/api/rmm/jobs", get(rmm_extended_api::api_list_job_runs))
+        .route("/api/rmm/jobs/queue", post(rmm_extended_api::api_queue_job_run))
+        .route("/api/rmm/jobs/{id}", delete(rmm_extended_api::api_cancel_queued_job))
+        .route("/api/rmm/software", get(rmm_extended_api::api_list_software_fleet))
+        .route(
+            "/api/devices/{device_id}/software/scan",
+            post(rmm_extended_api::api_scan_device_software),
+        )
+        .route(
+            "/api/devices/{device_id}/software/action",
+            post(rmm_extended_api::api_device_software_action),
+        )
+        .route(
+            "/api/devices/{device_id}/metrics",
+            get(rmm_extended_api::api_device_metrics),
+        )
+        .route(
+            "/api/devices/{device_id}/event-logs",
+            get(rmm_extended_api::api_device_event_logs),
+        )
+        .route(
+            "/api/devices/{device_id}/disk-health",
+            get(rmm_extended_api::api_device_disk_health),
+        )
+        .route(
+            "/api/devices/{device_id}/power",
+            post(rmm_extended_api::api_device_power_action),
+        )
+        .route("/api/rmm/export", get(rmm_extended_api::api_export_fleet_assets))
+        .route(
+            "/api/users",
+            get(rmm_extended_api::api_list_users).post(rmm_extended_api::api_create_user),
+        )
+        .route(
+            "/api/users/{username}",
+            axum::routing::put(rmm_extended_api::api_update_user)
+                .delete(rmm_extended_api::api_delete_user),
+        )
+        .route("/api/public/branding", get(rmm_extended_api::api_public_branding))
+        .route(
+            "/api/settings/branding",
+            axum::routing::put(rmm_extended_api::api_put_branding),
         )
         .route(
             "/api/support-links",
@@ -2512,8 +2705,8 @@ fn render_macos_install_script(
             "  <key>CFBundleName</key><string>Kestrel Host Agent</string>\n",
             "  <key>CFBundleDisplayName</key><string>Kestrel Host Agent</string>\n",
             "  <key>CFBundleIdentifier</key><string>io.kestrel.agent</string>\n",
-            "  <key>CFBundleVersion</key><string>0.3.6</string>\n",
-            "  <key>CFBundleShortVersionString</key><string>0.3.6</string>\n",
+            "  <key>CFBundleVersion</key><string>0.4.0</string>\n",
+            "  <key>CFBundleShortVersionString</key><string>0.4.0</string>\n",
             "  <key>CFBundleExecutable</key><string>kestrel-agent</string>\n",
             "  <key>CFBundlePackageType</key><string>APPL</string>\n",
             "  <key>LSUIElement</key><true/>\n",

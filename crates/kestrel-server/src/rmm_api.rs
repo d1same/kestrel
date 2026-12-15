@@ -5,6 +5,7 @@ use crate::webhooks::{
     load_webhook_config, notify_webhook, save_webhook_config, send_webhook_now,
     validate_webhook_url, WebhookConfig,
 };
+use crate::rmm_extended_api::{can_access_device, require_admin, require_operator};
 use crate::{extract_client_ip, resolve_auth_req};
 use axum::{
     extract::{ConnectInfo, Path, State},
@@ -109,6 +110,12 @@ pub async fn api_update_device_agent(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = require_operator(&auth) {
+        return resp;
+    }
+    if !can_access_device(&state, &auth, &device_id) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(agent) = state.agents.get(&device_id) else {
         return (
             StatusCode::NOT_FOUND,
@@ -161,6 +168,9 @@ pub async fn api_update_all_agents(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     let server_ver = env!("CARGO_PKG_VERSION");
     let mut triggered = Vec::new();
     let mut skipped_up_to_date = 0usize;
@@ -217,12 +227,13 @@ pub async fn api_list_patch_caches(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if resolve_auth_req(&state, &headers, addr, None).is_none() {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
+    };
     let rows = state.db.list_patch_caches().unwrap_or_default();
     let out: Vec<serde_json::Value> = rows
         .into_iter()
+        .filter(|r| can_access_device(&state, &auth, &r.device_id))
         .map(|r| {
             let report: Option<PatchScanReport> = serde_json::from_str(&r.report_json).ok();
             serde_json::json!({
@@ -278,6 +289,9 @@ pub async fn api_scan_device_patches(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if !can_access_device(&state, &auth, &device_id) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     match scan_device_patches_inner(&state, &device_id).await {
         Ok((device_name, report)) => {
             let ip = extract_client_ip(&state, &headers, addr);
@@ -309,6 +323,12 @@ pub async fn api_install_device_patches(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = require_operator(&auth) {
+        return resp;
+    }
+    if !can_access_device(&state, &auth, &device_id) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let pkg_count = req.packages.len();
     match state
         .dispatch_rmm(
@@ -369,8 +389,11 @@ pub async fn api_list_device_services(
     headers: HeaderMap,
     Path(device_id): Path<String>,
 ) -> Response {
-    if resolve_auth_req(&state, &headers, addr, None).is_none() {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !can_access_device(&state, &auth, &device_id) {
+        return StatusCode::FORBIDDEN.into_response();
     }
     match state
         .dispatch_rmm(&device_id, RmmOp::ListServices, Duration::from_secs(30))
@@ -402,6 +425,12 @@ pub async fn api_control_device_service(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = require_operator(&auth) {
+        return resp;
+    }
+    if !can_access_device(&state, &auth, &device_id) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let action = req.action.trim().to_ascii_lowercase();
     if !matches!(action.as_str(), "start" | "stop" | "restart") {
         return (
@@ -476,6 +505,9 @@ pub async fn api_create_script(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = require_operator(&auth) {
+        return resp;
+    }
     let name = req.name.trim();
     if name.is_empty() || req.body.trim().is_empty() {
         return (
@@ -523,8 +555,11 @@ pub async fn api_update_script(
     Path(id): Path<String>,
     Json(req): Json<SavedScriptReq>,
 ) -> Response {
-    if resolve_auth_req(&state, &headers, addr, None).is_none() {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(resp) = require_operator(&auth) {
+        return resp;
     }
     let name = req.name.trim();
     if name.is_empty() || req.body.trim().is_empty() {
@@ -563,8 +598,11 @@ pub async fn api_delete_script(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if resolve_auth_req(&state, &headers, addr, None).is_none() {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(resp) = require_operator(&auth) {
+        return resp;
     }
     let deleted = state.db.delete_saved_script(&id).unwrap_or(false);
     Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response()
@@ -580,6 +618,12 @@ pub async fn api_run_device_script(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = require_operator(&auth) {
+        return resp;
+    }
+    if !can_access_device(&state, &auth, &device_id) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let (label, shell, script_body) = if let Some(ref sid) = req.script_id {
         let Ok(Some(saved)) = state.db.get_saved_script(sid) else {
             return (
@@ -660,6 +704,12 @@ pub async fn api_bulk_action(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = require_operator(&auth) {
+        return resp;
+    }
+    if req.device_ids.iter().any(|id| !can_access_device(&state, &auth, id)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if req.device_ids.is_empty() || req.device_ids.len() > 64 {
         return (
             StatusCode::BAD_REQUEST,
@@ -861,6 +911,9 @@ pub async fn api_put_webhooks(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     match validate_webhook_url(&cfg.url) {
         Ok(clean) => cfg.url = clean,
         Err(msg) => {
@@ -894,6 +947,9 @@ pub async fn api_test_webhook(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     let url = body
         .map(|b| b.0.url)
         .filter(|u| !u.trim().is_empty())

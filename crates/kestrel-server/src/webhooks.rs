@@ -16,6 +16,12 @@ pub struct WebhookEvents {
     pub login_failed: bool,
     #[serde(default = "default_true")]
     pub patch_completed: bool,
+    #[serde(default = "default_true")]
+    pub alert_triggered: bool,
+    #[serde(default = "default_true")]
+    pub alert_resolved: bool,
+    #[serde(default = "default_true")]
+    pub job_failed: bool,
 }
 
 fn default_true() -> bool {
@@ -30,6 +36,9 @@ impl Default for WebhookEvents {
             session_started: true,
             login_failed: true,
             patch_completed: true,
+            alert_triggered: true,
+            alert_resolved: true,
+            job_failed: true,
         }
     }
 }
@@ -238,6 +247,9 @@ pub fn notify_webhook(db: Arc<Database>, event: &'static str, title: String, mes
         "session_started" => cfg.events.session_started,
         "login_failed" => cfg.events.login_failed,
         "patch_completed" => cfg.events.patch_completed,
+        "alert_triggered" => cfg.events.alert_triggered,
+        "alert_resolved" => cfg.events.alert_resolved,
+        "job_failed" => cfg.events.job_failed,
         _ => true,
     };
     if !allowed {

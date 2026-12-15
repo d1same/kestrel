@@ -1,18 +1,31 @@
 import {
+  AlertEventRecord,
+  AlertRuleRecord,
   AuditLogEntry,
   AuthSessionView,
   AuthStatus,
+  BrandingConfig,
   BulkDeviceOutcome,
+  DeviceMetricsResponse,
   DevicePatchCacheEntry,
   DeviceSummary,
+  DiskHealthReport,
   DownloadArtifact,
+  EventLogsReport,
   FleetPolicies,
+  FleetSoftwareCacheEntry,
+  JobRunRecord,
   PatchInstallResult,
   PatchScanReport,
   SavedScriptRecord,
+  ScheduledJobRecord,
   ScriptRunResult,
   ServiceInfo,
+  SoftwareActionResult,
+  SoftwareInventoryReport,
   SupportLinkRecord,
+  UserAccountRecord,
+  UserRole,
   WebhookConfig,
 } from './types';
 
@@ -345,4 +358,155 @@ export const api = {
       body: JSON.stringify({ force }),
     }),
   listAuditLogs: () => req<AuditLogEntry[]>('/api/audit-logs'),
+
+  // Alert Rules & Events
+  listAlertRules: () => req<AlertRuleRecord[]>('/api/rmm/alerts/rules'),
+  createAlertRule: (rule: Omit<AlertRuleRecord, 'id' | 'created_at' | 'updated_at'>) =>
+    req<AlertRuleRecord>('/api/rmm/alerts/rules', {
+      method: 'POST',
+      body: JSON.stringify(rule),
+    }),
+  updateAlertRule: (id: string, rule: Omit<AlertRuleRecord, 'id' | 'created_at' | 'updated_at'>) =>
+    req<AlertRuleRecord>(`/api/rmm/alerts/rules/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(rule),
+    }),
+  deleteAlertRule: (id: string) =>
+    req<{ ok: boolean }>(`/api/rmm/alerts/rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listAlertEvents: () => req<AlertEventRecord[]>('/api/rmm/alerts/events'),
+  ackAlertEvent: (id: string) =>
+    req<{ ok: boolean }>(`/api/rmm/alerts/events/${encodeURIComponent(id)}/ack`, {
+      method: 'POST',
+    }),
+
+  // Scheduled Jobs & Offline Job Queue
+  listSchedules: () => req<ScheduledJobRecord[]>('/api/rmm/schedules'),
+  createSchedule: (sched: {
+    name: string;
+    cron_expr: string;
+    action: ScheduledJobRecord['action'];
+    target_type: 'all' | 'group' | 'device';
+    target_value: string;
+    payload?: Record<string, unknown>;
+    queue_if_offline: boolean;
+    enabled: boolean;
+  }) =>
+    req<ScheduledJobRecord>('/api/rmm/schedules', {
+      method: 'POST',
+      body: JSON.stringify(sched),
+    }),
+  updateSchedule: (
+    id: string,
+    sched: {
+      name: string;
+      cron_expr: string;
+      action: ScheduledJobRecord['action'];
+      target_type: 'all' | 'group' | 'device';
+      target_value: string;
+      payload?: Record<string, unknown>;
+      queue_if_offline: boolean;
+      enabled: boolean;
+    }
+  ) =>
+    req<ScheduledJobRecord>(`/api/rmm/schedules/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(sched),
+    }),
+  deleteSchedule: (id: string) =>
+    req<{ ok: boolean }>(`/api/rmm/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  runScheduleNow: (id: string) =>
+    req<{ ok: boolean; dispatched: number }>(`/api/rmm/schedules/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
+    }),
+  listJobRuns: () => req<JobRunRecord[]>('/api/rmm/jobs'),
+  queueJobRun: (job: {
+    device_id: string;
+    action: string;
+    name?: string;
+    payload?: Record<string, unknown>;
+    force_queue?: boolean;
+  }) =>
+    req<JobRunRecord>('/api/rmm/jobs/queue', {
+      method: 'POST',
+      body: JSON.stringify(job),
+    }),
+  cancelQueuedJob: (id: string) =>
+    req<{ ok: boolean }>(`/api/rmm/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // Software Inventory & Fleet Search
+  listSoftwareFleet: (q = '') =>
+    req<FleetSoftwareCacheEntry[]>(
+      `/api/rmm/software${q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ''}`
+    ),
+  scanDeviceSoftware: (deviceId: string) =>
+    req<SoftwareInventoryReport>(`/api/devices/${encodeURIComponent(deviceId)}/software/scan`, {
+      method: 'POST',
+    }),
+  deviceSoftwareAction: (
+    deviceId: string,
+    action: 'install' | 'uninstall',
+    package_id: string
+  ) =>
+    req<SoftwareActionResult>(`/api/devices/${encodeURIComponent(deviceId)}/software/action`, {
+      method: 'POST',
+      body: JSON.stringify({ action, package_id }),
+    }),
+
+  // Telemetry History, Event Logs, Disk Health & Power Actions
+  getDeviceMetrics: (deviceId: string, hours = 24) =>
+    req<DeviceMetricsResponse>(
+      `/api/devices/${encodeURIComponent(deviceId)}/metrics?hours=${hours}`
+    ),
+  getDeviceEventLogs: (deviceId: string, level: 'error' | 'warning' | 'all' = 'error', limit = 50) =>
+    req<EventLogsReport>(
+      `/api/devices/${encodeURIComponent(deviceId)}/event-logs?level=${level}&limit=${limit}`
+    ),
+  getDeviceDiskHealth: (deviceId: string) =>
+    req<DiskHealthReport>(`/api/devices/${encodeURIComponent(deviceId)}/disk-health`),
+  devicePowerAction: (deviceId: string, action: 'reboot' | 'sleep' | 'shutdown') =>
+    req<{ ok: boolean; message: string }>(
+      `/api/devices/${encodeURIComponent(deviceId)}/power`,
+      { method: 'POST', body: JSON.stringify({ action }) }
+    ),
+
+  // Fleet Asset Export (Authenticated blob download)
+  exportFleetAssets: async (format: 'csv' | 'json'): Promise<string> => {
+    const token = getAuthToken();
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch(`/api/rmm/export?format=${format}`, { headers });
+    if (!res.ok) throw new ApiError(`Export failed (HTTP ${res.status})`, res.status);
+    return await res.text();
+  },
+
+  // Multi-User RBAC (Admin-only)
+  listUsers: () => req<UserAccountRecord[]>('/api/users'),
+  createUser: (u: {
+    username: string;
+    password: string;
+    role: UserRole;
+    allowed_groups: string[];
+  }) =>
+    req<{ ok: boolean; username: string; role: UserRole; allowed_groups: string[] }>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(u),
+    }),
+  updateUser: (
+    username: string,
+    u: { role: UserRole; allowed_groups: string[]; new_password?: string }
+  ) =>
+    req<{ ok: boolean }>(`/api/users/${encodeURIComponent(username)}`, {
+      method: 'PUT',
+      body: JSON.stringify(u),
+    }),
+  deleteUser: (username: string) =>
+    req<{ ok: boolean }>(`/api/users/${encodeURIComponent(username)}`, { method: 'DELETE' }),
+
+  // White-Label Branding
+  getPublicBranding: () => req<BrandingConfig>('/api/public/branding'),
+  putBranding: (cfg: BrandingConfig) =>
+    req<BrandingConfig>('/api/settings/branding', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
 };

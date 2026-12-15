@@ -3,7 +3,7 @@
 $ErrorActionPreference = 'Stop'
 
 function Step($num, $title) {
-    Write-Host "`n[$num/8] $title" -ForegroundColor Cyan
+    Write-Host "`n[$num/9] $title" -ForegroundColor Cyan
 }
 
 function Fail($msg) {
@@ -140,6 +140,81 @@ fn main() {
         $srvMem = [math]::Round((Get-Process -Id $srv.Id).WorkingSet64 / 1MB, 1)
         $agMem = [math]::Round((Get-Process -Id $agent.Id).WorkingSet64 / 1MB, 1)
         Write-Host "PASS: Agent registered via Ed25519 (online_agents=$($health2.online_agents)) | RAM: server=${srvMem}MB, agent=${agMem}MB" -ForegroundColor Green
+
+        Step 8 "Live RMM Suite E2E Verification (RBAC, Branding, Alerts, Cron, Offline Queue, Software, Logs, Disk, Export)"
+        $base = "http://127.0.0.1:$port"
+        $setup = Invoke-RestMethod -Uri "$base/api/auth/setup" -Method Post -ContentType "application/json" -Body (@{ username = "admin"; password = "VerifyPassword123!"; ephemeral = $true } | ConvertTo-Json)
+        $adminHdr = @{ Authorization = "Bearer $($setup.token)" }
+        $devs = Invoke-RestMethod -Uri "$base/api/devices" -Headers $adminHdr
+        if ($devs.Count -lt 1) { Fail "No enrolled device returned from /api/devices" }
+        $devId = $devs[0].device_id
+        # Assign device to group "Lab"
+        Invoke-RestMethod -Uri "$base/api/devices/$devId/meta" -Method Put -Headers $adminHdr -ContentType "application/json" -Body (@{ notes = "Verify host"; tags = @("qa"); group = "Lab"; pinned = $true } | ConvertTo-Json) | Out-Null
+
+        # 1. RBAC: create viewer + group-scoped technician
+        Invoke-RestMethod -Uri "$base/api/users" -Method Post -Headers $adminHdr -ContentType "application/json" -Body (@{ username = "viewer1"; password = "ViewerPassword123!"; role = "viewer"; allowed_groups = @("Lab") } | ConvertTo-Json) | Out-Null
+        Invoke-RestMethod -Uri "$base/api/users" -Method Post -Headers $adminHdr -ContentType "application/json" -Body (@{ username = "techother"; password = "TechPassword123!"; role = "technician"; allowed_groups = @("OtherGroup") } | ConvertTo-Json) | Out-Null
+        $vLogin = Invoke-RestMethod -Uri "$base/api/auth/login" -Method Post -ContentType "application/json" -Body (@{ username = "viewer1"; password = "ViewerPassword123!"; ephemeral = $true } | ConvertTo-Json)
+        $vHdr = @{ Authorization = "Bearer $($vLogin.token)" }
+        $vBlocked = $false
+        try {
+            Invoke-RestMethod -Uri "$base/api/users" -Headers $vHdr | Out-Null
+        } catch {
+            if ($_.Exception.Response.StatusCode.value__ -eq 403) { $vBlocked = $true }
+        }
+        if (-not $vBlocked) { Fail "RBAC failure: viewer was not 403-blocked from /api/users" }
+        $tLogin = Invoke-RestMethod -Uri "$base/api/auth/login" -Method Post -ContentType "application/json" -Body (@{ username = "techother"; password = "TechPassword123!"; ephemeral = $true } | ConvertTo-Json)
+        $tDevs = Invoke-RestMethod -Uri "$base/api/devices" -Headers @{ Authorization = "Bearer $($tLogin.token)" }
+        if ($tDevs.Count -ne 0) { Fail "RBAC group scoping failed: techother saw $($tDevs.Count) device(s) outside OtherGroup" }
+
+        # 2. White-label Branding + SVG XSS rejection
+        $svgRejected = $false
+        try {
+            Invoke-RestMethod -Uri "$base/api/settings/branding" -Method Put -Headers $adminHdr -ContentType "application/json" -Body (@{ brand_name = "Bad"; tagline = "XSS"; accent_color = "#f97316"; logo_data_url = "data:image/svg+xml;base64,PHN2Zz4=" } | ConvertTo-Json) | Out-Null
+        } catch {
+            if ($_.Exception.Response.StatusCode.value__ -eq 400) { $svgRejected = $true }
+        }
+        if (-not $svgRejected) { Fail "Branding validator failed to reject SVG data URL" }
+        Invoke-RestMethod -Uri "$base/api/settings/branding" -Method Put -Headers $adminHdr -ContentType "application/json" -Body (@{ brand_name = "Acme Remote"; tagline = "Managed IT"; accent_color = "#10b981"; logo_data_url = $null } | ConvertTo-Json) | Out-Null
+        $pubBrand = Invoke-RestMethod -Uri "$base/api/public/branding"
+        if ($pubBrand.brand_name -ne "Acme Remote") { Fail "Public branding did not return updated brand_name" }
+
+        # 3. Alert Rules + Scheduled Cron Jobs
+        $ar = Invoke-RestMethod -Uri "$base/api/rmm/alerts/rules" -Method Post -Headers $adminHdr -ContentType "application/json" -Body (@{ name = "Disk High"; metric = "disk_percent"; operator = "gt"; threshold = 95; duration_secs = 60; cooldown_mins = 15; enabled = $true } | ConvertTo-Json)
+        if (-not $ar.id) { Fail "Alert rule creation failed" }
+        $sch = Invoke-RestMethod -Uri "$base/api/rmm/schedules" -Method Post -Headers $adminHdr -ContentType "application/json" -Body (@{ name = "Sunday Patch"; cron_expr = "0 3 * * 0"; action = "patch_scan"; target_type = "group"; target_value = "Lab"; queue_if_offline = $true; enabled = $true } | ConvertTo-Json)
+        if (-not $sch.next_run_at) { Fail "Cron schedule did not compute next_run_at" }
+
+        # 4. Live Software Inventory, Event Logs, Disk Health, Telemetry Metrics & Asset Export
+        $sw = Invoke-RestMethod -Uri "$base/api/devices/$devId/software/scan" -Method Post -Headers $adminHdr -TimeoutSec 45
+        if ($null -eq $sw.items) { Fail "Software inventory scan failed" }
+        $logs = Invoke-RestMethod -Uri "$base/api/devices/$devId/event-logs?level=error&limit=10" -Headers $adminHdr -TimeoutSec 30
+        if (-not $logs.log_source) { Fail "Event logs endpoint failed" }
+        $dh = Invoke-RestMethod -Uri "$base/api/devices/$devId/disk-health" -Headers $adminHdr -TimeoutSec 30
+        if (-not $dh.encryption_status) { Fail "Disk health endpoint failed" }
+        $met = Invoke-RestMethod -Uri "$base/api/devices/$devId/metrics?hours=24" -Headers $adminHdr
+        if ($null -eq $met.uptime_percent) { Fail "Metrics endpoint failed" }
+        $csvText = Invoke-RestMethod -Uri "$base/api/rmm/export?format=csv" -Headers $adminHdr
+        if ($csvText -notmatch "Verify-Host") { Fail "Fleet CSV export missing enrolled host" }
+
+        # 5. Offline Job Queue -> Reconnect Auto-Drain Execution
+        Stop-Process -Id $agent.Id -Force
+        Start-Sleep -Seconds 2
+        $queuedJob = Invoke-RestMethod -Uri "$base/api/rmm/jobs/queue" -Method Post -Headers $adminHdr -ContentType "application/json" -Body (@{ device_id = $devId; action = "run_script"; name = "Offline Wake Script"; payload = @{ shell = "auto"; script = "echo kestrel_offline_queue_ok" } } | ConvertTo-Json)
+        if ($queuedJob.status -ne "queued") { Fail "Expected offline job status='queued', got '$($queuedJob.status)'" }
+        $agent = Start-Process -FilePath (Join-Path $liveDir "kestrel-agent.exe") -ArgumentList "--server", "ws://127.0.0.1:$port/ws/agent", "--token", "ksl_test_verify_token_123", "--name", "Verify-Host", "--no-tray", "--no-auto-update", "--identity", (Join-Path $liveDir "agent-id.json") -PassThru -NoNewWindow
+        $drainedOk = $false
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 500
+            $runs = Invoke-RestMethod -Uri "$base/api/rmm/jobs" -Headers $adminHdr
+            $mine = $runs | Where-Object { $_.id -eq $queuedJob.id } | Select-Object -First 1
+            if ($mine -and $mine.status -eq "ok" -and $mine.output -match "kestrel_offline_queue_ok") {
+                $drainedOk = $true
+                break
+            }
+        }
+        if (-not $drainedOk) { Fail "Offline queued job did not auto-execute cleanly after agent reconnect" }
+        Write-Host "PASS: Live RMM E2E verified (RBAC, Branding, Alerts, Cron, Offline Queue auto-drain, Software=$($sw.items.Count), Logs, Disk=$($dh.encryption_status), Export CSV)" -ForegroundColor Green
     } finally {
         if ($agent -and !$agent.HasExited) { Stop-Process -Id $agent.Id -Force }
         if ($srv -and !$srv.HasExited) { Stop-Process -Id $srv.Id -Force }
@@ -147,7 +222,7 @@ fn main() {
         Remove-Item -Recurse -Force $liveDir -ErrorAction SilentlyContinue
     }
 
-    Step 8 "Secret & Real-IP Hygiene Scan (git diff)"
+    Step 9 "Secret & Real-IP Hygiene Scan (git diff)"
     $prevEap2 = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $diffLines = @(git diff -- . ':!scripts/verify.ps1' ':!packaging/msix/AppxManifest.xml' 2>$null) + @(git diff --cached -- . ':!scripts/verify.ps1' ':!packaging/msix/AppxManifest.xml' 2>$null)
@@ -160,7 +235,7 @@ fn main() {
     }
     Write-Host "PASS: Secret & real-IP scan clean" -ForegroundColor Green
 
-    Write-Host "`nALL 8/8 PRE-SHIP CHECKS PASSED!" -ForegroundColor Green
+    Write-Host "`nALL 9/9 PRE-SHIP CHECKS PASSED!" -ForegroundColor Green
     exit 0
 } finally {
     Pop-Location

@@ -15,23 +15,30 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { buildAgentWsUrl, copyText } from '../lib/clipboard';
-import { AuthSessionView, WebhookConfig } from '../lib/types';
+import { AuthSessionView, BrandingConfig, UserRole, WebhookConfig } from '../lib/types';
+import { TeamAndBrandingSection } from './settings/TeamAndBrandingSection';
 
 interface SettingsPanelProps {
+  username?: string;
+  role?: UserRole;
   enrollToken: string | null;
   publicUrl?: string | null;
   totpEnabled: boolean;
   onTotpChange: (enabled: boolean) => void;
   onEnrollTokenRotated: (next: string) => void;
+  onBrandingUpdated?: (cfg: BrandingConfig) => void;
   onToast: (msg: string) => void;
 }
 
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
+  username = 'admin',
+  role = 'admin',
   enrollToken,
   publicUrl,
   totpEnabled,
   onTotpChange,
   onEnrollTokenRotated,
+  onBrandingUpdated,
   onToast,
 }) => {
   // Change Password
@@ -524,6 +531,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   ['session_started', 'Session Started'],
                   ['login_failed', 'Failed Login / 2FA'],
                   ['patch_completed', 'Patching Completed'],
+                  ['alert_triggered', 'Alert Triggered'],
+                  ['alert_resolved', 'Alert Resolved'],
+                  ['job_failed', 'Scheduled Job Failed'],
                 ] as const
               ).map(([key, label]) => (
                 <label
@@ -532,7 +542,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 >
                   <input
                     type="checkbox"
-                    checked={webhook.events[key]}
+                    checked={Boolean(webhook.events[key])}
                     onChange={(e) =>
                       setWebhook({
                         ...webhook,
@@ -566,6 +576,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </form>
         </div>
       </section>
+
+      {role === 'admin' && (
+        <TeamAndBrandingSection
+          currentUsername={username}
+          onBrandingUpdated={onBrandingUpdated}
+          onToast={onToast}
+        />
+      )}
     </div>
   );
 };

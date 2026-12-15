@@ -369,6 +369,12 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             &format!("mode={:?}", access_mode),
                         );
                         info!(device_id = %device_id, name = %clean_name, "agent connected");
+                        if access_mode == AccessMode::Permanent {
+                            crate::rmm_engine::spawn_drain_offline_jobs(
+                                Arc::clone(&state),
+                                device_id.clone(),
+                            );
+                        }
                         if access_mode == AccessMode::Permanent && !was_already_online {
                             notify_webhook(
                                 Arc::clone(&state.db),
@@ -530,15 +536,25 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
     writer.abort();
 }
 
+pub struct ClientWsAuth {
+    pub username: String,
+    pub role: kestrel_proto::UserRole,
+    pub allowed_groups: Vec<String>,
+    pub remote_ip: String,
+    pub revoked_rx: Option<watch::Receiver<bool>>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
 /// Handle authenticated WebSocket connection from a Web / Android Controller.
-pub async fn handle_client_ws(
-    socket: WebSocket,
-    state: Arc<AppState>,
-    username: String,
-    remote_ip: String,
-    mut revoked_rx: Option<watch::Receiver<bool>>,
-    expires_at: Option<DateTime<Utc>>,
-) {
+pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: ClientWsAuth) {
+    let ClientWsAuth {
+        username,
+        role,
+        allowed_groups,
+        remote_ip,
+        mut revoked_rx,
+        expires_at,
+    } = auth;
     let client_conn_id = NEXT_CLIENT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::channel::<OutgoingWs>(WS_QUEUE_CAPACITY);
@@ -671,6 +687,41 @@ pub async fn handle_client_ws(
                             }));
                             continue;
                         }
+
+                        // Enforce group-based RBAC access before allowing session handshake
+                        if role != kestrel_proto::UserRole::Admin && !allowed_groups.is_empty() {
+                            let meta = state.load_all_device_meta();
+                            let dev_group = meta
+                                .get(&target_device_id)
+                                .map(|m| m.group.as_str())
+                                .unwrap_or("");
+                            let group_ok = allowed_groups
+                                .iter()
+                                .any(|g| g.eq_ignore_ascii_case(dev_group.trim()));
+                            if !group_ok {
+                                let _ = tx.try_send(OutgoingWs::Signal(SignalMessage::SessionReject {
+                                    session_id,
+                                    reason: "forbidden: device outside user's allowed groups".into(),
+                                }));
+                                continue;
+                            }
+                        }
+
+                        // Viewer role is strictly clamped to view-only screen inspection
+                        let requested_caps = if role == kestrel_proto::UserRole::Viewer {
+                            kestrel_proto::Capabilities {
+                                view_screen: requested_caps.view_screen,
+                                input_control: false,
+                                clipboard: false,
+                                file_transfer: false,
+                                shell: false,
+                                audio: requested_caps.audio,
+                                privacy_curtain: false,
+                                annotation: false,
+                            }
+                        } else {
+                            requested_caps
+                        };
 
                         // Reject duplicate session_id BEFORE checking/consuming single-use pairing code!
                         if state.sessions.contains_key(&session_id) {

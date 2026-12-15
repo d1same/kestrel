@@ -2,12 +2,14 @@ import React, { useEffect, useState } from 'react';
 import { Download, ShieldCheck, Clock, Terminal, CheckCircle2, AlertTriangle, Copy, Check } from 'lucide-react';
 import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
+import { BrandingConfig } from '../lib/types';
 
 interface PublicHelpPortalProps {
   token: string;
+  branding?: BrandingConfig;
 }
 
-export const PublicHelpPortal: React.FC<PublicHelpPortalProps> = ({ token }) => {
+export const PublicHelpPortal: React.FC<PublicHelpPortalProps> = ({ token, branding }) => {
   const [info, setInfo] = useState<Awaited<ReturnType<typeof api.publicSupportInfo>> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
@@ -37,10 +39,18 @@ export const PublicHelpPortal: React.FC<PublicHelpPortalProps> = ({ token }) => 
       <div className="w-full max-w-md k-modal rounded-xl p-6">
         <div className="flex items-center justify-between mb-5 pb-4 border-b border-[var(--k-border)]">
           <div className="flex items-center gap-2.5">
-            <img src="/icon-192.png" alt="Kestrel" className="w-8 h-8 rounded-md" />
+            <img
+              src={branding?.logo_data_url || '/icon-192.png'}
+              alt={branding?.brand_name || 'Kestrel'}
+              className="w-8 h-8 rounded-md object-contain"
+            />
             <div>
-              <h1 className="text-[15px] font-semibold tracking-tight">Kestrel Quick Support</h1>
-              <p className="text-xs text-[var(--k-text-muted)]">End-to-end encrypted help session</p>
+              <h1 className="text-[15px] font-semibold tracking-tight">
+                {branding?.brand_name ? `${branding.brand_name} Support` : 'Kestrel Quick Support'}
+              </h1>
+              <p className="text-xs text-[var(--k-text-muted)]">
+                {branding?.tagline || 'End-to-end encrypted help session'}
+              </p>
             </div>
           </div>
           <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-400">

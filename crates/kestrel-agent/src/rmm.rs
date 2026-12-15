@@ -70,6 +70,54 @@ pub fn execute_rmm_op(op: RmmOp) -> (bool, String, Option<String>) {
                 Err(e) => (false, "{}".into(), Some(e.to_string())),
             }
         }
+        RmmOp::ListSoftware => {
+            let report = crate::rmm_extended::list_installed_software();
+            match serde_json::to_string(&report) {
+                Ok(json) => (true, json, None),
+                Err(e) => (false, "{}".into(), Some(e.to_string())),
+            }
+        }
+        RmmOp::SoftwareAction {
+            action,
+            package_id,
+            manager,
+        } => {
+            let res = crate::rmm_extended::run_software_action(
+                &action,
+                &package_id,
+                manager.as_deref(),
+            );
+            let ok = res.ok;
+            let err = if ok { None } else { Some(res.summary.clone()) };
+            match serde_json::to_string(&res) {
+                Ok(json) => (ok, json, err),
+                Err(e) => (false, "{}".into(), Some(e.to_string())),
+            }
+        }
+        RmmOp::EventLogs { max_entries, level } => {
+            let report = crate::rmm_extended::collect_event_logs(max_entries, &level);
+            match serde_json::to_string(&report) {
+                Ok(json) => (true, json, None),
+                Err(e) => (false, "{}".into(), Some(e.to_string())),
+            }
+        }
+        RmmOp::DiskHealth => {
+            let report = crate::rmm_extended::collect_disk_health();
+            match serde_json::to_string(&report) {
+                Ok(json) => (true, json, None),
+                Err(e) => (false, "{}".into(), Some(e.to_string())),
+            }
+        }
+        RmmOp::PowerAction { action } => {
+            let (ok, message) = crate::rmm_extended::execute_power_action(&action);
+            let json = serde_json::json!({
+                "ok": ok,
+                "action": action,
+                "message": message,
+            })
+            .to_string();
+            (ok, json, if ok { None } else { Some(message) })
+        }
     }
 }
 
@@ -109,7 +157,7 @@ fn truncate_output(bytes: &[u8]) -> String {
     }
 }
 
-fn run_command_bounded(mut cmd: Command, timeout: Duration) -> (bool, i32, String, String, bool) {
+pub(crate) fn run_command_bounded(mut cmd: Command, timeout: Duration) -> (bool, i32, String, String, bool) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

@@ -8,9 +8,12 @@ import {
   setTrusted2faToken,
 } from '../lib/api';
 
+import { BrandingConfig } from '../lib/types';
+
 interface AuthGateProps {
   initialized: boolean;
   publicUrl?: string | null;
+  branding?: BrandingConfig;
   onAuthenticated: (
     username: string,
     ephemeral: boolean,
@@ -22,6 +25,7 @@ interface AuthGateProps {
 export const AuthGate: React.FC<AuthGateProps> = ({
   initialized,
   publicUrl,
+  branding,
   onAuthenticated,
 }) => {
   const [username, setUsername] = useState('');
@@ -83,11 +87,19 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     >
       <div className="w-full max-w-[380px] k-modal rounded-xl p-6">
         <div className="flex items-center gap-3 mb-6">
-          <img src="/icon-192.png" alt="Kestrel" className="w-8 h-8 rounded-md shrink-0" />
+          <img
+            src={branding?.logo_data_url || '/icon-192.png'}
+            alt={branding?.brand_name || 'Kestrel'}
+            className="w-8 h-8 rounded-md shrink-0 object-contain"
+          />
           <div>
-            <h1 className="text-[15px] font-semibold tracking-tight leading-tight">Kestrel</h1>
+            <h1 className="text-[15px] font-semibold tracking-tight leading-tight">
+              {branding?.brand_name || 'Kestrel'}
+            </h1>
             <p className="text-xs text-[var(--k-text-muted)]">
-              {initialized ? 'Sign in to your fleet console' : 'Create administrator account'}
+              {initialized
+                ? branding?.tagline || 'Sign in to your fleet console'
+                : 'Create administrator account'}
             </p>
           </div>
         </div>

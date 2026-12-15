@@ -29,7 +29,7 @@
 - **True Bidirectional Clipboard (Text, Images & Files):** Copy and paste **text**, **screenshots/images**, and **files** (`Ctrl+C` ↔ `Ctrl+V` up to 100 MB) seamlessly between your local PC and remote machines using the native Desktop Console.
 - **Pre-Login 24/7 Boot Agents:** Runs as a native boot service on **Windows** (LocalSystem SCM + Login Screen / UAC / RDP takeover), **macOS** (pre-login `LoginWindow` + `Aqua` LaunchAgent with persistent local signing), and **Linux** (`systemd` + X11/Wayland).
 - **Privacy & Security Built In:** Argon2id vault auth, RFC 6238 **TOTP 2FA**, 90-day remembered sessions + trusted-device 2FA, **Always-Private Curtain Mode** (blanks physical remote monitors + blocks local input + locks on exit), and **Wake-on-LAN & Auto-Connect**.
-- **Built-In Fleet RMM & Patch Management:** Scan and install OS/app updates (`winget` / Windows Update / `softwareupdate` / Homebrew / `apt` / `dnf`), start/stop/restart OS services, run saved or one-off PowerShell/Bash scripts across device groups, 1-click **Update All Agents**, and **Discord / Slack / ntfy** webhook alerts.
+- **Built-In Fleet RMM & Automation:** Cross-platform patch management (`winget` / Windows Update / `softwareupdate` / Homebrew / `apt` / `dnf`), live OS services, saved script library, **Alerting & Auto-Remediation Rules**, **Cron Maintenance / Power / WoL Schedules**, **Offline Job Queue ("Run When Online")**, **Software Inventory & Fleet Search**, **30-Day Telemetry & Uptime History**, **Event Logs & Disk SMART / BitLocker / FileVault / LUKS Health**, **CSV/JSON Asset Export**, **Multi-User RBAC** (`Admin` / `Technician` / `Viewer`), and **White-Label Portal Branding**.
 - **Friends & Family Quick Support + 2-Way Chat:** Generate time-limited private `/help/<token>` invite links with a zero-install helper, 6-digit pairing code, live permission toggles, 2-way encrypted host chat, and a one-click red Panic Disconnect button.
 - **Desktop & Mobile Apps:** Lightweight native Desktop Console (Windows, macOS, Linux) and Android APK with foldable-phone continuity, resizable trackpad deck, and Cards/List fleet views.
 
@@ -117,7 +117,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-On Windows, run the full 8-step pre-ship verification suite:
+On Windows, run the full 9-step pre-ship verification suite:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\verify.ps1
