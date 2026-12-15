@@ -371,7 +371,7 @@ pub fn run_software_action(
 
     #[cfg(target_os = "linux")]
     {
-        let (mgr, mut cmd) = if std::path::Path::new("/usr/bin/apt-get").exists() {
+        let (mgr, cmd) = if std::path::Path::new("/usr/bin/apt-get").exists() {
             let mut c = Command::new("apt-get");
             c.env("DEBIAN_FRONTEND", "noninteractive");
             if act == "install" {
