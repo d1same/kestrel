@@ -66,17 +66,14 @@ impl HeldModifiers {
         self.lshift || self.rshift
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     fn ctrl(&self) -> bool {
         self.lctrl || self.rctrl
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     fn alt(&self) -> bool {
         self.lalt || self.ralt
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     fn meta(&self) -> bool {
         self.lmeta || self.rmeta
     }
