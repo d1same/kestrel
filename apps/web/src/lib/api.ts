@@ -123,6 +123,7 @@ export const api = {
       username: string;
       ephemeral: boolean;
       device_trust_token?: string | null;
+      role?: 'admin' | 'technician' | 'viewer';
       enroll_token: string;
       public_url?: string | null;
     }>('/api/auth/setup', {
@@ -140,9 +141,10 @@ export const api = {
     req<{
       token: string;
       username: string;
+      role?: 'admin' | 'technician' | 'viewer';
       ephemeral: boolean;
       device_trust_token?: string | null;
-      enroll_token: string;
+      enroll_token: string | null;
       public_url?: string | null;
     }>('/api/auth/login', {
       method: 'POST',

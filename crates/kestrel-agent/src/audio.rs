@@ -87,7 +87,7 @@ pub fn spawn_audio_streamer(
         cmd.args(["-hide_banner", "-loglevel", "error"]);
 
         #[cfg(target_os = "linux")]
-        cmd.args(["-f", "pulse", "-i", "default.monitor"]);
+        cmd.args(["-f", "pulse", "-i", "@DEFAULT_MONITOR@"]);
         #[cfg(target_os = "windows")]
         cmd.args(["-f", "dshow", "-i", "audio=virtual-audio-capturer"]);
         #[cfg(target_os = "macos")]

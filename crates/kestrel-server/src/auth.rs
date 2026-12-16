@@ -108,7 +108,8 @@ impl AuthManager {
         let is_auth_bucket = key.starts_with("login:")
             || key.starts_with("totp:")
             || key.starts_with("setup:")
-            || key.starts_with("recovery:");
+            || key.starts_with("recovery:")
+            || key.starts_with("pw_op:");
         let map = if is_auth_bucket {
             &self.auth_rate_limits
         } else {

@@ -4,6 +4,7 @@ use enigo::Coordinate;
 use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use kestrel_proto::{MouseBtn, SpecialActionKind};
 use std::sync::Arc;
+#[cfg(not(target_os = "macos"))]
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -323,6 +324,8 @@ fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
         }
         if enigo.is_none() && last_init_retry.elapsed() >= Duration::from_secs(5) {
             last_init_retry = Instant::now();
+            #[cfg(target_os = "linux")]
+            crate::capture::ensure_linux_display_env();
             enigo = try_create_enigo();
         }
         #[cfg(target_os = "windows")]
@@ -443,17 +446,82 @@ fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
                         prefer_unicode_char_injection(&code, &key, ctrl, alt, meta, map_dom_key(&code, &key).is_some())
                     {
                         if pressed {
+                            // Heal any stuck physical modifiers before Unicode text injection
+                            if !ctrl && held_mods.ctrl() {
+                                held_mods.lctrl = false;
+                                held_mods.rctrl = false;
+                                let _ = e.key(Key::LControl, Direction::Release);
+                                let _ = e.key(Key::RControl, Direction::Release);
+                            }
+                            if !alt && held_mods.alt() {
+                                held_mods.lalt = false;
+                                held_mods.ralt = false;
+                                let _ = e.key(Key::Alt, Direction::Release);
+                            }
+                            if !meta && held_mods.meta() {
+                                held_mods.lmeta = false;
+                                held_mods.rmeta = false;
+                                let _ = e.key(Key::Meta, Direction::Release);
+                            }
                             let mut buf = [0u8; 4];
                             let _ = e.text(ch.encode_utf8(&mut buf));
                         }
                     } else if let Some(mapped) = map_dom_key(&code, &key) {
+                        if pressed {
+                            // Heal stuck physical modifiers when browser reports them released
+                            if !ctrl && held_mods.ctrl() {
+                                held_mods.lctrl = false;
+                                held_mods.rctrl = false;
+                                let _ = e.key(Key::LControl, Direction::Release);
+                                let _ = e.key(Key::RControl, Direction::Release);
+                            }
+                            if !alt && held_mods.alt() {
+                                held_mods.lalt = false;
+                                held_mods.ralt = false;
+                                let _ = e.key(Key::Alt, Direction::Release);
+                            }
+                            if !shift && held_mods.shift() {
+                                held_mods.lshift = false;
+                                held_mods.rshift = false;
+                                let _ = e.key(Key::LShift, Direction::Release);
+                                let _ = e.key(Key::RShift, Direction::Release);
+                            }
+                            if !meta && held_mods.meta() {
+                                held_mods.lmeta = false;
+                                held_mods.rmeta = false;
+                                let _ = e.key(Key::Meta, Direction::Release);
+                            }
+                        }
+                        // Synthesize ALL 4 modifiers on Linux when browser/mobile reports them active
+                        // without a prior modifier keydown (fixes mobile Ctrl/Alt/Win shortcuts on Linux!)
+                        let synth_ctrl = pressed && ctrl && !held_mods.ctrl();
+                        let synth_alt = pressed && alt && !held_mods.alt();
                         let synth_shift = pressed && shift && !held_mods.shift();
+                        let synth_meta = pressed && meta && !held_mods.meta();
+                        if synth_ctrl {
+                            let _ = e.key(Key::LControl, Direction::Press);
+                        }
+                        if synth_alt {
+                            let _ = e.key(Key::Alt, Direction::Press);
+                        }
                         if synth_shift {
                             let _ = e.key(Key::LShift, Direction::Press);
                         }
+                        if synth_meta {
+                            let _ = e.key(Key::Meta, Direction::Press);
+                        }
                         let _ = e.key(mapped, dir);
+                        if synth_meta {
+                            let _ = e.key(Key::Meta, Direction::Release);
+                        }
                         if synth_shift {
                             let _ = e.key(Key::LShift, Direction::Release);
+                        }
+                        if synth_alt {
+                            let _ = e.key(Key::Alt, Direction::Release);
+                        }
+                        if synth_ctrl {
+                            let _ = e.key(Key::LControl, Direction::Release);
                         }
                     } else if pressed && key.chars().count() == 1 {
                         let _ = e.text(&key);
@@ -585,9 +653,14 @@ fn run_special_action(enigo: &mut Enigo, action: SpecialActionKind) {
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = std::process::Command::new("loginctl")
+                if let Ok(mut child) = std::process::Command::new("loginctl")
                     .args(["lock-session"])
-                    .spawn();
+                    .spawn()
+                {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
             }
         }
         SpecialActionKind::TaskManager => {
@@ -1947,36 +2020,70 @@ mod macos_input {
                 }
                 return;
             }
+            let prev_synth = (
+                self.held_mods.synth_ctrl,
+                self.held_mods.synth_alt,
+                self.held_mods.synth_shift,
+                self.held_mods.synth_meta,
+            );
             if self.held_mods.update_from_code(code, pressed) {
                 self.rebuild_modifier_flags();
                 if let Some(vk) = dom_code_to_macos_vk(code) {
                     self.post_vk(vk, pressed, true);
+                }
+                // If a Right-side modifier UP cleared a synthetic Left modifier, also release the Left VK
+                if !pressed {
+                    if code == "ControlRight" && prev_synth.0 {
+                        self.post_vk(0x3B, false, true);
+                    } else if code == "AltRight" && prev_synth.1 {
+                        self.post_vk(0x3A, false, true);
+                    } else if code == "ShiftRight" && prev_synth.2 {
+                        self.post_vk(0x38, false, true);
+                    } else if code == "MetaRight" && prev_synth.3 {
+                        self.post_vk(0x37, false, true);
+                    }
                 }
                 return;
             }
 
             if let Some(vk) = dom_code_to_macos_vk(code) {
                 if pressed {
-                    // Heal any lingering synthetic modifiers no longer reported active.
-                    if !ctrl && self.held_mods.synth_ctrl {
+                    // Heal ANY lingering synthetic OR stuck physical modifiers no longer reported active
+                    if !ctrl && (self.held_mods.synth_ctrl || self.held_mods.ctrl()) {
+                        let (l, r) = (self.held_mods.lctrl || self.held_mods.synth_ctrl, self.held_mods.rctrl);
                         self.held_mods.synth_ctrl = false;
+                        self.held_mods.lctrl = false;
+                        self.held_mods.rctrl = false;
                         self.rebuild_modifier_flags();
-                        self.post_vk(0x3B, false, true);
+                        if l { self.post_vk(0x3B, false, true); }
+                        if r { self.post_vk(0x3E, false, true); }
                     }
-                    if !alt && self.held_mods.synth_alt {
+                    if !alt && (self.held_mods.synth_alt || self.held_mods.alt()) {
+                        let (l, r) = (self.held_mods.lalt || self.held_mods.synth_alt, self.held_mods.ralt);
                         self.held_mods.synth_alt = false;
+                        self.held_mods.lalt = false;
+                        self.held_mods.ralt = false;
                         self.rebuild_modifier_flags();
-                        self.post_vk(0x3A, false, true);
+                        if l { self.post_vk(0x3A, false, true); }
+                        if r { self.post_vk(0x3D, false, true); }
                     }
-                    if !shift && self.held_mods.synth_shift {
+                    if !shift && (self.held_mods.synth_shift || self.held_mods.shift()) {
+                        let (l, r) = (self.held_mods.lshift || self.held_mods.synth_shift, self.held_mods.rshift);
                         self.held_mods.synth_shift = false;
+                        self.held_mods.lshift = false;
+                        self.held_mods.rshift = false;
                         self.rebuild_modifier_flags();
-                        self.post_vk(0x38, false, true);
+                        if l { self.post_vk(0x38, false, true); }
+                        if r { self.post_vk(0x3C, false, true); }
                     }
-                    if !meta && self.held_mods.synth_meta {
+                    if !meta && (self.held_mods.synth_meta || self.held_mods.meta()) {
+                        let (l, r) = (self.held_mods.lmeta || self.held_mods.synth_meta, self.held_mods.rmeta);
                         self.held_mods.synth_meta = false;
+                        self.held_mods.lmeta = false;
+                        self.held_mods.rmeta = false;
                         self.rebuild_modifier_flags();
-                        self.post_vk(0x37, false, true);
+                        if l { self.post_vk(0x37, false, true); }
+                        if r { self.post_vk(0x36, false, true); }
                     }
                     // Emit real FLAGS_CHANGED presses for missing active modifiers so LoginWindow
                     // and Secure Event Input see true hardware modifier state (uppercase/symbols/Cmd+V).
@@ -2114,9 +2221,14 @@ mod macos_input {
                     self.post_vk(0x37, false, true);
                 }
                 SpecialActionKind::LockScreen => {
-                    let _ = std::process::Command::new("pmset")
+                    if let Ok(mut child) = std::process::Command::new("pmset")
                         .args(["displaysleepnow"])
-                        .spawn();
+                        .spawn()
+                    {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                    }
                 }
                 SpecialActionKind::TaskManager | SpecialActionKind::CtrlAltDel => {
                     // Cmd+Option+Esc opens Force Quit on macOS

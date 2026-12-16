@@ -173,8 +173,9 @@ export class E2eeRemoteSession {
               }
             })
             .catch((e) => {
-              if (this.cipher === cipher) {
+              if (this.cipher === cipher && !this.terminalNotified) {
                 this.terminalNotified = true;
+                this.cleanup();
                 this.callbacks.onError(e instanceof Error ? e.message : 'E2EE decryption error');
               }
             });
@@ -263,8 +264,9 @@ export class E2eeRemoteSession {
                 }
               })
               .catch((e) => {
-                if (this.cipher === cipher) {
+                if (this.cipher === cipher && !this.terminalNotified) {
                   this.terminalNotified = true;
+                  this.cleanup();
                   this.callbacks.onError(e instanceof Error ? e.message : 'E2EE decryption error');
                 }
               });
@@ -283,20 +285,27 @@ export class E2eeRemoteSession {
             break;
           }
           case 'error': {
-            this.terminalNotified = true;
-            this.callbacks.onError(msg.message || 'Server error');
+            if (!this.terminalNotified) {
+              this.terminalNotified = true;
+              this.cleanup();
+              this.callbacks.onError(msg.message || 'Server error');
+            }
             break;
           }
         }
       } catch (e) {
-        this.terminalNotified = true;
-        this.callbacks.onError(e instanceof Error ? e.message : 'E2EE decryption error');
+        if (!this.terminalNotified) {
+          this.terminalNotified = true;
+          this.cleanup();
+          this.callbacks.onError(e instanceof Error ? e.message : 'E2EE decryption error');
+        }
       }
     };
 
     ws.onerror = () => {
       if (!this.closed && !this.terminalNotified) {
         this.terminalNotified = true;
+        this.cleanup();
         this.callbacks.onError('WebSocket transport error');
       }
     };

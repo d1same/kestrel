@@ -94,10 +94,7 @@ pub fn macos_pasteboard_change_count() -> Option<i64> {
     extern "C" {
         fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
         fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
-        #[link_name = "objc_msgSend"]
-        fn msg_send_ptr(obj: *mut c_void, sel: *mut c_void) -> *mut c_void;
-        #[link_name = "objc_msgSend"]
-        fn msg_send_isize(obj: *mut c_void, sel: *mut c_void) -> isize;
+        fn objc_msgSend(obj: *mut c_void, sel: *mut c_void) -> *mut c_void;
     }
     unsafe {
         let cls = objc_getClass(c"NSPasteboard".as_ptr());
@@ -106,11 +103,11 @@ pub fn macos_pasteboard_change_count() -> Option<i64> {
         }
         let sel_gp = sel_registerName(c"generalPasteboard".as_ptr());
         let sel_cc = sel_registerName(c"changeCount".as_ptr());
-        let pb = msg_send_ptr(cls, sel_gp);
+        let pb = objc_msgSend(cls, sel_gp);
         if pb.is_null() {
             return None;
         }
-        Some(msg_send_isize(pb, sel_cc) as i64)
+        Some(objc_msgSend(pb, sel_cc) as isize as i64)
     }
 }
 
@@ -167,13 +164,49 @@ pub fn is_safe_batch_id(batch_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+fn is_windows_reserved_filename(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim().to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn sanitize_clip_filename(raw: &str) -> Option<String> {
     let base = Path::new(raw).file_name()?.to_string_lossy().trim().to_string();
     if base.is_empty()
         || base == "."
         || base == ".."
         || base.len() > 180
-        || base.bytes().any(|b| b < 0x20 || matches!(b, b'/' | b'\\' | b'\0'))
+        || is_windows_reserved_filename(&base)
+        || base.bytes().any(|b| {
+            b < 0x20
+                || matches!(
+                    b,
+                    b'/' | b'\\' | b'\0' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'
+                )
+        })
     {
         return None;
     }

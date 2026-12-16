@@ -462,13 +462,26 @@ pub async fn api_control_device_service(
                     action, req.name, device_name, reply.ok
                 ),
             );
-            let parsed: serde_json::Value = serde_json::from_str(&reply.payload_json)
+            let mut parsed: serde_json::Value = serde_json::from_str(&reply.payload_json)
                 .unwrap_or_else(|_| {
                     serde_json::json!({
                         "ok": reply.ok,
-                        "message": reply.error.unwrap_or_default()
+                        "message": reply.error.clone().unwrap_or_default()
                     })
                 });
+            if !reply.ok {
+                if let Some(obj) = parsed.as_object_mut() {
+                    if !obj.contains_key("error") {
+                        let msg = obj
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .or_else(|| reply.error.clone())
+                            .unwrap_or_else(|| "Service action failed".into());
+                        obj.insert("error".into(), serde_json::Value::String(msg));
+                    }
+                }
+            }
             let status = if reply.ok {
                 StatusCode::OK
             } else {
@@ -505,7 +518,7 @@ pub async fn api_create_script(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if let Err(resp) = require_operator(&auth) {
+    if let Err(resp) = require_admin(&auth) {
         return resp;
     }
     let name = req.name.trim();
@@ -558,7 +571,7 @@ pub async fn api_update_script(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if let Err(resp) = require_operator(&auth) {
+    if let Err(resp) = require_admin(&auth) {
         return resp;
     }
     let name = req.name.trim();
@@ -566,6 +579,13 @@ pub async fn api_update_script(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Script name and body are required" })),
+        )
+            .into_response();
+    }
+    if req.body.len() > 64 * 1024 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Script body exceeds 64 KB limit" })),
         )
             .into_response();
     }
@@ -601,7 +621,7 @@ pub async fn api_delete_script(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if let Err(resp) = require_operator(&auth) {
+    if let Err(resp) = require_admin(&auth) {
         return resp;
     }
     let deleted = state.db.delete_saved_script(&id).unwrap_or(false);
@@ -896,8 +916,11 @@ pub async fn api_get_webhooks(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if resolve_auth_req(&state, &headers, addr, None).is_none() {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
     }
     Json(load_webhook_config(&state.db)).into_response()
 }

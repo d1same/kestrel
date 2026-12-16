@@ -116,9 +116,13 @@ class MainActivity : AppCompatActivity() {
         val pScheme = pinnedUri.scheme?.lowercase() ?: return false
         val tHost = targetUri.host?.lowercase() ?: return false
         val pHost = pinnedUri.host?.lowercase() ?: return false
-        // Allow automatic HTTP -> HTTPS upgrade on same host
+        // Allow automatic HTTP -> HTTPS upgrade on same host & persist upgraded HTTPS URL
         if (pScheme == "http" && tScheme == "https" && tHost == pHost) {
             allowedOrigin = targetOrigin
+            getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                .edit()
+                .putString(keyServerUrl, targetOrigin)
+                .apply()
             return true
         }
         // Allow HTTPS SSO / Pangolin portal redirects on sibling subdomains of same parent domain
@@ -249,6 +253,16 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+            setDownloadListener { url, _, _, _, _ ->
+                val pinned = allowedOrigin ?: return@setDownloadListener
+                if (extractOrigin(url) == pinned && (url.startsWith("https://") || url.startsWith("http://"))) {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    } catch (_: Exception) {
+                        // ignore if no browser/handler available
+                    }
+                }
+            }
             addJavascriptInterface(NativeBridge(), "KestrelAndroid")
         }
 
@@ -363,9 +377,16 @@ class MainActivity : AppCompatActivity() {
     private fun loadLauncher() {
         // Keep launcherActive false until onPageFinished("https://kestrel.local/") commits so an
         // outgoing page cannot race resetServer() -> connect() during async teardown.
+        // Pass "https://kestrel.local/" as historyUrl so WebView reports the real URL instead of "about:blank"!
         launcherActive = false
         webView.clearHistory()
-        webView.loadDataWithBaseURL("https://kestrel.local/", LAUNCHER_HTML, "text/html", "utf-8", null)
+        webView.loadDataWithBaseURL(
+            "https://kestrel.local/",
+            LAUNCHER_HTML,
+            "text/html",
+            "utf-8",
+            "https://kestrel.local/"
+        )
     }
 
     private inner class NativeBridge {
@@ -404,13 +425,17 @@ class MainActivity : AppCompatActivity() {
                 // Validate the live WebView page origin against the exact pinned Kestrel server
                 // so sibling SSO subdomains cannot invoke installUpdate() or overwrite apk_sha256.
                 if (extractOrigin(webView.url) != pinned) return@runOnUiThread
-                if (!sha.isNullOrBlank()) {
-                    getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-                        .edit()
-                        .putString(keyApkSha, sha)
-                        .apply()
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    if (!sha.isNullOrBlank()) {
+                        getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                            .edit()
+                            .putString(keyApkSha, sha)
+                            .apply()
+                    }
+                } catch (_: Exception) {
+                    // ignore if no browser activity can handle the APK download
                 }
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             }
         }
 
@@ -485,7 +510,7 @@ class MainActivity : AppCompatActivity() {
     <p>Enter your Kestrel server address to connect.</p>
     <form id="f">
       <label for="u">Server URL</label>
-      <input id="u" type="url" placeholder="https://remote.example.com" required />
+      <input id="u" type="text" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://remote.example.com" required />
       <button type="submit">Connect</button>
     </form>
   </div>

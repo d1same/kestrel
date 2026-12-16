@@ -641,11 +641,6 @@ mod win32_tray {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if WM_TASKBAR_CREATED != 0 && msg == WM_TASKBAR_CREATED {
-            // Explorer just started (user signed in after boot) or restarted — re-add tray icon!
-            ensure_tray_icon_added(hwnd);
-            return 0;
-        }
         match msg {
             WM_COMMAND => {
                 let id = (wparam & 0xFFFF) as isize;

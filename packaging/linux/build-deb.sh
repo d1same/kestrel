@@ -20,7 +20,7 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: ${ARCH}
-Depends: libc6, libxcb1, libx11-6, libxrandr2, libxtst6
+Depends: libc6, libxcb1, libxcb-randr0, libxcb-shm0, libxcb-xfixes0, libx11-6, libxrandr2, libxtst6, libxdo3
 Recommends: libpipewire-0.3-0, x11-xserver-utils
 Maintainer: Kestrel Open Source <https://github.com/d1same/kestrel>
 Description: Ultra-lightweight zero-port E2EE Kestrel remote host agent
@@ -42,7 +42,6 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-PrivateTmp=yes
 EnvironmentFile=-/etc/kestrel/agent.env
 ExecStart=/usr/bin/kestrel-agent
 Restart=always

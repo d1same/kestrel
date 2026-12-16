@@ -310,7 +310,8 @@ pub fn run_software_action(
 
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("winget");
+        let winget_bin = crate::rmm::resolve_winget_exe();
+        let mut cmd = Command::new(&winget_bin);
         if act == "install" {
             cmd.args([
                 "install",
@@ -543,7 +544,7 @@ $events = Get-WinEvent -FilterHashtable @{{ LogName=@('System','Application'); L
         cmd.args([
             "show",
             "--last",
-            "2h",
+            "15m",
             "--style",
             "compact",
             "--predicate",
@@ -554,8 +555,36 @@ $events = Get-WinEvent -FilterHashtable @{{ LogName=@('System','Application'); L
             },
         ]);
         let (ok, _, stdout, stderr, _) = run_command_bounded(cmd, Duration::from_secs(20));
-        let mut entries = parse_journalctl_lines(&stdout, level_norm);
-        entries.truncate(limit);
+        // Compact format: `YYYY-MM-DD HH:MM:SS.mmm Ty Proc[PID:TID] message`
+        let mut entries = Vec::new();
+        for line in stdout.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("Timestamp") || trimmed.starts_with("Filtering") {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.splitn(5, char::is_whitespace).collect();
+            if parts.len() >= 5 {
+                let ts = format!("{} {}", parts[0], parts[1]);
+                let lvl = match parts[2] {
+                    "F" => "critical",
+                    "E" => "error",
+                    "W" => "warning",
+                    _ => level_norm,
+                };
+                let src = parts[3].split('[').next().unwrap_or(parts[3]).to_string();
+                let msg: String = parts[4].trim().chars().take(400).collect();
+                entries.push(SystemEventEntry {
+                    timestamp: ts,
+                    level: lvl.to_string(),
+                    source: src,
+                    event_id: None,
+                    message: msg,
+                });
+                if entries.len() >= limit {
+                    break;
+                }
+            }
+        }
         EventLogsReport {
             collected_at,
             log_source: "macOS Unified Log".into(),
@@ -848,14 +877,24 @@ pub fn execute_power_action(action: &str) -> (bool, String) {
             #[cfg(target_os = "macos")]
             {
                 match Command::new("/usr/bin/pmset").arg("sleepnow").spawn() {
-                    Ok(_) => (true, "Sleep command sent to macOS".into()),
+                    Ok(mut child) => {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                        (true, "Sleep command sent to macOS".into())
+                    }
                     Err(e) => (false, format!("Sleep failed: {}", e)),
                 }
             }
             #[cfg(target_os = "linux")]
             {
                 match Command::new("systemctl").arg("suspend").spawn() {
-                    Ok(_) => (true, "Suspend command sent via systemctl".into()),
+                    Ok(mut child) => {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                        (true, "Suspend command sent via systemctl".into())
+                    }
                     Err(e) => (false, format!("Suspend failed: {}", e)),
                 }
             }

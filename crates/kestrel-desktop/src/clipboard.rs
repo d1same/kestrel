@@ -400,10 +400,7 @@ fn macos_pasteboard_change_count() -> Option<i64> {
     extern "C" {
         fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
         fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
-        #[link_name = "objc_msgSend"]
-        fn msg_send_ptr(obj: *mut c_void, sel: *mut c_void) -> *mut c_void;
-        #[link_name = "objc_msgSend"]
-        fn msg_send_isize(obj: *mut c_void, sel: *mut c_void) -> isize;
+        fn objc_msgSend(obj: *mut c_void, sel: *mut c_void) -> *mut c_void;
     }
     unsafe {
         let cls = objc_getClass(c"NSPasteboard".as_ptr());
@@ -412,11 +409,11 @@ fn macos_pasteboard_change_count() -> Option<i64> {
         }
         let sel_gp = sel_registerName(c"generalPasteboard".as_ptr());
         let sel_cc = sel_registerName(c"changeCount".as_ptr());
-        let pb = msg_send_ptr(cls, sel_gp);
+        let pb = objc_msgSend(cls, sel_gp);
         if pb.is_null() {
             return None;
         }
-        Some(msg_send_isize(pb, sel_cc) as i64)
+        Some(objc_msgSend(pb, sel_cc) as isize as i64)
     }
 }
 
@@ -853,6 +850,10 @@ impl DesktopClipboard {
 
     pub fn is_watching(&self) -> bool {
         self.watching.load(Ordering::Relaxed)
+    }
+
+    pub fn is_window_watching(&self, win_key: u64) -> bool {
+        self.tracker.lock().unwrap().watching_windows.contains(&win_key)
     }
 
     pub fn write_text(&self, text: String) {

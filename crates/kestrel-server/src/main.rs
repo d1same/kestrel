@@ -346,12 +346,8 @@ fn resolve_auth_with_peer(
                     if !trimmed.is_empty()
                         && state.db.get_user_hash(trimmed).ok().flatten().is_some()
                     {
-                        let (role, allowed_groups) = state
-                            .db
-                            .get_user_access(trimmed)
-                            .ok()
-                            .flatten()
-                            .unwrap_or((UserRole::Admin, Vec::new()));
+                        let (role, allowed_groups) =
+                            state.db.get_user_access(trimmed).ok().flatten()?;
                         return Some(ResolvedAuth {
                             username: trimmed.to_string(),
                             role,
@@ -368,12 +364,7 @@ fn resolve_auth_with_peer(
     }
     let tok = extract_bearer(headers).or_else(|| query_token.map(|s| s.to_string()))?;
     let sess = state.auth.validate_token(&tok)?;
-    let (role, allowed_groups) = state
-        .db
-        .get_user_access(&sess.username)
-        .ok()
-        .flatten()
-        .unwrap_or((UserRole::Admin, Vec::new()));
+    let (role, allowed_groups) = state.db.get_user_access(&sess.username).ok().flatten()?;
     Some(ResolvedAuth {
         username: sess.username,
         role,
@@ -797,12 +788,9 @@ async fn api_auth_login(
     let _ = state
         .db
         .append_audit(&sess.username, "login_success", None, Some(&ip), mode_label);
-    let (role, allowed_groups) = state
-        .db
-        .get_user_access(&sess.username)
-        .ok()
-        .flatten()
-        .unwrap_or((UserRole::Admin, Vec::new()));
+    let Some((role, allowed_groups)) = state.db.get_user_access(&sess.username).ok().flatten() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     let login_enroll = if role == UserRole::Admin {
         Some(state.current_enroll_token())
     } else {
@@ -1251,10 +1239,25 @@ async fn api_update_device_meta(
         .filter(|t| !t.is_empty())
         .take(8)
         .collect();
+    let clean_group: String = req.group.trim().chars().take(48).collect();
+    if auth.role != UserRole::Admin && !auth.allowed_groups.is_empty() {
+        let allowed = !clean_group.is_empty()
+            && auth
+                .allowed_groups
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(&clean_group));
+        if !allowed {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Cannot assign device outside your allowed groups" })),
+            )
+                .into_response();
+        }
+    }
     let payload = DeviceMetaReq {
         notes: req.notes.chars().take(500).collect(),
         tags: clean_tags,
-        group: req.group.trim().chars().take(48).collect(),
+        group: clean_group,
         pinned: req.pinned,
         auto_curtain: req.auto_curtain,
         auto_block_input: req.auto_block_input,
@@ -1451,7 +1454,11 @@ async fn api_create_support_link(
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if let Err(resp) = rmm_extended_api::require_operator(&auth) {
+    if req.allow_permanent {
+        if let Err(resp) = rmm_extended_api::require_admin(&auth) {
+            return resp;
+        }
+    } else if let Err(resp) = rmm_extended_api::require_operator(&auth) {
         return resp;
     }
     let user = auth.username;
@@ -1495,10 +1502,16 @@ async fn api_list_support_links(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if resolve_auth_req(&state, &headers, addr, None).is_none() {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(resp) = rmm_extended_api::require_operator(&auth) {
+        return resp;
     }
-    let links = state.db.list_support_links().unwrap_or_default();
+    let mut links = state.db.list_support_links().unwrap_or_default();
+    if auth.role != UserRole::Admin {
+        links.retain(|l| !l.allow_permanent);
+    }
     Json(links).into_response()
 }
 
@@ -1508,8 +1521,18 @@ async fn api_delete_support_link(
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
-    if resolve_auth_req(&state, &headers, addr, None).is_none() {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(resp) = rmm_extended_api::require_operator(&auth) {
+        return resp;
+    }
+    if auth.role != UserRole::Admin {
+        if let Ok(Some(link)) = state.db.get_support_link(&token) {
+            if link.allow_permanent {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        }
     }
     let deleted = state.db.delete_support_link(&token).unwrap_or(false);
     Json(serde_json::json!({ "ok": true, "deleted": deleted })).into_response()
@@ -1913,8 +1936,11 @@ async fn api_create_download_ticket(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if resolve_auth_no_proxy(&state, &headers, addr, None).is_none() {
+    let Some(auth) = resolve_auth_no_proxy(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(resp) = rmm_extended_api::require_admin(&auth) {
+        return resp;
     }
     let now = Utc::now();
     state.download_tickets.retain(|_, exp| *exp > now);
@@ -2018,7 +2044,9 @@ async fn api_download_helper(
 
     let is_ticket_authed = consume_download_ticket(&state, q.ticket.as_deref());
     let is_admin_authed = is_ticket_authed
-        || resolve_auth_no_proxy(&state, &headers, addr, q.token.as_deref()).is_some();
+        || resolve_auth_no_proxy(&state, &headers, addr, q.token.as_deref())
+            .map(|a| a.role == UserRole::Admin)
+            .unwrap_or(false);
 
     if allowed_bins.contains(&filename.as_str()) {
         let actual_name = match filename.as_str() {
@@ -2198,14 +2226,16 @@ async fn api_download_helper(
         "#!/usr/bin/env bash\nset -euo pipefail\nexport KESTREL_SERVER='{}'\nexport KESTREL_TOKEN='{}'\necho \"Launching Kestrel Quick Support (E2EE)...\"\nif command -v kestrel-quicksupport >/dev/null 2>&1; then\n  exec kestrel-quicksupport --server \"$KESTREL_SERVER\" --token \"$KESTREL_TOKEN\"\nelif command -v kestrel-agent >/dev/null 2>&1; then\n  exec kestrel-agent --server \"$KESTREL_SERVER\" --token \"$KESTREL_TOKEN\" --quick-support\nelse\n  echo 'Place kestrel-quicksupport binary in PATH or download from {}/api/downloads.'\n  exit 1\nfi\n",
         ws_url, token, base_url
     );
+    let disp_header = if filename == "kestrel-quick-macos.command" {
+        "attachment; filename=\"kestrel-quick-help.command\""
+    } else {
+        "attachment; filename=\"kestrel-quick-help.sh\""
+    };
     (
         StatusCode::OK,
         [
             ("content-type", "text/x-shellscript; charset=utf-8"),
-            (
-                "content-disposition",
-                "attachment; filename=\"kestrel-quick-help.sh\"",
-            ),
+            ("content-disposition", disp_header),
         ],
         sh_script,
     )
@@ -2280,8 +2310,11 @@ async fn api_audit_logs(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if resolve_auth_req(&state, &headers, addr, None).is_none() {
+    let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(resp) = rmm_extended_api::require_admin(&auth) {
+        return resp;
     }
     let logs = state.db.list_audit_logs(200).unwrap_or_default();
     Json(logs).into_response()
@@ -2313,14 +2346,10 @@ async fn ws_client_upgrade(
         match state.ws_tickets.remove(ticket) {
             Some((_, entry)) if entry.expires_at > Utc::now() => {
                 if let Some(ref tok) = entry.session_token {
-                    state.auth.validate_token(tok).map(|sess| {
-                        let (role, allowed_groups) = state
-                            .db
-                            .get_user_access(&sess.username)
-                            .ok()
-                            .flatten()
-                            .unwrap_or((UserRole::Admin, Vec::new()));
-                        ResolvedAuth {
+                    state.auth.validate_token(tok).and_then(|sess| {
+                        let (role, allowed_groups) =
+                            state.db.get_user_access(&sess.username).ok().flatten()?;
+                        Some(ResolvedAuth {
                             username: sess.username,
                             role,
                             allowed_groups,
@@ -2328,24 +2357,23 @@ async fn ws_client_upgrade(
                             token: Some(tok.clone()),
                             revoked_rx: Some(sess.revoked_tx.subscribe()),
                             expires_at: Some(sess.expires_at),
-                        }
+                        })
                     })
                 } else {
-                    let (role, allowed_groups) = state
+                    state
                         .db
                         .get_user_access(&entry.username)
                         .ok()
                         .flatten()
-                        .unwrap_or((UserRole::Admin, Vec::new()));
-                    Some(ResolvedAuth {
-                        username: entry.username,
-                        role,
-                        allowed_groups,
-                        ephemeral: false,
-                        token: None,
-                        revoked_rx: None,
-                        expires_at: None,
-                    })
+                        .map(|(role, allowed_groups)| ResolvedAuth {
+                            username: entry.username,
+                            role,
+                            allowed_groups,
+                            ephemeral: false,
+                            token: None,
+                            revoked_rx: None,
+                            expires_at: None,
+                        })
                 }
             }
             _ => None,
@@ -2760,8 +2788,12 @@ fn render_macos_install_script(
             "sudo sh -c 'umask 077; printf '\\''{{\"server\":\"%s\",\"token\":\"%s\",\"name\":\"\"}}\\n'\\'' \"$1\" \"$2\" > \"$3/agent-config.json\" && chown root:wheel \"$3/agent-config.json\" && chmod 600 \"$3/agent-config.json\"' _ '{}' '{}' \"$SYS_DATA\"\n",
             "# Pre-create the host identity as root so LoginWindow (root) and the user session share ONE device\n",
             "sudo \"$BIN\" --init-identity --identity \"$SYS_DATA/agent-identity.json\"\n",
-            "sudo chown root:wheel \"$SYS_DATA/agent-identity.json\" \"$SYS_DATA/agent-config.json\"\n",
+            "# Ensure $SYS_DATA stays 0755 (traversable by Aqua user LaunchAgent) while secret files stay 0600 + user ACL\n",
+            "sudo chown root:wheel \"$SYS_DATA\" \"$SYS_DATA/agent-identity.json\" \"$SYS_DATA/agent-config.json\"\n",
+            "sudo chmod 755 \"$SYS_DATA\"\n",
             "sudo chmod 600 \"$SYS_DATA/agent-identity.json\" \"$SYS_DATA/agent-config.json\"\n",
+            "# Record pre-signing SHA-256 so the self-updater knows this exact build is installed even after local codesign mutates the Mach-O binary\n",
+            "sudo sh -c 'shasum -a 256 \"$1\" | awk '\\''{{print $1}}'\\'' > \"$2/agent-applied.sha256\" && chown root:wheel \"$2/agent-applied.sha256\" && chmod 644 \"$2/agent-applied.sha256\"' _ \"$BIN\" \"$SYS_DATA\"\n",
             "# Grant ONLY the installing user read access (macOS ACL) so the logged-in Aqua agent can load identity & config\n",
             "sudo chmod -N \"$SYS_DATA/agent-identity.json\" \"$SYS_DATA/agent-config.json\" 2>/dev/null || true\n",
             "sudo chmod +a \"user:$CUR_USER allow read,readattr,readextattr,readsecurity\" \"$SYS_DATA/agent-identity.json\" \"$SYS_DATA/agent-config.json\"\n",

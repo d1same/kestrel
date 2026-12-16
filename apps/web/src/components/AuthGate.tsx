@@ -18,7 +18,8 @@ interface AuthGateProps {
     username: string,
     ephemeral: boolean,
     enrollToken?: string | null,
-    publicUrl?: string | null
+    publicUrl?: string | null,
+    role?: 'admin' | 'technician' | 'viewer'
   ) => void;
 }
 
@@ -50,7 +51,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             username,
             password,
             ephemeral,
-            totpRequired ? totpCode : undefined,
+            totpRequired ? totpCode.replace(/\s+/g, '') : undefined,
             rememberComputer && trust2fa,
             savedTrustToken
           )
@@ -61,7 +62,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       } else if (!rememberComputer || !trust2fa) {
         setTrusted2faToken(null);
       }
-      onAuthenticated(res.username, res.ephemeral, res.enroll_token, res.public_url ?? publicUrl);
+      onAuthenticated(
+        res.username,
+        res.ephemeral,
+        res.enroll_token,
+        res.public_url ?? publicUrl,
+        initialized ? res.role : 'admin'
+      );
     } catch (err) {
       if (err instanceof ApiError && err.totpRequired) {
         if (savedTrustToken && !totpRequired) {
@@ -184,10 +191,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 inputMode="numeric"
                 autoComplete="one-time-code"
                 value={totpCode}
-                onChange={(e) => setTotpCode(e.target.value)}
+                onChange={(e) => setTotpCode(e.target.value.replace(/[^\d\s]/g, ''))}
                 placeholder="000 000"
                 autoFocus
-                maxLength={6}
+                maxLength={10}
                 className="w-full px-3 py-2 rounded-md k-input font-mono text-sm tracking-widest text-center"
               />
             </div>

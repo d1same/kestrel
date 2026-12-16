@@ -432,7 +432,11 @@ impl FileManager {
                 });
             }
             #[cfg(unix)]
-            if finished.final_path.to_string_lossy().contains("clipboard")
+            if finished
+                .final_path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("clipboard")
                 && unsafe { libc::geteuid() } == 0
             {
                 use std::os::unix::fs::PermissionsExt;

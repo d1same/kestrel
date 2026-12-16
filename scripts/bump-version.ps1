@@ -56,6 +56,7 @@ try {
     Replace-InFile "packaging\linux\build-deb.sh" 'KESTREL_VERSION:-\d+\.\d+\.\d+' "KESTREL_VERSION:-$Version"
     Replace-InFile "packaging\macos\build-dmg.sh" 'KESTREL_VERSION:-\d+\.\d+\.\d+' "KESTREL_VERSION:-$Version"
     Replace-InFile "packaging\msix\AppxManifest.xml" '(?<=\s)Version="\d+\.\d+\.\d+\.0"' "Version=`"$Version.0`""
+    Replace-InFile "deploy\umbrel\d1same-kestrel\umbrel-app.yml" '(?m)^version:\s*"\d+\.\d+\.\d+"$' "version: `"$Version`""
 
     Replace-InFile ".github\workflows\ci.yml" 'kestrel-agent_\d+\.\d+\.\d+_amd64\.deb' "kestrel-agent_${Version}_amd64.deb"
     Replace-InFile ".github\workflows\release-apps.yml" 'kestrel-agent_\d+\.\d+\.\d+_amd64\.deb' "kestrel-agent_${Version}_amd64.deb"

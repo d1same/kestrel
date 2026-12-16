@@ -17,8 +17,8 @@ services:
       - KESTREL_DATA_DIR=/data
       - KESTREL_WEB_DIR=/app/web
       - KESTREL_BIN_DIR=/bins
-      # Set this to your public HTTPS domain (e.g. https://remote.example.com) or LAN/VPN URL
-      - KESTREL_PUBLIC_URL=${KESTREL_PUBLIC_URL:-http://192.0.2.10:8443}
+      # Optional: set your public HTTPS domain (e.g. https://remote.example.com), or leave blank to auto-detect
+      - KESTREL_PUBLIC_URL=${KESTREL_PUBLIC_URL:-}
       # Optional: set a fixed enrollment token, or leave blank to auto-generate in SQLite
       - KESTREL_ENROLL_TOKEN=${KESTREL_ENROLL_TOKEN:-}
       # Optional: trust reverse-proxy SSO header (only honored from KESTREL_TRUSTED_PROXIES)

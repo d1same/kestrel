@@ -593,6 +593,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   >(new Map());
   const initiatedDownloadsRef = useRef<Set<string>>(new Set());
   const tileDeltaInFlightRef = useRef<number>(0);
+  const lastKeyframeReqRef = useRef<number>(0);
   const speechRecRef = useRef<{ stop: () => void } | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
 
@@ -1105,6 +1106,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         window.clearTimeout(feedbackTimerRef.current);
         feedbackTimerRef.current = null;
       }
+      if (canvasTouchRef.current.longPressTimer !== null) {
+        window.clearTimeout(canvasTouchRef.current.longPressTimer);
+        canvasTouchRef.current.longPressTimer = null;
+      }
       try {
         speechRecRef.current?.stop();
       } catch {
@@ -1180,13 +1185,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       : baseCaps;
 
     let cancelled = false;
+    let reconnectScheduledForSession = false;
     const isPermanentDisconnect = (reason: string) =>
       /rejected|denied|invalid pairing|pairing code|unauthorized|401|forbidden|403|revoked|fingerprint|signature|user_disconnect|component_unmount|switch_to_desktop/i.test(
         reason
       );
 
     const scheduleReconnect = (rawReason: string) => {
-      if (cancelled || manualExitRef.current) return;
+      if (cancelled || manualExitRef.current || reconnectScheduledForSession) return;
+      reconnectScheduledForSession = true;
       clearReconnectTimers();
       if (isPermanentDisconnect(rawReason)) {
         setStatus('error');
@@ -1395,6 +1402,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     const container = termContainerRef.current;
 
     const ensureTerm = async () => {
+      // If the side drawer was closed and reopened, the previous xterm DOM tree was unmounted:
+      // dispose the detached instance and mount cleanly into the new container.
+      if (
+        termRef.current &&
+        termContainerRef.current &&
+        (!termRef.current.element || !termContainerRef.current.contains(termRef.current.element))
+      ) {
+        try {
+          termRef.current.dispose();
+        } catch {
+          // ignore
+        }
+        termRef.current = null;
+        fitRef.current = null;
+      }
       if (!termRef.current) {
         const [{ Terminal: XTermCtor }, { FitAddon: FitAddonCtor }] = await Promise.all([
           import('@xterm/xterm'),
@@ -1485,8 +1507,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     ) {
       return;
     }
-    // Bound queued tile deltas so an untrusted peer cannot accumulate unbounded paintChain promises
+    // Bound queued tile deltas so an untrusted peer cannot accumulate unbounded paintChain promises;
+    // when dropping a delta, request a throttled full keyframe so stale tiles heal immediately!
     if (tileDeltaInFlightRef.current >= 3) {
+      const now = performance.now();
+      if (now - lastKeyframeReqRef.current >= 400) {
+        lastKeyframeReqRef.current = now;
+        sessionRef.current?.requestKeyframe();
+      }
       return;
     }
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -1597,6 +1625,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   }
                 }
               }
+            }
+          } else if (frameEpochRef.current === deltaEpoch && okItems.length !== rects.length) {
+            const now = performance.now();
+            if (now - lastKeyframeReqRef.current >= 400) {
+              lastKeyframeReqRef.current = now;
+              sessionRef.current?.requestKeyframe();
             }
           }
         } finally {
@@ -1771,8 +1805,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 const namesSnapshot = [...batch.completedNames];
                 const totalSnap = batch.totalBytes;
                 clipDownloadsRef.current.delete(batchId);
+                // Register StageResult listener BEFORE posting commit IPC so fast replies never race!
+                const stageResPromise = waitForNativeStageResult(batchId, 8000);
                 commitNativeClipboardFiles(batchId, namesSnapshot);
-                void waitForNativeStageResult(batchId, 8000).then((res) => {
+                void stageResPromise.then((res) => {
                   if (res.ok) {
                     flashFeedback(
                       namesSnapshot.length === 1
@@ -2036,9 +2072,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const applyStreamSettings = (
     nextMon: number,
     nextQual: QualityKey,
-    nextAudio: boolean = audioEnabled,
-    nextMatchLocal: boolean = matchLocalRes,
-    nextPixelMode: 'fit' | 'fill' | 'pan' | 'scroll' = pixelMode
+    nextAudio: boolean = streamPrefsRef.current.audioEnabled,
+    nextMatchLocal: boolean = streamPrefsRef.current.matchLocalRes,
+    nextPixelMode: 'fit' | 'fill' | 'pan' | 'scroll' = streamPrefsRef.current.pixelMode
   ) => {
     setMonitorIdx(nextMon);
     setQuality(nextQual);
@@ -2846,6 +2882,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       await api.updateDeviceMeta(device.device_id, {
         notes: device.notes || '',
         tags: device.tags || [],
+        group: device.group || '',
         pinned: Boolean(device.pinned),
         auto_curtain: curtain,
         auto_block_input: blockRemoteInput,

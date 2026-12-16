@@ -89,76 +89,88 @@ fn spawn_reaped(program: &'static str, args: &'static [&'static str]) {
 
 /// When a Linux agent starts at boot before desktop login (`systemd --user` with linger or system
 /// service), `DISPLAY`/`WAYLAND_DISPLAY`/`XAUTHORITY` may not be populated yet. Probe standard
-/// X11/Wayland sockets & Xauthority cookies once safely via `Once` (avoiding concurrent multi-thread
-/// `std::env::set_var` UB).
+/// X11/Wayland sockets & Xauthority cookies serialized by a Mutex and only latch done once a live
+/// display socket is discovered (so post-boot GUI logins automatically come online!).
 #[cfg(target_os = "linux")]
-fn ensure_linux_display_env() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        let my_uid = unsafe { libc::geteuid() };
-        // Security: when running as a root headless systemd service (UID 0), NEVER adopt an
-        // unprivileged local user's /run/user/<uid> directory or /tmp/.X11-unix socket into the
-        // root daemon's global environment (which would expose root GUI/clipboard/RMM/shell
-        // children to unprivileged user IPC sockets).
-        if my_uid == 0 {
-            return;
-        }
+pub(crate) fn ensure_linux_display_env() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static READY: AtomicBool = AtomicBool::new(false);
+    static PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if READY.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = PROBE_LOCK.lock().unwrap();
+    if READY.load(Ordering::Relaxed) {
+        return;
+    }
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let my_uid = unsafe { libc::geteuid() };
+    // Security: when running as a root headless systemd service (UID 0), NEVER adopt an
+    // unprivileged local user's /run/user/<uid> directory or /tmp/.X11-unix socket into the
+    // root daemon's global environment (which would expose root GUI/clipboard/RMM/shell
+    // children to unprivileged user IPC sockets).
+    if my_uid == 0 {
+        READY.store(true, Ordering::Release);
+        return;
+    }
 
-        // 1. Discover own-UID Wayland socket in XDG_RUNTIME_DIR
-        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-                let sock = std::path::Path::new(&runtime_dir).join("wayland-0");
-                if let Ok(m) = std::fs::symlink_metadata(&sock) {
-                    if !m.file_type().is_symlink() && m.file_type().is_socket() && m.uid() == my_uid {
-                        std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+    // 1. Discover own-UID Wayland socket in XDG_RUNTIME_DIR
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            let sock = std::path::Path::new(&runtime_dir).join("wayland-0");
+            if let Ok(m) = std::fs::symlink_metadata(&sock) {
+                if !m.file_type().is_symlink() && m.file_type().is_socket() && m.uid() == my_uid {
+                    std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+                }
+            }
+        }
+    }
+
+    // 2. Discover active X11 display socket owned by this user or root (:0..:4)
+    if std::env::var_os("DISPLAY").is_none() {
+        for idx in 0..=4 {
+            let sock = format!("/tmp/.X11-unix/X{}", idx);
+            if let Ok(m) = std::fs::symlink_metadata(&sock) {
+                if !m.file_type().is_symlink()
+                    && m.file_type().is_socket()
+                    && (m.uid() == my_uid || m.uid() == 0)
+                {
+                    std::env::set_var("DISPLAY", format!(":{}", idx));
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Discover own-UID XAUTHORITY cookie without following symlinks
+    if std::env::var_os("XAUTHORITY").is_none() {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(std::path::PathBuf::from(home).join(".Xauthority"));
+        }
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            let rd = std::path::PathBuf::from(runtime_dir);
+            candidates.push(rd.join("gdm").join("Xauthority"));
+            if let Ok(rd_entries) = std::fs::read_dir(&rd) {
+                for e in rd_entries.flatten() {
+                    if e.file_name().to_string_lossy().starts_with(".mutter-Xwaylandauth") {
+                        candidates.push(e.path());
                     }
                 }
             }
         }
-
-        // 2. Discover active X11 display socket owned by this user or root (:0..:4)
-        if std::env::var_os("DISPLAY").is_none() {
-            for idx in 0..=4 {
-                let sock = format!("/tmp/.X11-unix/X{}", idx);
-                if let Ok(m) = std::fs::symlink_metadata(&sock) {
-                    if !m.file_type().is_symlink()
-                        && m.file_type().is_socket()
-                        && (m.uid() == my_uid || m.uid() == 0)
-                    {
-                        std::env::set_var("DISPLAY", format!(":{}", idx));
-                        break;
-                    }
-                }
-            }
+        if let Some(found) = candidates.into_iter().find(|p| {
+            std::fs::symlink_metadata(p)
+                .map(|m| !m.file_type().is_symlink() && m.is_file() && m.uid() == my_uid)
+                .unwrap_or(false)
+        }) {
+            std::env::set_var("XAUTHORITY", found);
         }
+    }
 
-        // 3. Discover own-UID XAUTHORITY cookie without following symlinks
-        if std::env::var_os("XAUTHORITY").is_none() {
-            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-            if let Ok(home) = std::env::var("HOME") {
-                candidates.push(std::path::PathBuf::from(home).join(".Xauthority"));
-            }
-            if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-                let rd = std::path::PathBuf::from(runtime_dir);
-                candidates.push(rd.join("gdm").join("Xauthority"));
-                if let Ok(rd_entries) = std::fs::read_dir(&rd) {
-                    for e in rd_entries.flatten() {
-                        if e.file_name().to_string_lossy().starts_with(".mutter-Xwaylandauth") {
-                            candidates.push(e.path());
-                        }
-                    }
-                }
-            }
-            if let Some(found) = candidates.into_iter().find(|p| {
-                std::fs::symlink_metadata(p)
-                    .map(|m| !m.file_type().is_symlink() && m.is_file() && m.uid() == my_uid)
-                    .unwrap_or(false)
-            }) {
-                std::env::set_var("XAUTHORITY", found);
-            }
-        }
-    });
+    if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        READY.store(true, Ordering::Release);
+    }
 }
 
 /// Wake the host display on Windows (reclaim active/disconnected RDP to Console + DPMS wake),
@@ -758,7 +770,22 @@ fn capture_monitor_internal(
             if let Ok(img) = m.capture_image() {
                 let ox = (m.x().unwrap_or(0) - vx).max(0) as i64;
                 let oy = (m.y().unwrap_or(0) - vy).max(0) as i64;
-                image::imageops::overlay(&mut combined, &img, ox, oy);
+                let mw = m.width().unwrap_or(img.width()).max(1);
+                let mh = m.height().unwrap_or(img.height()).max(1);
+                // On macOS Retina displays, `capture_image()` returns 2x physical pixels while
+                // `Monitor::x/y/width/height` are logical points — scale to logical bounds so
+                // displays never clip or overlap adjacent monitors.
+                if img.width() != mw || img.height() != mh {
+                    let fitted = image::imageops::resize(
+                        &img,
+                        mw,
+                        mh,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    image::imageops::overlay(&mut combined, &fitted, ox, oy);
+                } else {
+                    image::imageops::overlay(&mut combined, &img, ox, oy);
+                }
             }
         }
         Ok(combined)

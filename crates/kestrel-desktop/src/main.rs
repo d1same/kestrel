@@ -649,8 +649,17 @@ fn start_minimize_window(
     }
 }
 
+fn emit_fullscreen_state(wv: &WebView, is_fs: bool) {
+    let script = format!(
+        "window.__KESTREL_FULLSCREEN__={0};window.dispatchEvent(new CustomEvent('kestrel-fullscreen-change',{{detail:{{fullscreen:{0}}}}}));",
+        if is_fs { "true" } else { "false" }
+    );
+    let _ = wv.evaluate_script(&script);
+}
+
 fn handle_poll_exit_fullscreen(
     win: &Window,
+    wv: &WebView,
     win_id: WindowId,
     state: &mut WindowUiState,
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
@@ -669,6 +678,7 @@ fn handle_poll_exit_fullscreen(
         }
         // OS refused to exit fullscreen — abort safely rather than bouncing
         state.reset_minimize_flow();
+        emit_fullscreen_state(wv, win.fullscreen().is_some());
         return;
     }
 
@@ -686,6 +696,7 @@ fn handle_poll_exit_fullscreen(
 
 fn handle_confirm_minimized(
     win: &Window,
+    wv: &WebView,
     win_id: WindowId,
     state: &mut WindowUiState,
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
@@ -720,9 +731,15 @@ fn handle_confirm_minimized(
             Duration::from_millis(220),
             UserEvent::ConfirmMinimized(win_id),
         );
-    } else if issued_at.elapsed() >= Duration::from_millis(600) {
-        // Never bounce back into fullscreen if the OS did not confirm minimize
+    } else if issued_at.elapsed() < Duration::from_millis(600) {
+        // Wait out the remaining confirmation window instead of getting stuck in WaitingForMinimized!
+        let remaining = Duration::from_millis(620).saturating_sub(issued_at.elapsed());
+        schedule_delayed_event(proxy, remaining, UserEvent::ConfirmMinimized(win_id));
+    } else {
+        // Never bounce back into fullscreen if the OS did not confirm minimize (e.g. Wayland);
+        // reset cleanly and sync UI fullscreen state so Minimize works again immediately.
         state.reset_minimize_flow();
+        emit_fullscreen_state(wv, win.fullscreen().is_some());
     }
 }
 
@@ -943,6 +960,9 @@ fn dispatch_native_clipboard(wv: &WebView, payload_json: &str) {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Capture current executable path BEFORE any Linux atomic self-update rename turns
+    // `/proc/self/exe` into `... (deleted)`!
+    let startup_exe = std::env::current_exe().ok();
     updater::cleanup_old_binary();
     let cli = Cli::parse();
     let initial_url = if cli.reset {
@@ -1288,16 +1308,28 @@ fn main() -> anyhow::Result<()> {
             }
             Event::UserEvent(UserEvent::PollExitFullscreen(tid)) => {
                 if tid == main_window_id {
-                    handle_poll_exit_fullscreen(&window, main_window_id, &mut main_ui_state, &loop_proxy);
-                } else if let Some((_, swin, sstate)) = secondary_windows.get_mut(&tid) {
-                    handle_poll_exit_fullscreen(swin, tid, sstate, &loop_proxy);
+                    handle_poll_exit_fullscreen(
+                        &window,
+                        &webview,
+                        main_window_id,
+                        &mut main_ui_state,
+                        &loop_proxy,
+                    );
+                } else if let Some((swv, swin, sstate)) = secondary_windows.get_mut(&tid) {
+                    handle_poll_exit_fullscreen(swin, swv, tid, sstate, &loop_proxy);
                 }
             }
             Event::UserEvent(UserEvent::ConfirmMinimized(tid)) => {
                 if tid == main_window_id {
-                    handle_confirm_minimized(&window, main_window_id, &mut main_ui_state, &loop_proxy);
-                } else if let Some((_, swin, sstate)) = secondary_windows.get_mut(&tid) {
-                    handle_confirm_minimized(swin, tid, sstate, &loop_proxy);
+                    handle_confirm_minimized(
+                        &window,
+                        &webview,
+                        main_window_id,
+                        &mut main_ui_state,
+                        &loop_proxy,
+                    );
+                } else if let Some((swv, swin, sstate)) = secondary_windows.get_mut(&tid) {
+                    handle_confirm_minimized(swin, swv, tid, sstate, &loop_proxy);
                 }
             }
             Event::UserEvent(UserEvent::ShowLauncher) => {
@@ -1495,10 +1527,23 @@ fn main() -> anyhow::Result<()> {
                         dispatch_native_clipboard(&webview, &payload_json);
                     }
                     None => {
-                        // Background poll event: route to the active Kestrel window so popout
-                        // sessions receive local copies without duplicating uploads across windows.
-                        if active_window_id != main_window_id {
+                        // Background poll event: route to the active Kestrel window ONLY if it
+                        // actually registered `clipboard_watch:on` (popout monitor windows start
+                        // with clipboardSync=false!), else fall back to main window or any watcher.
+                        if active_window_id != main_window_id
+                            && desktop_clipboard.is_window_watching(window_id_key(active_window_id))
+                        {
                             if let Some((swv, _, _)) = secondary_windows.get(&active_window_id) {
+                                dispatch_native_clipboard(swv, &payload_json);
+                                return;
+                            }
+                        }
+                        if desktop_clipboard.is_window_watching(window_id_key(main_window_id)) {
+                            dispatch_native_clipboard(&webview, &payload_json);
+                            return;
+                        }
+                        for (sid, (swv, _, _)) in &secondary_windows {
+                            if desktop_clipboard.is_window_watching(window_id_key(*sid)) {
                                 dispatch_native_clipboard(swv, &payload_json);
                                 return;
                             }
@@ -1508,7 +1553,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             Event::UserEvent(UserEvent::RestartApp) => {
-                if let Ok(exe) = std::env::current_exe() {
+                if let Some(exe) = startup_exe.clone().or_else(|| std::env::current_exe().ok()) {
                     #[cfg(target_os = "macos")]
                     {
                         let launched_bundle = exe

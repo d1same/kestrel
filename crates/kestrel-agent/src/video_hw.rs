@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -233,6 +234,51 @@ pub struct EncodedH264Unit {
     pub is_keyframe: bool,
 }
 
+/// Bounded non-blocking ring queue between ffmpeg stdout reader and `push_rgb_frame()`.
+/// Dropping the oldest unit instead of blocking `stdout.read` eliminates bidirectional pipe deadlocks!
+struct H264UnitQueue {
+    buf: Mutex<(VecDeque<EncodedH264Unit>, bool)>,
+    cv: Condvar,
+}
+
+impl H264UnitQueue {
+    fn new() -> Self {
+        Self {
+            buf: Mutex::new((VecDeque::with_capacity(8), false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, unit: EncodedH264Unit) {
+        let mut g = self.buf.lock().unwrap();
+        if g.0.len() >= 8 {
+            g.0.pop_front();
+        }
+        g.0.push_back(unit);
+        self.cv.notify_one();
+    }
+
+    fn close(&self) {
+        let mut g = self.buf.lock().unwrap();
+        g.1 = true;
+        self.cv.notify_all();
+    }
+
+    fn drain_now(&self, out: &mut Vec<EncodedH264Unit>) {
+        let mut g = self.buf.lock().unwrap();
+        out.extend(g.0.drain(..));
+    }
+
+    fn drain_wait(&self, timeout: std::time::Duration, out: &mut Vec<EncodedH264Unit>) {
+        let mut g = self.buf.lock().unwrap();
+        if g.0.is_empty() && !g.1 {
+            let (ng, _) = self.cv.wait_timeout(g, timeout).unwrap();
+            g = ng;
+        }
+        out.extend(g.0.drain(..));
+    }
+}
+
 /// Zero-latency Annex-B H.264 hardware/software streaming encoder backed by an `ffmpeg` subprocess.
 /// Pipes raw RGB24 frames in and extracts individual Annex-B Access Units for browser WebCodecs `VideoDecoder`.
 pub struct H264StreamEncoder {
@@ -241,7 +287,7 @@ pub struct H264StreamEncoder {
     pub kind: HwEncoderKind,
     child: Child,
     stdin: ChildStdin,
-    au_rx: mpsc::Receiver<EncodedH264Unit>,
+    queue: Arc<H264UnitQueue>,
 }
 
 impl H264StreamEncoder {
@@ -362,7 +408,8 @@ impl H264StreamEncoder {
         let stdin = child.stdin.take().context("ffmpeg stdin")?;
         let mut stdout = child.stdout.take().context("ffmpeg stdout")?;
 
-        let (au_tx, au_rx) = mpsc::sync_channel::<EncodedH264Unit>(8);
+        let queue = Arc::new(H264UnitQueue::new());
+        let q_reader = Arc::clone(&queue);
         std::thread::spawn(move || {
             let mut buf = [0u8; 65536];
             let mut acc: Vec<u8> = Vec::with_capacity(128 * 1024);
@@ -378,50 +425,58 @@ impl H264StreamEncoder {
                             acc.clear();
                         }
                         acc.extend_from_slice(&buf[..n]);
+                        let mut batch_unit: Vec<u8> = Vec::new();
+                        let mut batch_key = false;
+                        let flush_batch = |unit: &mut Vec<u8>, is_key: &mut bool| {
+                            if !unit.is_empty() {
+                                q_reader.push(EncodedH264Unit {
+                                    bytes: std::mem::take(unit),
+                                    is_keyframe: *is_key,
+                                });
+                                *is_key = false;
+                            }
+                        };
                         for nal in drain_annex_b_nals(&mut acc) {
                             let nal_type = annex_b_nal_type(&nal);
                             match nal_type {
                                 7 => {
+                                    flush_batch(&mut batch_unit, &mut batch_key);
                                     last_sps = nal;
                                 }
                                 8 => {
                                     last_pps = nal;
                                 }
+                                9 => {
+                                    // Access Unit Delimiter marks frame boundary
+                                    flush_batch(&mut batch_unit, &mut batch_key);
+                                }
                                 5 => {
-                                    // IDR keyframe: ALWAYS prepend cached SPS + PPS for instant WebCodecs recovery
-                                    let mut unit =
-                                        Vec::with_capacity(last_sps.len() + last_pps.len() + nal.len());
-                                    unit.extend_from_slice(&last_sps);
-                                    unit.extend_from_slice(&last_pps);
-                                    unit.extend_from_slice(&nal);
-                                    if au_tx
-                                        .send(EncodedH264Unit {
-                                            bytes: unit,
-                                            is_keyframe: true,
-                                        })
-                                        .is_err()
-                                    {
-                                        return;
+                                    if !batch_unit.is_empty() && !batch_key {
+                                        flush_batch(&mut batch_unit, &mut batch_key);
                                     }
+                                    if batch_unit.is_empty() {
+                                        // IDR keyframe: ALWAYS prepend cached SPS + PPS for instant WebCodecs recovery
+                                        batch_unit.extend_from_slice(&last_sps);
+                                        batch_unit.extend_from_slice(&last_pps);
+                                    }
+                                    batch_unit.extend_from_slice(&nal);
+                                    batch_key = true;
                                 }
                                 1 => {
-                                    // Delta P-frame
-                                    if au_tx
-                                        .send(EncodedH264Unit {
-                                            bytes: nal,
-                                            is_keyframe: false,
-                                        })
-                                        .is_err()
-                                    {
-                                        return;
+                                    if !batch_unit.is_empty() && batch_key {
+                                        flush_batch(&mut batch_unit, &mut batch_key);
                                     }
+                                    // Group consecutive delta slices emitted in the same read into one Access Unit
+                                    batch_unit.extend_from_slice(&nal);
                                 }
                                 _ => {}
                             }
                         }
+                        flush_batch(&mut batch_unit, &mut batch_key);
                     }
                 }
             }
+            q_reader.close();
         });
 
         Ok(Self {
@@ -430,7 +485,7 @@ impl H264StreamEncoder {
             kind,
             child,
             stdin,
-            au_rx,
+            queue,
         })
     }
 
@@ -442,18 +497,17 @@ impl H264StreamEncoder {
         if rgb_bytes.len() != expected {
             anyhow::bail!("unexpected rgb buffer size {} != {}", rgb_bytes.len(), expected);
         }
+        let mut out = Vec::new();
+        // Drain any already-ready units BEFORE writing stdin
+        self.queue.drain_now(&mut out);
+
         self.stdin.write_all(rgb_bytes)?;
         self.stdin.flush()?;
 
-        let mut out = Vec::new();
         // Briefly wait up to 6ms for the zero-latency encoder to emit the frame we just pushed,
         // avoiding a 1-frame pipeline stall and preventing redundant JPEG fallback encodes.
-        if let Ok(unit) = self.au_rx.recv_timeout(std::time::Duration::from_millis(6)) {
-            out.push(unit);
-            while let Ok(more) = self.au_rx.try_recv() {
-                out.push(more);
-            }
-        }
+        self.queue
+            .drain_wait(std::time::Duration::from_millis(6), &mut out);
         Ok(out)
     }
 }

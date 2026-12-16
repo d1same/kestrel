@@ -620,7 +620,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
               </span>
             )}
           </div>
-          {subTab === 'patches' && (
+          {subTab === 'patches' && canOperate && (
             <button
               onClick={handleScanAllOnline}
               disabled={onlinePermanent.length === 0 || Object.values(scanningIds).some(Boolean)}
@@ -934,7 +934,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                             )
                           ) : null}
 
-                          {cache?.reboot_required && dev.online && (
+                          {canOperate && cache?.reboot_required && dev.online && (
                             <button
                               onClick={() => onRebootDevice(dev)}
                               className="px-2.5 py-1 rounded-md bg-amber-500/12 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 text-xs font-medium inline-flex items-center gap-1"
@@ -943,16 +943,18 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                             </button>
                           )}
 
-                          <button
-                            onClick={() => handleScanDevice(dev)}
-                            disabled={!dev.online || isScanning}
-                            className="px-2.5 py-1 rounded-md k-btn-secondary disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1"
-                          >
-                            <RefreshCw className={`w-3 h-3 ${isScanning ? 'animate-spin' : ''}`} />
-                            Scan
-                          </button>
+                          {canOperate && (
+                            <button
+                              onClick={() => handleScanDevice(dev)}
+                              disabled={!dev.online || isScanning}
+                              className="px-2.5 py-1 rounded-md k-btn-secondary disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${isScanning ? 'animate-spin' : ''}`} />
+                              Scan
+                            </button>
+                          )}
 
-                          {!hasKnownZeroUpdates && (
+                          {canOperate && !hasKnownZeroUpdates && (
                             <button
                               onClick={() => handleInstallPatches(dev, [], true)}
                               disabled={!dev.online || isInstalling}
@@ -1253,6 +1255,10 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                           >
                             <Shield className="w-3 h-3" /> Protected
                           </span>
+                        ) : !canOperate ? (
+                          <span className="text-[11px] text-[var(--k-text-subtle)] px-2 py-1">
+                            Read-only
+                          </span>
                         ) : !isRunning ? (
                           <button
                             onClick={() => handleServiceAction(svc, 'start')}
@@ -1299,34 +1305,38 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                 Library ({scripts.length})
               </h2>
               <div className="flex items-center gap-1.5">
-                <button
-                  onClick={() => {
-                    setEditingScript(null);
-                    setQuickRunMode(true);
-                  }}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium inline-flex items-center gap-1 transition ${
-                    quickRunMode
-                      ? 'k-btn-primary'
-                      : 'k-btn-secondary'
-                  }`}
-                >
-                  <Zap className="w-3 h-3" /> Quick Run
-                </button>
-                <button
-                  onClick={() => {
-                    setQuickRunMode(false);
-                    setEditingScript({
-                      name: '',
-                      description: '',
-                      shell: 'powershell',
-                      os_target: 'windows',
-                      body: '',
-                    });
-                  }}
-                  className="px-2.5 py-1 rounded-md k-btn-secondary text-[11px] font-medium inline-flex items-center gap-1"
-                >
-                  <Plus className="w-3 h-3" /> New
-                </button>
+                {canOperate && (
+                  <>
+                    <button
+                      onClick={() => {
+                        setEditingScript(null);
+                        setQuickRunMode(true);
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium inline-flex items-center gap-1 transition ${
+                        quickRunMode
+                          ? 'k-btn-primary'
+                          : 'k-btn-secondary'
+                      }`}
+                    >
+                      <Zap className="w-3 h-3" /> Quick Run
+                    </button>
+                    <button
+                      onClick={() => {
+                        setQuickRunMode(false);
+                        setEditingScript({
+                          name: '',
+                          description: '',
+                          shell: 'powershell',
+                          os_target: 'windows',
+                          body: '',
+                        });
+                      }}
+                      className="px-2.5 py-1 rounded-md k-btn-secondary text-[11px] font-medium inline-flex items-center gap-1"
+                    >
+                      <Plus className="w-3 h-3" /> New
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
@@ -1521,21 +1531,23 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                       {activeScript.description}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => setEditingScript({ ...activeScript })}
-                      className="px-2.5 py-1 rounded-md k-btn-secondary text-[11px] font-medium"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      onClick={() => handleDeleteScript(activeScript)}
-                      className="p-1.5 rounded-md text-[var(--k-text-subtle)] hover:text-red-400 hover:bg-red-500/10"
-                      title="Delete script"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                  {canOperate && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        onClick={() => setEditingScript({ ...activeScript })}
+                        className="px-2.5 py-1 rounded-md k-btn-secondary text-[11px] font-medium"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        onClick={() => handleDeleteScript(activeScript)}
+                        className="p-1.5 rounded-md text-[var(--k-text-subtle)] hover:text-red-400 hover:bg-red-500/10"
+                        title="Delete script"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <pre className="p-3 rounded-md bg-[var(--k-bg)] border border-[var(--k-border)] font-mono text-[11px] max-h-48 overflow-auto whitespace-pre-wrap text-[var(--k-text-muted)]">
@@ -1568,7 +1580,7 @@ export const RmmPanel: React.FC<RmmPanelProps> = ({
                   </select>
                   <button
                     onClick={() => void handleRunScript()}
-                    disabled={scriptRunning || onlinePermanent.length === 0}
+                    disabled={!canOperate || scriptRunning || onlinePermanent.length === 0}
                     className="px-4 py-1.5 rounded-md k-btn-primary disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5"
                   >
                     {scriptRunning ? (

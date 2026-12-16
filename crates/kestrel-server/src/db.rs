@@ -556,6 +556,11 @@ impl Database {
             "DELETE FROM telemetry_history WHERE device_id = ?1",
             params![device_id],
         );
+        let now = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "UPDATE alert_events SET state = 'resolved', resolved_at = ?1 WHERE device_id = ?2 AND state = 'firing'",
+            params![now, device_id],
+        );
         Ok(changed > 0)
     }
 

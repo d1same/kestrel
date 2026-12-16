@@ -359,6 +359,44 @@ pub fn parse_apt_upgradable(raw: &str) -> Vec<PendingPatch> {
     out
 }
 
+/// Resolve `winget.exe` even when running under Windows LocalSystem (`NT AUTHORITY\SYSTEM`),
+/// where `%LOCALAPPDATA%\Microsoft\WindowsApps` is absent from Machine `PATH`.
+#[cfg(target_os = "windows")]
+pub(crate) fn resolve_winget_exe() -> String {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("winget.exe");
+            if cand.is_file() {
+                return cand.to_string_lossy().to_string();
+            }
+        }
+    }
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let winapps = std::path::PathBuf::from(pf).join("WindowsApps");
+    if let Ok(rd) = std::fs::read_dir(&winapps) {
+        let mut candidates: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| {
+                        n.starts_with("Microsoft.DesktopAppInstaller_")
+                            && n.ends_with("__8wekyb3d8bbwe")
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|p| p.join("winget.exe"))
+            .filter(|p| p.is_file())
+            .collect();
+        candidates.sort();
+        if let Some(latest) = candidates.pop() {
+            return latest.to_string_lossy().to_string();
+        }
+    }
+    "winget".to_string()
+}
+
 pub fn scan_updates() -> PatchScanReport {
     let checked_at = Utc::now().to_rfc3339();
 
@@ -368,7 +406,8 @@ pub fn scan_updates() -> PatchScanReport {
         let mut notes = Vec::new();
 
         // 1. Check winget app upgrades
-        let mut wg_cmd = Command::new("winget");
+        let winget_bin = resolve_winget_exe();
+        let mut wg_cmd = Command::new(&winget_bin);
         wg_cmd.args([
             "upgrade",
             "--accept-source-agreements",
@@ -629,8 +668,9 @@ pub fn install_updates(packages: &[String], include_os: bool) -> PatchInstallRes
         let mut installed_count = 0usize;
         let mut all_ok = true;
 
+        let winget_bin = resolve_winget_exe();
         if valid_pkgs.is_empty() {
-            let mut cmd = Command::new("winget");
+            let mut cmd = Command::new(&winget_bin);
             cmd.args([
                 "upgrade",
                 "--all",
@@ -655,7 +695,7 @@ pub fn install_updates(packages: &[String], include_os: bool) -> PatchInstallRes
                 if pkg.starts_with("KB") {
                     continue;
                 }
-                let mut cmd = Command::new("winget");
+                let mut cmd = Command::new(&winget_bin);
                 cmd.args([
                     "upgrade",
                     "--id",
@@ -943,14 +983,14 @@ pub fn control_service(name: &str, action: &str) -> (bool, String) {
 
     #[cfg(target_os = "windows")]
     {
-        let verb = match action {
-            "start" => "Start-Service",
-            "stop" => "Stop-Service",
-            "restart" => "Restart-Service",
+        let safe_lit = trimmed.replace('\'', "''");
+        // PowerShell's `Start-Service` does NOT accept `-Force` (throws ParameterBindingException).
+        let ps = match action {
+            "start" => format!("Start-Service -Name '{}' -ErrorAction Stop", safe_lit),
+            "stop" => format!("Stop-Service -Name '{}' -Force -ErrorAction Stop", safe_lit),
+            "restart" => format!("Restart-Service -Name '{}' -Force -ErrorAction Stop", safe_lit),
             _ => unreachable!(),
         };
-        let safe_lit = trimmed.replace('\'', "''");
-        let ps = format!("{} -Name '{}' -Force -ErrorAction Stop", verb, safe_lit);
         let mut cmd = Command::new("powershell");
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
         let (ok, _, _, err, _) = run_command_bounded(cmd, Duration::from_secs(30));

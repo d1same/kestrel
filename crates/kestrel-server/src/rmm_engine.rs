@@ -49,41 +49,40 @@ fn parse_cron_field(field: &str, min: u32, max: u32, is_dow: bool) -> Result<Vec
             }
             None => (part, 1),
         };
+        let range_max = if is_dow { 7 } else { max };
         let (start, end) = if range_part == "*" {
             (min, max)
         } else if let Some((a, b)) = range_part.split_once('-') {
-            let mut s: u32 = a
+            let s: u32 = a
                 .parse()
                 .map_err(|_| format!("Invalid cron start '{}'", a))?;
-            let mut e: u32 = b
+            let e: u32 = b
                 .parse()
                 .map_err(|_| format!("Invalid cron end '{}'", b))?;
-            if is_dow && s == 7 {
-                s = 0;
-            }
-            if is_dow && e == 7 {
-                e = 0;
-            }
-            if s < min || e > max || s > e {
-                return Err(format!("Cron range {}-{} out of bounds {}..={}", s, e, min, max));
+            if s < min || e > range_max || s > e {
+                return Err(format!(
+                    "Cron range {}-{} out of bounds {}..={}",
+                    s, e, min, range_max
+                ));
             }
             (s, e)
         } else {
-            let mut v: u32 = range_part
+            let v: u32 = range_part
                 .parse()
                 .map_err(|_| format!("Invalid cron value '{}'", range_part))?;
-            if is_dow && v == 7 {
-                v = 0;
-            }
-            if v < min || v > max {
-                return Err(format!("Cron value {} out of bounds {}..={}", v, min, max));
+            if v < min || v > range_max {
+                return Err(format!(
+                    "Cron value {} out of bounds {}..={}",
+                    v, min, range_max
+                ));
             }
             (v, v)
         };
         let mut cur = start;
         while cur <= end {
-            if !vals.contains(&cur) {
-                vals.push(cur);
+            let norm = if is_dow && cur == 7 { 0 } else { cur };
+            if !vals.contains(&norm) {
+                vals.push(norm);
             }
             cur = cur.saturating_add(step);
             if step == 0 {
@@ -508,35 +507,40 @@ pub fn spawn_drain_offline_jobs(state: Arc<AppState>, device_id: String) {
     tokio::spawn(async move {
         // Brief pause so AgentHello finishes settling and initial telemetry arrives
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let queued = match state.db.claim_queued_jobs_for_device(&device_id) {
-            Ok(list) if !list.is_empty() => list,
-            _ => return,
-        };
-        info!(
-            device_id = %device_id,
-            count = queued.len(),
-            "Draining offline RMM job queue for reconnected host"
-        );
-        let mut iter = queued.into_iter();
-        while let Some(run) = iter.next() {
+        loop {
             if !state.agents.contains_key(&device_id) {
-                // Re-queue this AND all remaining claimed jobs so none stay permanently stuck in 'running'
-                for remaining in std::iter::once(run).chain(iter) {
-                    let _ = state.db.update_job_run_state(
-                        &remaining.id,
-                        JobRunUpdate {
-                            status: "queued",
-                            exit_code: None,
-                            summary: "Re-queued: agent disconnected before execution",
-                            output: "",
-                            started_at: None,
-                            finished_at: None,
-                        },
-                    );
-                }
-                break;
+                return;
             }
-            execute_job_run(Arc::clone(&state), run).await;
+            let queued = match state.db.claim_queued_jobs_for_device(&device_id) {
+                Ok(list) if !list.is_empty() => list,
+                _ => return,
+            };
+            info!(
+                device_id = %device_id,
+                count = queued.len(),
+                "Draining offline RMM job queue for reconnected host"
+            );
+            let mut iter = queued.into_iter();
+            while let Some(run) = iter.next() {
+                if !state.agents.contains_key(&device_id) {
+                    // Re-queue this AND all remaining claimed jobs so none stay permanently stuck in 'running'
+                    for remaining in std::iter::once(run).chain(iter) {
+                        let _ = state.db.update_job_run_state(
+                            &remaining.id,
+                            JobRunUpdate {
+                                status: "queued",
+                                exit_code: None,
+                                summary: "Re-queued: agent disconnected before execution",
+                                output: "",
+                                started_at: None,
+                                finished_at: None,
+                            },
+                        );
+                    }
+                    return;
+                }
+                execute_job_run(Arc::clone(&state), run).await;
+            }
         }
     });
 }
@@ -757,7 +761,19 @@ async fn evaluate_alerts(
         return;
     };
     let enabled_rules: Vec<AlertRuleRecord> = rules.into_iter().filter(|r| r.enabled).collect();
+    // Load all currently firing alerts in ONE query so orphaned/disabled/deleted-rule alerts resolve cleanly too!
+    let firing_map: HashMap<(String, String), AlertEventRecord> = state
+        .db
+        .list_firing_alerts()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ev| ((ev.rule_id.clone(), ev.device_id.clone()), ev))
+        .collect();
     if enabled_rules.is_empty() {
+        let resolved_iso = now.to_rfc3339();
+        for ev in firing_map.values() {
+            let _ = state.db.resolve_alert_event(&ev.id, &resolved_iso);
+        }
         breach_since.clear();
         last_notified.clear();
         return;
@@ -777,14 +793,6 @@ async fn evaluate_alerts(
     } else {
         HashMap::new()
     };
-    // Load all currently firing alerts in ONE query instead of N*M queries per 30s tick
-    let firing_map: HashMap<(String, String), AlertEventRecord> = state
-        .db
-        .list_firing_alerts()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|ev| ((ev.rule_id.clone(), ev.device_id.clone()), ev))
-        .collect();
     let mut evaluated_keys: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
     let max_cooldown_secs: u64 = enabled_rules
@@ -952,6 +960,15 @@ async fn evaluate_alerts(
                     );
                 }
             }
+        }
+    }
+
+    // Auto-resolve any firing alert whose rule was disabled/deleted or whose device was deleted,
+    // moved outside the rule's group_filter, or went offline during a live-metric alert.
+    let resolved_iso = now.to_rfc3339();
+    for (key, ev) in &firing_map {
+        if !evaluated_keys.contains(key) {
+            let _ = state.db.resolve_alert_event(&ev.id, &resolved_iso);
         }
     }
 

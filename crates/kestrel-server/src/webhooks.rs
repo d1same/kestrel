@@ -214,11 +214,31 @@ pub async fn send_webhook_now(
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
 
+fn sanitize_ntfy_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\u{2014}' | '\u{2013}' => out.push('-'),
+            '\u{2018}' | '\u{2019}' => out.push('\''),
+            '\u{201C}' | '\u{201D}' => out.push('"'),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            _ => {}
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "Kestrel Alert".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
     let is_ntfy = clean_url.to_ascii_lowercase().contains("ntfy");
     let req = if is_ntfy {
+        let safe_title = sanitize_ntfy_title(title);
         client
             .post(&clean_url)
-            .header("Title", title)
+            .header("Title", safe_title)
             .header("Tags", "computer,shield")
             .body(message.to_string())
     } else {

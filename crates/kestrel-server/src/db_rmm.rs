@@ -131,7 +131,7 @@ impl Database {
             )
             .optional()?;
         Ok(row.map(|(role_s, groups_s)| {
-            let role = UserRole::parse(&role_s).unwrap_or(UserRole::Admin);
+            let role = UserRole::parse(&role_s).unwrap_or(UserRole::Viewer);
             let groups: Vec<String> = serde_json::from_str(&groups_s).unwrap_or_default();
             (role, groups)
         }))
@@ -149,7 +149,7 @@ impl Database {
             let groups_s: String = r.get(2)?;
             Ok(UserAccountRecord {
                 username: r.get(0)?,
-                role: UserRole::parse(&role_s).unwrap_or(UserRole::Admin),
+                role: UserRole::parse(&role_s).unwrap_or(UserRole::Viewer),
                 allowed_groups: serde_json::from_str(&groups_s).unwrap_or_default(),
                 created_at: r.get(3)?,
                 totp_enabled: r.get::<_, i64>(4)? != 0,
@@ -299,8 +299,56 @@ impl Database {
 
     pub fn delete_alert_rule(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "UPDATE alert_events SET state = 'resolved', resolved_at = ?1 WHERE rule_id = ?2 AND state = 'firing'",
+            params![now, id],
+        );
         let rows = conn.execute("DELETE FROM alert_rules WHERE id = ?1", params![id])?;
         Ok(rows > 0)
+    }
+
+    pub fn get_alert_rule(&self, id: &str) -> Result<Option<AlertRuleRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let rec = conn
+            .query_row(
+                "SELECT id, name, metric, operator, threshold, duration_secs, group_filter,
+                        enabled, cooldown_mins, auto_remediate_action, auto_remediate_target,
+                        created_at, updated_at
+                 FROM alert_rules WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(AlertRuleRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        metric: r.get(2)?,
+                        operator: r.get(3)?,
+                        threshold: r.get(4)?,
+                        duration_secs: r.get(5)?,
+                        group_filter: r.get(6)?,
+                        enabled: r.get::<_, i64>(7)? != 0,
+                        cooldown_mins: r.get(8)?,
+                        auto_remediate_action: r.get(9)?,
+                        auto_remediate_target: r.get(10)?,
+                        created_at: r.get(11)?,
+                        updated_at: r.get(12)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn get_alert_event_device_id(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let res = conn
+            .query_row(
+                "SELECT device_id FROM alert_events WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(res)
     }
 
     pub fn list_alert_events(&self, limit: usize) -> Result<Vec<AlertEventRecord>> {
@@ -741,6 +789,18 @@ impl Database {
         Ok(out)
     }
 
+    pub fn get_job_run_device_id(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let res = conn
+            .query_row(
+                "SELECT device_id FROM job_runs WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(res)
+    }
+
     pub fn delete_queued_job_run(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute(
@@ -876,25 +936,60 @@ impl Database {
         if all.len() <= cap {
             return Ok(all);
         }
-        // Downsample evenly into `cap` buckets so 30d charts stay lightweight (<20 KB JSON)
+        // Downsample evenly into `cap` buckets so 30d charts stay lightweight (<20 KB JSON).
+        // Average CPU/RAM/Disk over ONLINE samples only so offline 0.0 rows never deflate averages.
         let chunk_size = all.len().div_ceil(cap);
         let mut sampled = Vec::with_capacity(cap);
         for chunk in all.chunks(chunk_size) {
-            let n = chunk.len() as f32;
-            let avg_cpu = chunk.iter().map(|p| p.cpu_percent).sum::<f32>() / n;
-            let avg_ram = chunk.iter().map(|p| p.ram_percent).sum::<f32>() / n;
-            let avg_disk = chunk.iter().map(|p| p.disk_percent).sum::<f32>() / n;
-            let any_online = chunk.iter().any(|p| p.online);
+            let online_cnt = chunk.iter().filter(|p| p.online).count();
+            let (avg_cpu, avg_ram, avg_disk) = if online_cnt > 0 {
+                let d = online_cnt as f32;
+                (
+                    chunk.iter().filter(|p| p.online).map(|p| p.cpu_percent).sum::<f32>() / d,
+                    chunk.iter().filter(|p| p.online).map(|p| p.ram_percent).sum::<f32>() / d,
+                    chunk.iter().filter(|p| p.online).map(|p| p.disk_percent).sum::<f32>() / d,
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let mostly_online = online_cnt * 2 >= chunk.len();
             let ts = chunk[chunk.len() / 2].ts_unix;
             sampled.push(TelemetryPoint {
                 ts_unix: ts,
                 cpu_percent: (avg_cpu * 10.0).round() / 10.0,
                 ram_percent: (avg_ram * 10.0).round() / 10.0,
                 disk_percent: (avg_disk * 10.0).round() / 10.0,
-                online: any_online,
+                online: mostly_online,
             });
         }
         Ok(sampled)
+    }
+
+    /// Exact un-downsampled aggregates over the requested window for accurate 7d/30d uptime & averages.
+    pub fn query_telemetry_summary(
+        &self,
+        device_id: &str,
+        since_unix: i64,
+    ) -> Result<(usize, usize, f64, f64)> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN online != 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(AVG(CASE WHEN online != 0 THEN cpu_percent END), 0.0),
+                    COALESCE(AVG(CASE WHEN online != 0 THEN ram_percent END), 0.0)
+             FROM telemetry_history
+             WHERE device_id = ?1 AND ts_unix >= ?2",
+            params![device_id, since_unix],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as usize,
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                ))
+            },
+        )?;
+        Ok(row)
     }
 
     // -----------------------------------------------------------------------

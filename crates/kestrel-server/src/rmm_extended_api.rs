@@ -149,6 +149,43 @@ pub async fn api_list_alert_rules(
     Json(state.db.list_alert_rules().unwrap_or_default()).into_response()
 }
 
+fn check_alert_rule_scope(auth: &ResolvedAuth, group_filter: &str) -> Result<(), Response> {
+    if auth.role == UserRole::Admin || auth.allowed_groups.is_empty() {
+        return Ok(());
+    }
+    let gf = group_filter.trim();
+    if gf.is_empty() || !can_access_group(auth, gf) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Alert rule must target one of your allowed groups" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+fn check_schedule_scope(
+    state: &AppState,
+    auth: &ResolvedAuth,
+    target_type: &str,
+    target_value: &str,
+) -> Result<(), Response> {
+    if auth.role == UserRole::Admin || auth.allowed_groups.is_empty() {
+        return Ok(());
+    }
+    let tv = target_value.trim();
+    match target_type {
+        "group" if !tv.is_empty() && can_access_group(auth, tv) => return Ok(()),
+        "device" if !tv.is_empty() && can_access_device(state, auth, tv) => return Ok(()),
+        _ => {}
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": "Schedule target exceeds your allowed group scope" })),
+    )
+        .into_response())
+}
+
 pub async fn api_create_alert_rule(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -159,6 +196,9 @@ pub async fn api_create_alert_rule(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if let Err(resp) = require_operator(&auth) {
+        return resp;
+    }
+    if let Err(resp) = check_alert_rule_scope(&auth, &req.group_filter) {
         return resp;
     }
     if let Err(msg) = validate_alert_rule(&req) {
@@ -207,6 +247,14 @@ pub async fn api_update_alert_rule(
     if let Err(resp) = require_operator(&auth) {
         return resp;
     }
+    if let Ok(Some(existing)) = state.db.get_alert_rule(&id) {
+        if let Err(resp) = check_alert_rule_scope(&auth, &existing.group_filter) {
+            return resp;
+        }
+    }
+    if let Err(resp) = check_alert_rule_scope(&auth, &req.group_filter) {
+        return resp;
+    }
     if let Err(msg) = validate_alert_rule(&req) {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response();
     }
@@ -244,6 +292,11 @@ pub async fn api_delete_alert_rule(
     if let Err(resp) = require_operator(&auth) {
         return resp;
     }
+    if let Ok(Some(existing)) = state.db.get_alert_rule(&id) {
+        if let Err(resp) = check_alert_rule_scope(&auth, &existing.group_filter) {
+            return resp;
+        }
+    }
     let deleted = state.db.delete_alert_rule(&id).unwrap_or(false);
     Json(serde_json::json!({ "ok": deleted })).into_response()
 }
@@ -277,6 +330,11 @@ pub async fn api_ack_alert_event(
     };
     if let Err(resp) = require_operator(&auth) {
         return resp;
+    }
+    if let Ok(Some(dev_id)) = state.db.get_alert_event_device_id(&id) {
+        if !can_access_device(&state, &auth, &dev_id) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
     }
     let ok = state.db.acknowledge_alert_event(&id).unwrap_or(false);
     Json(serde_json::json!({ "ok": ok })).into_response()
@@ -319,6 +377,7 @@ fn validate_schedule(req: &ScheduleReq) -> Result<Option<String>, String> {
             | "update_agent"
             | "wol"
             | "reboot"
+            | "shutdown"
             | "sleep"
             | "software_scan"
     ) {
@@ -327,7 +386,10 @@ fn validate_schedule(req: &ScheduleReq) -> Result<Option<String>, String> {
     if !matches!(req.target_type.as_str(), "all" | "group" | "device") {
         return Err("target_type must be all, group, or device".into());
     }
-    next_cron_rfc3339(&req.cron_expr, Utc::now())
+    match next_cron_rfc3339(&req.cron_expr, Utc::now())? {
+        Some(next) => Ok(Some(next)),
+        None => Err("Cron expression does not match any future date in the next year".into()),
+    }
 }
 
 pub async fn api_list_schedules(
@@ -351,6 +413,9 @@ pub async fn api_create_schedule(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if let Err(resp) = require_operator(&auth) {
+        return resp;
+    }
+    if let Err(resp) = check_schedule_scope(&state, &auth, &req.target_type, &req.target_value) {
         return resp;
     }
     let next_run = match validate_schedule(&req) {
@@ -408,6 +473,15 @@ pub async fn api_update_schedule(
     if let Err(resp) = require_operator(&auth) {
         return resp;
     }
+    let existing = state.db.get_scheduled_job(&id).ok().flatten();
+    if let Some(ref ex) = existing {
+        if let Err(resp) = check_schedule_scope(&state, &auth, &ex.target_type, &ex.target_value) {
+            return resp;
+        }
+    }
+    if let Err(resp) = check_schedule_scope(&state, &auth, &req.target_type, &req.target_value) {
+        return resp;
+    }
     let next_run = match validate_schedule(&req) {
         Ok(n) => n,
         Err(msg) => {
@@ -415,7 +489,6 @@ pub async fn api_update_schedule(
                 .into_response()
         }
     };
-    let existing = state.db.get_scheduled_job(&id).ok().flatten();
     let now = Utc::now().to_rfc3339();
     let payload_json = if req.payload.is_null() {
         "{}".to_string()
@@ -455,6 +528,11 @@ pub async fn api_delete_schedule(
     if let Err(resp) = require_operator(&auth) {
         return resp;
     }
+    if let Ok(Some(ex)) = state.db.get_scheduled_job(&id) {
+        if let Err(resp) = check_schedule_scope(&state, &auth, &ex.target_type, &ex.target_value) {
+            return resp;
+        }
+    }
     let ok = state.db.delete_scheduled_job(&id).unwrap_or(false);
     Json(serde_json::json!({ "ok": ok })).into_response()
 }
@@ -474,6 +552,9 @@ pub async fn api_run_schedule_now(
     let Some(job) = state.db.get_scheduled_job(&id).ok().flatten() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Err(resp) = check_schedule_scope(&state, &auth, &job.target_type, &job.target_value) {
+        return resp;
+    }
     let dispatched = trigger_scheduled_job(Arc::clone(&state), &job, &auth.username).await;
     Json(serde_json::json!({ "ok": true, "dispatched": dispatched })).into_response()
 }
@@ -531,6 +612,7 @@ pub async fn api_queue_job_run(
             | "update_agent"
             | "software_scan"
             | "reboot"
+            | "shutdown"
             | "sleep"
             | "wol"
     ) {
@@ -617,6 +699,11 @@ pub async fn api_cancel_queued_job(
     };
     if let Err(resp) = require_operator(&auth) {
         return resp;
+    }
+    if let Ok(Some(dev_id)) = state.db.get_job_run_device_id(&id) {
+        if !can_access_device(&state, &auth, &dev_id) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
     }
     let ok = state.db.delete_queued_job_run(&id).unwrap_or(false);
     Json(serde_json::json!({ "ok": ok })).into_response()
@@ -819,8 +906,10 @@ pub async fn api_device_metrics(
         .db
         .query_telemetry_history(&device_id, since, 180)
         .unwrap_or_default();
-    let total = points.len();
-    let online_count = points.iter().filter(|p| p.online).count();
+    let (total, online_count, raw_avg_cpu, raw_avg_ram) = state
+        .db
+        .query_telemetry_summary(&device_id, since)
+        .unwrap_or((0, 0, 0.0, 0.0));
     let uptime_percent = if total > 0 {
         ((online_count as f64 / total as f64) * 1000.0).round() / 10.0
     } else if state.agents.contains_key(&device_id) {
@@ -828,18 +917,13 @@ pub async fn api_device_metrics(
     } else {
         0.0
     };
-    let online_pts: Vec<_> = points.iter().filter(|p| p.online).collect();
-    let avg_cpu = if !online_pts.is_empty() {
-        (online_pts.iter().map(|p| p.cpu_percent as f64).sum::<f64>() / online_pts.len() as f64 * 10.0)
-            .round()
-            / 10.0
+    let avg_cpu = if online_count > 0 {
+        (raw_avg_cpu * 10.0).round() / 10.0
     } else {
         0.0
     };
-    let avg_ram = if !online_pts.is_empty() {
-        (online_pts.iter().map(|p| p.ram_percent as f64).sum::<f64>() / online_pts.len() as f64 * 10.0)
-            .round()
-            / 10.0
+    let avg_ram = if online_count > 0 {
+        (raw_avg_ram * 10.0).round() / 10.0
     } else {
         0.0
     };
@@ -1286,7 +1370,7 @@ pub async fn api_update_user(
     if let Err(resp) = require_admin(&auth) {
         return resp;
     }
-    let Some((current_role, _)) = state.db.get_user_access(&target_user).ok().flatten() else {
+    let Some((current_role, current_groups)) = state.db.get_user_access(&target_user).ok().flatten() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if current_role == UserRole::Admin
@@ -1299,6 +1383,24 @@ pub async fn api_update_user(
         )
             .into_response();
     }
+    let new_pw = req.new_password.filter(|p| !p.is_empty());
+    if let Some(ref pw) = new_pw {
+        if pw.len() < 8 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "New password must be at least 8 characters" })),
+            )
+                .into_response();
+        }
+    }
+    let new_hash = if let Some(pw) = new_pw {
+        match hash_password_bounded(&state, pw).await {
+            Ok(h) => Some(h),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        None
+    };
     let groups: Vec<String> = req
         .allowed_groups
         .into_iter()
@@ -1313,18 +1415,14 @@ pub async fn api_update_user(
     {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    if let Some(pw) = req.new_password.filter(|p| !p.is_empty()) {
-        if pw.len() < 8 {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "New password must be at least 8 characters" })),
-            )
-                .into_response();
-        }
-        let Ok(hash) = hash_password_bounded(&state, pw).await else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+    let access_changed = req.role != current_role || groups != current_groups;
+    if let Some(hash) = new_hash {
         let _ = state.db.update_user_password(&target_user, &hash);
+        state.auth.revoke_other_sessions(&target_user, None);
+        let _ = state.db.delete_other_auth_sessions(&target_user, None);
+        let _ = state.db.delete_trusted_2fa_for_user(&target_user);
+    } else if access_changed {
+        // Revoke active WS/HTTP sessions when role or group access changes so demoted sockets close immediately
         state.auth.revoke_other_sessions(&target_user, None);
         let _ = state.db.delete_other_auth_sessions(&target_user, None);
     }

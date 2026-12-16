@@ -159,11 +159,21 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
     setScrollRailActive(false);
   };
 
+  const heightPctRef = useRef<number>(heightPct);
+  heightPctRef.current = heightPct;
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     return () => {
       if (scrollHoldTimerRef.current !== null) {
         window.clearInterval(scrollHoldTimerRef.current);
       }
+      if (gestureRef.current.longPressTimer !== null) {
+        window.clearTimeout(gestureRef.current.longPressTimer);
+        gestureRef.current.longPressTimer = null;
+      }
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
     };
   }, []);
 
@@ -299,12 +309,13 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
     const vh = Math.max(400, window.innerHeight || 800);
     const deltaPct = ((resizeRef.current.startY - clientY) / vh) * 100;
     const next = Math.max(24, Math.min(62, resizeRef.current.startPct + deltaPct));
+    heightPctRef.current = next;
     setHeightPct(next);
   };
 
   const endResize = () => {
     setResizing(false);
-    savePadHeightPct(isUnfoldedViewport || foldMode, heightPct);
+    savePadHeightPct(isUnfoldedViewport || foldMode, heightPctRef.current);
   };
 
   return (
@@ -341,13 +352,19 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
         onTouchCancel={endResize}
         onMouseDown={(e) => {
           e.preventDefault();
+          dragCleanupRef.current?.();
           startResize(e.clientY);
           const onMove = (ev: MouseEvent) => moveResize(ev.clientY);
-          const onUp = () => {
-            endResize();
+          const cleanup = () => {
             window.removeEventListener('mousemove', onMove);
             window.removeEventListener('mouseup', onUp);
+            if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
           };
+          const onUp = () => {
+            endResize();
+            cleanup();
+          };
+          dragCleanupRef.current = cleanup;
           window.addEventListener('mousemove', onMove);
           window.addEventListener('mouseup', onUp);
         }}

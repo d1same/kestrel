@@ -65,24 +65,135 @@ pub fn platform_agent_filename() -> &'static str {
 }
 
 pub fn has_valid_executable_magic(bytes: &[u8]) -> bool {
-    if bytes.len() < 4 {
+    if bytes.len() < 64 {
         return false;
     }
     #[cfg(target_os = "windows")]
     {
-        bytes[0] == 0x4D && bytes[1] == 0x5A
+        if bytes[0] != 0x4D || bytes[1] != 0x5A {
+            return false;
+        }
+        let pe_off = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+        if pe_off + 6 > bytes.len() {
+            return false;
+        }
+        if &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+            return false;
+        }
+        let machine = u16::from_le_bytes([bytes[pe_off + 4], bytes[pe_off + 5]]);
+        #[cfg(target_arch = "x86_64")]
+        {
+            machine == 0x8664
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            machine == 0xAA64
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            machine == 0x014C
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86")))]
+        {
+            machine != 0
+        }
     }
     #[cfg(target_os = "macos")]
     {
         let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        matches!(
-            magic,
-            0xFEED_FACF | 0xCFFA_EDFE | 0xFEED_FACE | 0xCEFA_EDFE | 0xCAFE_BABE | 0xBEBA_FECA
-        )
+        #[cfg(target_arch = "aarch64")]
+        const EXPECTED_CPU: u32 = 0x0100_000C; // CPU_TYPE_ARM64
+        #[cfg(target_arch = "x86_64")]
+        const EXPECTED_CPU: u32 = 0x0100_0007; // CPU_TYPE_X86_64
+        match magic {
+            // Little-endian 64-bit Mach-O (`0xCF 0xFA 0xED 0xFE` read as BE = 0xCFFA_EDFE)
+            0xCFFA_EDFE => {
+                let cpu = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                cpu == EXPECTED_CPU
+            }
+            // Big-endian 64-bit Mach-O
+            0xFEED_FACF => {
+                let cpu = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                cpu == EXPECTED_CPU
+            }
+            // Universal Fat Mach-O (`CAFEBABE`): check that at least one slice matches our CPU arch
+            0xCAFE_BABE => {
+                let nfat = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+                for i in 0..nfat.min(8) {
+                    let off = 8 + i * 20;
+                    if off + 4 > bytes.len() {
+                        break;
+                    }
+                    let cpu = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+                    if cpu == EXPECTED_CPU {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        bytes[0] == 0x7F && bytes[1] == b'E' && bytes[2] == b'L' && bytes[3] == b'F'
+        if &bytes[0..4] != b"\x7FELF" {
+            return false;
+        }
+        let is_le = bytes[5] == 1;
+        let e_machine = if is_le {
+            u16::from_le_bytes([bytes[18], bytes[19]])
+        } else {
+            u16::from_be_bytes([bytes[18], bytes[19]])
+        };
+        #[cfg(target_arch = "x86_64")]
+        {
+            e_machine == 62 // EM_X86_64
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            e_machine == 183 // EM_AARCH64
+        }
+        #[cfg(target_arch = "arm")]
+        {
+            e_machine == 40 // EM_ARM
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
+        {
+            e_machine != 0
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_applied_sha_paths(current_exe: &Path) -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from("/Library/Application Support/Kestrel/agent-applied.sha256")];
+    if let Some(parent) = current_exe.parent() {
+        out.push(parent.join(".agent-applied.sha256"));
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_applied_sha(current_exe: &Path) -> Option<String> {
+    for p in macos_applied_sha_paths(current_exe) {
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            let trimmed = s.trim();
+            if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_applied_sha(current_exe: &Path, sha: &str) {
+    for p in macos_applied_sha_paths(current_exe) {
+        if let Some(parent) = p.parent() {
+            if parent.is_dir() && std::fs::write(&p, format!("{}\n", sha)).is_ok() {
+                break;
+            }
+        }
     }
 }
 
@@ -409,13 +520,18 @@ pub fn apply_verified_binary_swap(
         // If running inside `Kestrel Host Agent.app/Contents/MacOS/kestrel-agent`, re-sign the
         // enclosing bundle with our persistent certificate so macOS TCC keeps the exact identity.
         #[cfg(target_os = "macos")]
-        if let Some(app_bundle) = current_exe
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
         {
-            let _ = codesign_macos_target(app_bundle, true);
+            if let Some(app_bundle) = current_exe
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
+            {
+                let _ = codesign_macos_target(app_bundle, true);
+            }
+            // Record pre-signing manifest SHA-256 so the next 30s update check sees we already
+            // applied this exact build (codesign mutates the on-disk Mach-O SHA-256).
+            write_macos_applied_sha(current_exe, expected_sha256);
         }
         Ok(None)
     }
@@ -530,10 +646,21 @@ pub async fn check_and_apply_update(
     let Some(remote_sha) = entry.sha256.as_deref() else {
         return UpdateOutcome::Skipped("missing sha256 in manifest".into());
     };
+    if remote_sha.len() != 64 || !remote_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return UpdateOutcome::Skipped("invalid sha256 format in manifest".into());
+    }
     if remote_sha.eq_ignore_ascii_case(&current_sha) {
         return UpdateOutcome::UpToDate {
             current_sha256: current_sha,
         };
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(applied_sha) = read_macos_applied_sha(&current_exe) {
+        if remote_sha.eq_ignore_ascii_case(&applied_sha) {
+            return UpdateOutcome::UpToDate {
+                current_sha256: applied_sha,
+            };
+        }
     }
     if skip_if_sha
         .map(|s| s.eq_ignore_ascii_case(remote_sha))
@@ -825,14 +952,33 @@ mod tests {
         {
             v[0] = 0x4D;
             v[1] = 0x5A;
+            v[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+            v[0x80..0x84].copy_from_slice(b"PE\0\0");
+            #[cfg(target_arch = "x86_64")]
+            v[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+            #[cfg(target_arch = "aarch64")]
+            v[0x84..0x86].copy_from_slice(&0xAA64u16.to_le_bytes());
+            #[cfg(target_arch = "x86")]
+            v[0x84..0x86].copy_from_slice(&0x014Cu16.to_le_bytes());
         }
         #[cfg(target_os = "macos")]
         {
-            v[0..4].copy_from_slice(&0xFEED_FACFu32.to_be_bytes());
+            v[0..4].copy_from_slice(&0xCFFA_EDFEu32.to_be_bytes());
+            #[cfg(target_arch = "aarch64")]
+            v[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+            #[cfg(target_arch = "x86_64")]
+            v[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             v[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+            v[5] = 1; // little-endian
+            #[cfg(target_arch = "x86_64")]
+            v[18..20].copy_from_slice(&62u16.to_le_bytes());
+            #[cfg(target_arch = "aarch64")]
+            v[18..20].copy_from_slice(&183u16.to_le_bytes());
+            #[cfg(target_arch = "arm")]
+            v[18..20].copy_from_slice(&40u16.to_le_bytes());
         }
         v
     }

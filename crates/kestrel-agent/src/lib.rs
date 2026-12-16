@@ -302,9 +302,15 @@ pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Resul
                     {
                         use std::os::unix::fs::PermissionsExt;
                         if let Some(parent) = file_path.parent() {
+                            // On macOS, /Library/Application Support/Kestrel MUST stay 0755 so the
+                            // logged-in Aqua LaunchAgent can traverse to the ACL-granted JSON files.
+                            let keep_traversable = cfg!(target_os = "macos")
+                                && unsafe { libc::geteuid() } == 0
+                                && parent == std::path::Path::new("/Library/Application Support/Kestrel");
+                            let mode = if keep_traversable { 0o755 } else { 0o700 };
                             let _ = std::fs::set_permissions(
                                 parent,
-                                std::fs::Permissions::from_mode(0o700),
+                                std::fs::Permissions::from_mode(mode),
                             );
                         }
                         let _ = std::fs::set_permissions(
@@ -328,7 +334,11 @@ pub fn load_or_create_identity(path: Option<&PathBuf>, ephemeral: bool) -> Resul
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            let keep_traversable = cfg!(target_os = "macos")
+                && unsafe { libc::geteuid() } == 0
+                && parent == std::path::Path::new("/Library/Application Support/Kestrel");
+            let mode = if keep_traversable { 0o755 } else { 0o700 };
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode));
         }
         #[cfg(windows)]
         {
@@ -1064,6 +1074,8 @@ async fn run_connection_once(
                             kestrel_proto::RmmOp::InstallUpdates { .. }
                                 | kestrel_proto::RmmOp::ServiceAction { .. }
                                 | kestrel_proto::RmmOp::RunScript { .. }
+                                | kestrel_proto::RmmOp::SoftwareAction { .. }
+                                | kestrel_proto::RmmOp::PowerAction { .. }
                         );
                         if requires_shell && !live_caps.shell {
                             let _ = out_tx.send(AgentOutbound::Signal(SignalMessage::RmmResponse {

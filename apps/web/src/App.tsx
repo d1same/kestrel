@@ -51,6 +51,25 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const hex = branding?.accent_color?.trim();
+    const root = document.documentElement.style;
+    if (hex && /^#[0-9a-fA-F]{6}$/.test(hex)) {
+      const r = parseInt(hex.slice(1, 3), 16);
+      const g = parseInt(hex.slice(3, 5), 16);
+      const b = parseInt(hex.slice(5, 7), 16);
+      root.setProperty('--k-accent', hex);
+      root.setProperty('--k-accent-hover', `rgb(${Math.min(255, r + 18)}, ${Math.min(255, g + 18)}, ${Math.min(255, b + 18)})`);
+      root.setProperty('--k-accent-soft', `rgba(${r}, ${g}, ${b}, 0.14)`);
+      root.setProperty('--k-accent-border', `rgba(${r}, ${g}, ${b}, 0.38)`);
+    } else {
+      root.removeProperty('--k-accent');
+      root.removeProperty('--k-accent-hover');
+      root.removeProperty('--k-accent-soft');
+      root.removeProperty('--k-accent-border');
+    }
+  }, [branding?.accent_color]);
+
+  useEffect(() => {
     api
       .getPublicBranding()
       .then((b) => {
@@ -67,7 +86,13 @@ export const App: React.FC = () => {
   }, [helpToken, loadStatus]);
 
   const handleAuthenticated = useCallback(
-    (username: string, ephemeral: boolean, enrollToken?: string | null, publicUrl?: string | null) => {
+    (
+      username: string,
+      ephemeral: boolean,
+      enrollToken?: string | null,
+      publicUrl?: string | null,
+      role?: 'admin' | 'technician' | 'viewer'
+    ) => {
       setStatus((prev) =>
         prev
           ? {
@@ -75,6 +100,7 @@ export const App: React.FC = () => {
               initialized: true,
               authenticated: true,
               username,
+              role: role ?? prev.role ?? 'viewer',
               ephemeral,
               enroll_token: enrollToken ?? prev.enroll_token,
               public_url: publicUrl ?? prev.public_url,
@@ -143,7 +169,7 @@ export const App: React.FC = () => {
     >
       <Dashboard
         username={status.username}
-        role={status.role ?? 'admin'}
+        role={status.role ?? 'viewer'}
         branding={branding}
         ephemeral={status.ephemeral}
         totpEnabled={status.totp_enabled}

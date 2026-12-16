@@ -92,8 +92,11 @@ export const SoftwareInventoryTab: React.FC<SoftwareInventoryTabProps> = ({
       const a = document.createElement('a');
       a.href = url;
       a.download = `kestrel-fleet-assets.${format}`;
+      a.style.display = 'none';
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
       onToast(`Exported fleet inventory (${format.toUpperCase()})`);
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Export failed');

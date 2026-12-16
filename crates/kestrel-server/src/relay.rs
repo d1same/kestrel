@@ -487,15 +487,22 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                                 SignalMessage::SessionReject { .. }
                                     | SignalMessage::SessionClose { .. }
                             );
-                            let is_ciphertext = matches!(msg, SignalMessage::RelayCiphertext { .. });
-                            let send_closed = if is_ciphertext {
+                            let is_lossy_media = matches!(
+                                msg,
+                                SignalMessage::RelayCiphertext { channel, .. }
+                                    if channel == kestrel_proto::ChannelId::Video as u8
+                                        || channel == kestrel_proto::ChannelId::Audio as u8
+                            );
+                            let send_closed = if is_lossy_media {
                                 matches!(
                                     client_tx.try_send(OutgoingWs::signal(msg)),
                                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
                                 )
                             } else {
+                                // Reliable channels (Files, Clipboard, Input, Control, Shell, Chat, Plugin)
+                                // MUST propagate backpressure instead of silently dropping chunks/keyups!
                                 let res = tokio::time::timeout(
-                                    std::time::Duration::from_secs(3),
+                                    std::time::Duration::from_secs(5),
                                     client_tx.send(OutgoingWs::signal(msg)),
                                 )
                                 .await;
@@ -577,6 +584,7 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
             .agents
             .remove_if(&dev_id, |_, a| a.conn_id == conn_id)
         {
+            state.persist_connected_agent(&removed_agent);
             let _ = state.db.append_audit(
                 &removed_agent.name,
                 "agent_disconnected",
@@ -910,11 +918,26 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                                     }));
                                     continue;
                                 }
-                                let provided = pairing_code
-                                    .as_deref()
-                                    .unwrap_or("")
-                                    .replace([' ', '-'], "");
-                                if !constant_time_str_eq(&provided, expected_code) {
+                                let provided_raw = pairing_code.as_deref().unwrap_or("").trim();
+                                let matched = if let Some(proof_hex) = provided_raw.strip_prefix("v2:") {
+                                    let expected_proof = blake3::hash(
+                                        format!(
+                                            "kestrel-pair-v2|{}|{}|{}|{}",
+                                            session_id,
+                                            target_device_id,
+                                            client_eph_pub_b64,
+                                            expected_code
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .to_hex()
+                                    .to_string();
+                                    constant_time_str_eq(proof_hex, &expected_proof)
+                                } else {
+                                    let provided = provided_raw.replace([' ', '-'], "");
+                                    constant_time_str_eq(&provided, expected_code)
+                                };
+                                if !matched {
                                     agent.pairing_attempts = agent.pairing_attempts.saturating_add(1);
                                     let reason = if agent.pairing_attempts >= 5 {
                                         agent.pairing_code = None;
@@ -996,18 +1019,39 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                         }
                     }
 
-                    SignalMessage::RelayCiphertext { ref session_id, .. } => {
+                    SignalMessage::RelayCiphertext {
+                        ref session_id,
+                        channel,
+                        ..
+                    } => {
                         let sid = session_id.clone();
                         if owned_sessions.contains(&sid) {
-                            let dead = match state.sessions.get(&sid) {
-                                Some(sess) if sess.client_conn_id == client_conn_id => {
+                            let target_tx = state.sessions.get(&sid).and_then(|sess| {
+                                if sess.client_conn_id == client_conn_id {
                                     sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
+                                    Some(sess.agent_tx.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                            let dead = if let Some(agent_tx) = target_tx {
+                                if channel == kestrel_proto::ChannelId::Video as u8
+                                    || channel == kestrel_proto::ChannelId::Audio as u8
+                                {
                                     matches!(
-                                        sess.agent_tx.try_send(OutgoingWs::signal(msg)),
+                                        agent_tx.try_send(OutgoingWs::signal(msg)),
                                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
                                     )
+                                } else {
+                                    let res = tokio::time::timeout(
+                                        std::time::Duration::from_secs(5),
+                                        agent_tx.send(OutgoingWs::signal(msg)),
+                                    )
+                                    .await;
+                                    matches!(res, Ok(Err(_)))
                                 }
-                                _ => true,
+                            } else {
+                                true
                             };
                             if dead {
                                 owned_sessions.remove(&sid);
