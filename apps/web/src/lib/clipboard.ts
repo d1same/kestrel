@@ -1,4 +1,4 @@
-import { fromBase64, toBase64 } from './crypto';
+import { blake3Hex, fromBase64, toBase64 } from './crypto';
 import { ClipboardFileEntry } from './types';
 
 interface KestrelDesktopWindow extends Window {
@@ -12,6 +12,7 @@ export type NativeClipboardDetail =
   | { kind: 'image'; png_b64: string; width: number; height: number; req_id?: string }
   | { kind: 'files'; files: ClipboardFileEntry[]; req_id?: string }
   | { kind: 'file_chunk'; req_id: string; data_b64: string; eof: boolean; error?: string }
+  | { kind: 'stage_result'; batch_id: string; ok: boolean; count: number }
   | { kind: 'empty'; req_id?: string };
 
 export type ClipboardContent =
@@ -62,6 +63,7 @@ export async function copyText(text: string): Promise<boolean> {
       // fall through to execCommand fallback
     }
   }
+  const prevActive = document.activeElement as HTMLElement | null;
   try {
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -74,8 +76,18 @@ export async function copyText(text: string): Promise<boolean> {
     ta.setSelectionRange(0, text.length);
     const ok = document.execCommand('copy');
     document.body.removeChild(ta);
+    try {
+      prevActive?.focus({ preventScroll: true });
+    } catch {
+      // ignore
+    }
     return ok;
   } catch {
+    try {
+      prevActive?.focus({ preventScroll: true });
+    } catch {
+      // ignore
+    }
     return false;
   }
 }
@@ -136,22 +148,28 @@ export async function imageBlobToPngBase64(
 
     const bitmap = await createImageBitmap(blob);
     try {
-      const maxEdge = 2560;
-      const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height, 1));
-      const width = Math.max(1, Math.round(bitmap.width * scale));
-      const height = Math.max(1, Math.round(bitmap.height * scale));
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-      ctx.drawImage(bitmap, 0, 0, width, height);
-      const pngBlob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob(resolve, 'image/png')
-      );
-      if (!pngBlob || pngBlob.size === 0 || pngBlob.size > MAX_BROWSER_IMAGE_BYTES) return null;
-      const buf = new Uint8Array(await pngBlob.arrayBuffer());
-      return { png_b64: toBase64(buf), width, height };
+      const maxDim = Math.max(bitmap.width, bitmap.height, 1);
+      // Try progressively smaller targets if a dense 4K/5K screenshot exceeds 5.5 MiB as PNG
+      for (const maxEdge of [2560, 1920, 1280]) {
+        const scale = Math.min(1, maxEdge / maxDim);
+        const width = Math.max(1, Math.round(bitmap.width * scale));
+        const height = Math.max(1, Math.round(bitmap.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.drawImage(bitmap, 0, 0, width, height);
+        const pngBlob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, 'image/png')
+        );
+        if (pngBlob && pngBlob.size > 0 && pngBlob.size <= MAX_BROWSER_IMAGE_BYTES) {
+          const buf = new Uint8Array(await pngBlob.arrayBuffer());
+          return { png_b64: toBase64(buf), width, height };
+        }
+        if (scale >= 1 && maxEdge < 2560) break;
+      }
+      return null;
     } finally {
       bitmap.close();
     }
@@ -167,7 +185,7 @@ export async function imageBlobToPngBase64(
  */
 export async function readLocalClipboard(
   force = true,
-  timeoutMs = 350
+  timeoutMs = 2000
 ): Promise<ClipboardContent> {
   const w = desktopWin();
   if (w?.__KESTREL_NATIVE_CLIPBOARD__ && w?.ipc) {
@@ -183,7 +201,7 @@ export async function readLocalClipboard(
       };
       const onEvent = (ev: CustomEvent<NativeClipboardDetail>) => {
         const d = ev.detail;
-        if (!d || d.req_id !== reqId) return;
+        if (!d || !('req_id' in d) || d.req_id !== reqId) return;
         if (d.kind === 'text' && d.text) {
           finish({ kind: 'text', text: d.text });
         } else if (d.kind === 'image' && d.png_b64) {
@@ -208,38 +226,51 @@ export async function readLocalClipboard(
     return null;
   }
 
+  const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T | null> =>
+    new Promise((resolve) => {
+      const t = window.setTimeout(() => resolve(null), ms);
+      p.then(
+        (v) => {
+          window.clearTimeout(t);
+          resolve(v);
+        },
+        () => {
+          window.clearTimeout(t);
+          resolve(null);
+        }
+      );
+    });
+
   // Try rich Async Clipboard read() first so browser users can copy/paste images too!
   if (typeof navigator.clipboard.read === 'function') {
-    try {
-      const items = await navigator.clipboard.read();
-      for (const item of items) {
-        const imgType = item.types.find((t) => t.startsWith('image/'));
-        if (imgType) {
-          const blob = await item.getType(imgType);
-          const converted = await imageBlobToPngBase64(blob);
-          if (converted) {
-            return { kind: 'image', ...converted };
+    const items = await withTimeout(navigator.clipboard.read(), Math.min(timeoutMs, 1500));
+    if (items) {
+      try {
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith('image/'));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            const converted = await imageBlobToPngBase64(blob);
+            if (converted) {
+              return { kind: 'image', ...converted };
+            }
           }
         }
-      }
-      for (const item of items) {
-        if (item.types.includes('text/plain')) {
-          const blob = await item.getType('text/plain');
-          const text = await blob.text();
-          if (text) return { kind: 'text', text };
+        for (const item of items) {
+          if (item.types.includes('text/plain')) {
+            const blob = await item.getType('text/plain');
+            const text = await blob.text();
+            if (text) return { kind: 'text', text };
+          }
         }
+      } catch {
+        // Fall back to readText() when browser denies read() or lacks rich clipboard permission
       }
-    } catch {
-      // Fall back to readText() when browser denies read() or lacks rich clipboard permission
     }
   }
 
-  try {
-    const text = await navigator.clipboard.readText();
-    if (text) return { kind: 'text', text };
-  } catch {
-    // ignore
-  }
+  const text = await withTimeout(navigator.clipboard.readText(), Math.min(timeoutMs, 1000));
+  if (text) return { kind: 'text', text };
   return null;
 }
 
@@ -290,7 +321,12 @@ export function stageNativeClipboardChunk(
   const w = desktopWin();
   if (w?.__KESTREL_NATIVE_CLIPBOARD__ && w?.ipc) {
     w.ipc.postMessage(
-      `clipboard_stage_chunk:${batchId}|${isFirst ? '1' : '0'}|${filename}|${dataB64}`
+      `clipboard_stage_chunk:${JSON.stringify({
+        batch_id: batchId,
+        filename,
+        is_first: isFirst,
+        data_b64: dataB64,
+      })}`
     );
   }
 }
@@ -298,19 +334,54 @@ export function stageNativeClipboardChunk(
 export function commitNativeClipboardFiles(batchId: string, filenames: string[]): void {
   const w = desktopWin();
   if (w?.__KESTREL_NATIVE_CLIPBOARD__ && w?.ipc && filenames.length > 0) {
-    w.ipc.postMessage(`clipboard_stage_commit:${batchId}|${filenames.join('\n')}`);
+    w.ipc.postMessage(
+      `clipboard_stage_commit:${JSON.stringify({
+        batch_id: batchId,
+        filenames,
+      })}`
+    );
   }
 }
+
+export function waitForNativeStageResult(
+  batchId: string,
+  timeoutMs = 8000
+): Promise<{ ok: boolean; count: number }> {
+  const w = desktopWin();
+  if (!w?.__KESTREL_NATIVE_CLIPBOARD__ || !w?.ipc) {
+    return Promise.resolve({ ok: false, count: 0 });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: { ok: boolean; count: number }) => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('kestrel-native-clipboard', onEvent as EventListener);
+      window.clearTimeout(timer);
+      resolve(val);
+    };
+    const onEvent = (ev: CustomEvent<NativeClipboardDetail>) => {
+      const d = ev.detail;
+      if (!d || d.kind !== 'stage_result' || d.batch_id !== batchId) return;
+      finish({ ok: d.ok, count: d.count });
+    };
+    const timer = window.setTimeout(() => finish({ ok: false, count: 0 }), timeoutMs);
+    window.addEventListener('kestrel-native-clipboard', onEvent as EventListener);
+  });
+}
+
+const sigEncoder = new TextEncoder();
 
 export function clipboardSignature(item: ClipboardContent): string {
   if (!item) return '';
   if (item.kind === 'text') {
-    return `t:${item.text.length}:${item.text.slice(0, 64)}:${item.text.slice(-32)}`;
+    return `t:${blake3Hex(sigEncoder.encode(item.text))}`;
   }
   if (item.kind === 'files') {
-    return `f:${item.files.map((f) => `${f.name}:${f.size}`).join('|')}`;
+    const raw = item.files.map((f) => `${f.path}\0${f.name}\0${f.size}`).join('\n');
+    return `f:${blake3Hex(sigEncoder.encode(raw))}`;
   }
-  return `i:${item.width}x${item.height}:${item.png_b64.length}:${item.png_b64.slice(0, 48)}:${item.png_b64.slice(-32)}`;
+  return `i:${item.width}x${item.height}:${blake3Hex(sigEncoder.encode(item.png_b64))}`;
 }
 
 export function formatBytes(bytes?: number | null): string {

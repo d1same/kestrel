@@ -66,7 +66,7 @@ import {
   MobileLowerBar,
   RightEdgeScrollWheel,
 } from './MobileOverlayControls';
-import { blake3Hex, fromBase64, toBase64 } from '../lib/crypto';
+import { blake3Hex, createBlake3Hasher, fromBase64, toBase64 } from '../lib/crypto';
 import {
   ClipboardContent,
   NativeClipboardDetail,
@@ -81,6 +81,7 @@ import {
   readNativeClipboardFileChunk,
   setNativeClipboardWatch,
   stageNativeClipboardChunk,
+  waitForNativeStageResult,
 } from '../lib/clipboard';
 import {
   isWebCodecsH264Supported,
@@ -226,6 +227,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [reconnectInSec, setReconnectInSec] = useState<number>(0);
   const [reconnectNonce, setReconnectNonce] = useState<number>(0);
   const [grantedCaps, setGrantedCaps] = useState<Capabilities>(device.capabilities);
+  const grantedCapsRef = useRef<Capabilities>(grantedCaps);
+  grantedCapsRef.current = grantedCaps;
   const [monitors, setMonitors] = useState<MonitorInfo[]>(device.telemetry?.monitors || []);
   const [monitorIdx, setMonitorIdx] = useState<number>(
     initialMonitor !== undefined ? initialMonitor : (savedDevicePrefs.monitorIdx ?? 0)
@@ -558,7 +561,19 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const lastSyncedClipboardRef = useRef<string>('');
   const pasteDispatchChainRef = useRef<Promise<void>>(Promise.resolve());
   const pasteInFlightRef = useRef<number>(0);
-  const clipboardFileUploadRef = useRef<Promise<void> | null>(null);
+  const clipboardFileUploadRef = useRef<Promise<boolean> | null>(null);
+  const clipUploadGenRef = useRef<number>(0);
+  const pendingUploadAcksRef = useRef<
+    Map<string, (ack: { ok: boolean; message: string }) => void>
+  >(new Map());
+  const [pendingRemoteClip, setPendingRemoteClip] = useState<ClipboardContent>(null);
+  const pendingRemoteClipRef = useRef<ClipboardContent>(null);
+  pendingRemoteClipRef.current = pendingRemoteClip;
+  const [remoteOfferedFiles, setRemoteOfferedFiles] = useState<{
+    batchId: string;
+    files: ClipboardFileEntry[];
+    totalBytes: number;
+  } | null>(null);
   const clipDownloadsRef = useRef<
     Map<
       string,
@@ -568,8 +583,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         totalBytes: number;
         receivedBytes: number;
         expectedTransfers: Map<string, string>;
+        hashers: Map<string, { update: (chunk: Uint8Array) => void; digestHex: () => string }>;
+        completedTransfers: Set<string>;
         completedNames: string[];
         seenTransfers: Set<string>;
+        failed: boolean;
       }
     >
   >(new Map());
@@ -581,7 +599,118 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const flashFeedback = (msg: string) => {
     setActionFeedback(msg);
     if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
-    feedbackTimerRef.current = window.setTimeout(() => setActionFeedback(null), 3200);
+    feedbackTimerRef.current = window.setTimeout(() => setActionFeedback(null), 3500);
+  };
+
+  const waitForUploadAck = (
+    transferId: string,
+    timeoutMs = 20000
+  ): Promise<{ ok: boolean; message: string }> =>
+    new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        pendingUploadAcksRef.current.delete(transferId);
+        resolve({ ok: false, message: 'Timed out waiting for host confirmation' });
+      }, timeoutMs);
+      pendingUploadAcksRef.current.set(transferId, (ack) => {
+        window.clearTimeout(timer);
+        resolve(ack);
+      });
+    });
+
+  const disambiguateFilenames = (names: string[]): string[] => {
+    const used = new Set<string>();
+    return names.map((raw) => {
+      const base = raw.replace(/[\\/]/g, '_').trim() || 'file';
+      const lower = base.toLowerCase();
+      if (!used.has(lower)) {
+        used.add(lower);
+        return base;
+      }
+      const dot = base.lastIndexOf('.');
+      const stem = dot > 0 ? base.slice(0, dot) : base;
+      const ext = dot > 0 ? base.slice(dot) : '';
+      for (let n = 2; n < 1000; n++) {
+        const candidate = `${stem} (${n})${ext}`;
+        if (!used.has(candidate.toLowerCase())) {
+          used.add(candidate.toLowerCase());
+          return candidate;
+        }
+      }
+      return `${stem}_${Date.now()}${ext}`;
+    });
+  };
+
+  const extractDroppedFiles = (dt: DataTransfer): { files: File[]; skippedDirs: number } => {
+    const out: File[] = [];
+    let skippedDirs = 0;
+    if (dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i++) {
+        const item = dt.items[i];
+        if (item.kind !== 'file') continue;
+        try {
+          const entry = (
+            item as DataTransferItem & { webkitGetAsEntry?: () => { isDirectory?: boolean } | null }
+          ).webkitGetAsEntry?.();
+          if (entry?.isDirectory) {
+            skippedDirs += 1;
+            continue;
+          }
+        } catch {
+          // ignore entry inspection failures
+        }
+        const f = item.getAsFile();
+        if (f) out.push(f);
+      }
+    }
+    if (out.length === 0 && skippedDirs === 0 && dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i++) {
+        out.push(dt.files[i]);
+      }
+    }
+    return { files: out, skippedDirs };
+  };
+
+  const flushPendingRemoteClipboard = async () => {
+    const item = pendingRemoteClipRef.current;
+    if (!item) return;
+    const ok =
+      item.kind === 'text'
+        ? await copyText(item.text)
+        : item.kind === 'image'
+          ? await copyImagePngBase64(item.png_b64)
+          : false;
+    if (ok) {
+      setPendingRemoteClip(null);
+      flashFeedback(
+        item.kind === 'image'
+          ? 'Copied remote image to clipboard'
+          : 'Copied remote text to clipboard'
+      );
+    }
+  };
+
+  const triggerOfferedFilesDownload = (offer: {
+    batchId: string;
+    files: ClipboardFileEntry[];
+    totalBytes: number;
+  }) => {
+    const sess = sessionRef.current;
+    if (!sess) return;
+    offer.files.forEach((f, idx) => {
+      const tid = `dl_clip_${offer.batchId}_${idx}`;
+      initiatedDownloadsRef.current.add(tid);
+      sess.sendPayload(ChannelId.Files, {
+        kind: 'file_download_req',
+        transfer_id: tid,
+        path: f.path,
+      });
+    });
+    setRemoteOfferedFiles(null);
+    flashFeedback(
+      offer.files.length === 1
+        ? `Downloading ${offer.files[0].name}…`
+        : `Downloading ${offer.files.length} remote files…`
+    );
   };
 
   useEffect(() => {
@@ -809,14 +938,16 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       }
     };
     const onWindowFocus = () => {
-      if (clipboardSyncRef.current && grantedCaps.clipboard && status === 'connected') {
+      if (clipboardSyncRef.current && grantedCapsRef.current.clipboard && status === 'connected') {
         void syncLocalClipboardToRemote(false);
       }
     };
     const onNativeClipboard = (ev: Event) => {
       const d = (ev as CustomEvent<NativeClipboardDetail>).detail;
-      if (!d || d.req_id) return;
-      if (!clipboardSyncRef.current || !grantedCaps.clipboard || status !== 'connected') return;
+      if (!d || ('req_id' in d && d.req_id) || d.kind === 'stage_result') return;
+      if (!clipboardSyncRef.current || !grantedCapsRef.current.clipboard || status !== 'connected') {
+        return;
+      }
       if (d.kind === 'text' && d.text) {
         sendClipboardItemToRemote({ kind: 'text', text: d.text }, false);
       } else if (d.kind === 'image' && d.png_b64) {
@@ -824,12 +955,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           { kind: 'image', png_b64: d.png_b64, width: d.width, height: d.height },
           false
         );
-      } else if (d.kind === 'files' && d.files?.length && grantedCaps.file_transfer) {
+      } else if (d.kind === 'files' && d.files?.length && grantedCapsRef.current.file_transfer) {
         sendClipboardItemToRemote({ kind: 'files', files: d.files }, false);
       }
     };
     const onBrowserPaste = (ev: ClipboardEvent) => {
-      if (!clipboardSyncRef.current || !grantedCaps.clipboard || status !== 'connected') return;
+      if (!clipboardSyncRef.current || !grantedCapsRef.current.clipboard || status !== 'connected') {
+        return;
+      }
       const target = ev.target as HTMLElement | null;
       if (
         target &&
@@ -837,26 +970,101 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       ) {
         return;
       }
+      const sendPasteAfterBrowserSync = () => {
+        if (!hasNativeDesktopClipboard() && !window.isSecureContext && grantedCapsRef.current.input_control && !viewOnly) {
+          const isMacHost = device.os === 'macos';
+          const modCode = isMacHost ? 'MetaLeft' : 'ControlLeft';
+          const modKey = isMacHost ? 'Meta' : 'Control';
+          const sess = sessionRef.current;
+          if (!sess) return;
+          sess.sendPayload(ChannelId.Input, {
+            kind: 'key_event',
+            code: modCode,
+            key: modKey,
+            pressed: true,
+            ctrl: !isMacHost,
+            alt: false,
+            shift: false,
+            meta: isMacHost,
+          });
+          sess.sendPayload(ChannelId.Input, {
+            kind: 'key_event',
+            code: 'KeyV',
+            key: 'v',
+            pressed: true,
+            ctrl: !isMacHost,
+            alt: false,
+            shift: false,
+            meta: isMacHost,
+          });
+          sess.sendPayload(ChannelId.Input, {
+            kind: 'key_event',
+            code: 'KeyV',
+            key: 'v',
+            pressed: false,
+            ctrl: !isMacHost,
+            alt: false,
+            shift: false,
+            meta: isMacHost,
+          });
+          sess.sendPayload(ChannelId.Input, {
+            kind: 'key_event',
+            code: modCode,
+            key: modKey,
+            pressed: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+          });
+        }
+      };
       const items = ev.clipboardData?.items;
-      if (!items) return;
-      for (let i = 0; i < items.length; i++) {
-        const it = items[i];
-        if (it.type.startsWith('image/')) {
-          const blob = it.getAsFile();
-          if (blob) {
-            void imageBlobToPngBase64(blob).then((converted) => {
-              if (converted) {
-                sendClipboardItemToRemote({ kind: 'image', ...converted }, false);
-              }
-            });
-            return;
+      const pastedFiles = ev.clipboardData?.files ? Array.from(ev.clipboardData.files) : [];
+      const nonImageFiles = pastedFiles.filter((f) => !f.type.startsWith('image/'));
+      if (nonImageFiles.length > 0 && grantedCapsRef.current.file_transfer) {
+        ev.preventDefault();
+        void stageBrowserFilesToRemoteClipboard(nonImageFiles, true);
+        return;
+      }
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (it.type.startsWith('image/')) {
+            const blob = it.getAsFile();
+            if (blob) {
+              void imageBlobToPngBase64(blob).then((converted) => {
+                if (converted) {
+                  sendClipboardItemToRemote({ kind: 'image', ...converted }, false);
+                  window.setTimeout(sendPasteAfterBrowserSync, 30);
+                }
+              });
+              return;
+            }
           }
         }
       }
       const text = ev.clipboardData?.getData('text/plain');
       if (text) {
         sendClipboardItemToRemote({ kind: 'text', text }, false);
+        window.setTimeout(sendPasteAfterBrowserSync, 30);
       }
+    };
+    const onWindowDragOver = (e: DragEvent) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')) {
+        e.preventDefault();
+      }
+    };
+    const onWindowDrop = (e: DragEvent) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')) {
+        e.preventDefault();
+      }
+      setCanvasFileDragActive(false);
+      setDragActive(false);
+    };
+    const onWindowDragReset = () => {
+      setCanvasFileDragActive(false);
+      setDragActive(false);
     };
     const watchActive = clipboardSync && grantedCaps.clipboard && status === 'connected';
     setNativeClipboardWatch(watchActive);
@@ -866,6 +1074,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     window.addEventListener('focus', onWindowFocus);
     window.addEventListener('kestrel-native-clipboard', onNativeClipboard);
     window.addEventListener('paste', onBrowserPaste);
+    window.addEventListener('dragover', onWindowDragOver);
+    window.addEventListener('drop', onWindowDrop);
+    window.addEventListener('dragend', onWindowDragReset);
+    window.addEventListener('blur', onWindowDragReset);
     return () => {
       setNativeClipboardWatch(false);
       window.removeEventListener('keydown', onGlobalKey);
@@ -874,6 +1086,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       window.removeEventListener('focus', onWindowFocus);
       window.removeEventListener('kestrel-native-clipboard', onNativeClipboard);
       window.removeEventListener('paste', onBrowserPaste);
+      window.removeEventListener('dragover', onWindowDragOver);
+      window.removeEventListener('drop', onWindowDrop);
+      window.removeEventListener('dragend', onWindowDragReset);
+      window.removeEventListener('blur', onWindowDragReset);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [monitors.length, quality, backgroundOnly, grantedCaps.clipboard, status, clipboardSync]);
@@ -1016,11 +1232,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           clearReconnectTimers();
           reconnectAttemptRef.current = 0;
           hasConnectedOnceRef.current = true;
-          // Reset shell flag on fresh/reconnected E2EE session so the PTY terminal re-opens automatically
+          // Reset shell flag & clipboard dedupe cache on fresh/reconnected E2EE session
           shellOpenedRef.current = false;
+          lastSyncedClipboardRef.current = '';
+          setRemoteOfferedFiles(null);
           setReconnectAttempt(0);
           setReconnectInSec(0);
           setErrorMsg(null);
+          grantedCapsRef.current = caps;
           setGrantedCaps(caps);
           if (mons.length > 0) setMonitors(mons);
           setStatus('connected');
@@ -1110,6 +1329,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       h264Player.close();
       audioPlayer.close();
       // Release any interrupted file/clipboard download buffers across reconnects
+      clipUploadGenRef.current += 1;
+      for (const resolve of pendingUploadAcksRef.current.values()) {
+        resolve({ ok: false, message: 'Session closed' });
+      }
+      pendingUploadAcksRef.current.clear();
       downloadsRef.current.clear();
       initiatedDownloadsRef.current.clear();
       clipDownloadsRef.current.clear();
@@ -1130,6 +1354,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         setReconnectNonce((n) => n + 1);
       } else if (status === 'connected' && sessionRef.current) {
         sessionRef.current.sendPayload(ChannelId.Control, { kind: 'request_keyframe' });
+        if (clipboardSyncRef.current && grantedCapsRef.current.clipboard) {
+          void syncLocalClipboardToRemote(false);
+        }
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -1498,7 +1725,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         break;
       }
       case 'file_chunk': {
-        if (!grantedCaps.file_transfer) break;
+        if (!grantedCapsRef.current.file_transfer) break;
         const MAX_CLIP_BATCH_BYTES = 100 * 1024 * 1024;
         const MAX_MANUAL_DOWNLOAD_BYTES = 256 * 1024 * 1024;
         if (payload.transfer_id.startsWith('cbdl_')) {
@@ -1508,30 +1735,54 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           const batch = clipDownloadsRef.current.get(batchId);
           // Only accept chunks for transfer_ids we explicitly requested for this batch and matching offered filename
           const expectedName = batch?.expectedTransfers.get(payload.transfer_id);
-          if (batch && expectedName) {
+          if (batch && !batch.failed && expectedName) {
             const b64 = payload.data_b64 || '';
-            const approxBytes = Math.ceil((b64.length * 3) / 4);
-            batch.receivedBytes += approxBytes;
+            const rawBytes = b64 ? fromBase64(b64) : new Uint8Array(0);
+            batch.receivedBytes += rawBytes.byteLength;
             if (batch.receivedBytes > MAX_CLIP_BATCH_BYTES) {
+              batch.failed = true;
               clipDownloadsRef.current.delete(batchId);
+              flashFeedback('Copied remote files exceeded 100 MiB safety limit');
               break;
             }
             const isFirst = !batch.seenTransfers.has(payload.transfer_id);
-            if (isFirst) batch.seenTransfers.add(payload.transfer_id);
+            if (isFirst) {
+              batch.seenTransfers.add(payload.transfer_id);
+              batch.hashers.set(payload.transfer_id, createBlake3Hasher());
+            }
+            const hasher = batch.hashers.get(payload.transfer_id);
+            if (hasher && rawBytes.byteLength > 0) {
+              hasher.update(rawBytes);
+            }
             stageNativeClipboardChunk(batchId, expectedName, isFirst, b64);
             if (payload.is_last) {
               batch.expectedTransfers.delete(payload.transfer_id);
-              if (!batch.completedNames.includes(expectedName)) {
-                batch.completedNames.push(expectedName);
-              }
-              if (batch.completedNames.length >= batch.expectedCount) {
-                commitNativeClipboardFiles(batchId, batch.completedNames);
+              const computed = hasher?.digestHex();
+              batch.hashers.delete(payload.transfer_id);
+              if (!payload.blake3_hex || computed !== payload.blake3_hex) {
+                batch.failed = true;
                 clipDownloadsRef.current.delete(batchId);
-                flashFeedback(
-                  batch.completedNames.length === 1
-                    ? `Copied ${batch.completedNames[0]} (${formatBytes(batch.totalBytes)}) — press Ctrl+V locally`
-                    : `Copied ${batch.completedNames.length} remote files (${formatBytes(batch.totalBytes)}) — press Ctrl+V locally`
-                );
+                flashFeedback(`Clipboard integrity error (BLAKE3 mismatch) on ${expectedName}`);
+                break;
+              }
+              batch.completedTransfers.add(payload.transfer_id);
+              batch.completedNames.push(expectedName);
+              if (batch.completedTransfers.size >= batch.expectedCount) {
+                const namesSnapshot = [...batch.completedNames];
+                const totalSnap = batch.totalBytes;
+                clipDownloadsRef.current.delete(batchId);
+                commitNativeClipboardFiles(batchId, namesSnapshot);
+                void waitForNativeStageResult(batchId, 8000).then((res) => {
+                  if (res.ok) {
+                    flashFeedback(
+                      namesSnapshot.length === 1
+                        ? `Copied ${namesSnapshot[0]} (${formatBytes(totalSnap)}) — paste locally with Ctrl+V or Right-Click`
+                        : `Copied ${namesSnapshot.length} remote files (${formatBytes(totalSnap)}) — paste locally with Ctrl+V or Right-Click`
+                    );
+                  } else {
+                    flashFeedback('Could not place copied remote files onto local clipboard');
+                  }
+                });
               }
             }
           }
@@ -1589,18 +1840,40 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           const a = document.createElement('a');
           a.href = url;
           a.download = rec.filename;
+          a.style.display = 'none';
+          document.body.appendChild(a);
           a.click();
+          document.body.removeChild(a);
           window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
           setFileStatus(`Downloaded ${rec.filename} (BLAKE3 verified)`);
         }
         break;
       }
       case 'file_transfer_ack': {
-        if (payload.transfer_id.startsWith('cbup_')) {
+        const ackResolver = pendingUploadAcksRef.current.get(payload.transfer_id);
+        if (ackResolver) {
+          pendingUploadAcksRef.current.delete(payload.transfer_id);
+          ackResolver({ ok: payload.ok, message: payload.message });
+        }
+        if (payload.transfer_id.startsWith('cbdl_')) {
           if (!payload.ok) {
+            const rest = payload.transfer_id.slice('cbdl_'.length);
+            const sep = rest.lastIndexOf('_');
+            const batchId = sep > 0 ? rest.slice(0, sep) : rest;
+            clipDownloadsRef.current.delete(batchId);
+            flashFeedback(`Remote clipboard file error: ${payload.message}`);
+          }
+          break;
+        }
+        if (payload.transfer_id.startsWith('cbup_') || payload.transfer_id.startsWith('cbd_')) {
+          if (!payload.ok && !ackResolver) {
             flashFeedback(`Clipboard file sync error: ${payload.message}`);
           }
           break;
+        }
+        if (!payload.ok) {
+          downloadsRef.current.delete(payload.transfer_id);
+          initiatedDownloadsRef.current.delete(payload.transfer_id);
         }
         setFileStatus(payload.ok ? `OK: ${payload.message}` : `Failed: ${payload.message}`);
         if (payload.ok) {
@@ -1619,12 +1892,16 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       }
       case 'clipboard_sync': {
         if (clipboardSyncRef.current && payload.text) {
-          const sig = clipboardSignature({ kind: 'text', text: payload.text });
+          const item: ClipboardContent = { kind: 'text', text: payload.text };
+          const sig = clipboardSignature(item);
           if (sig !== lastSyncedClipboardRef.current) {
             lastSyncedClipboardRef.current = sig;
             void copyText(payload.text).then((ok) => {
-              if (!ok) {
-                flashFeedback('Remote clipboard ready — click canvas to sync');
+              if (ok) {
+                setPendingRemoteClip(null);
+              } else {
+                setPendingRemoteClip(item);
+                flashFeedback('Remote text ready — click canvas or banner to copy');
               }
             });
           }
@@ -1633,23 +1910,26 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       }
       case 'clipboard_image': {
         if (clipboardSyncRef.current && payload.png_b64) {
-          const sig = clipboardSignature({
+          const item: ClipboardContent = {
             kind: 'image',
             png_b64: payload.png_b64,
             width: payload.width,
             height: payload.height,
-          });
+          };
+          const sig = clipboardSignature(item);
           if (sig !== lastSyncedClipboardRef.current) {
             lastSyncedClipboardRef.current = sig;
             void copyImagePngBase64(payload.png_b64).then((ok) => {
               if (ok) {
+                setPendingRemoteClip(null);
                 flashFeedback(
                   payload.width && payload.height
                     ? `Copied remote image (${payload.width}×${payload.height})`
                     : 'Copied remote image to clipboard'
                 );
               } else {
-                flashFeedback('Remote image received — allow clipboard permission to copy');
+                setPendingRemoteClip(item);
+                flashFeedback('Remote image ready — click canvas or banner to copy');
               }
             });
           }
@@ -1659,15 +1939,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       case 'clipboard_files_offer': {
         if (
           clipboardSyncRef.current &&
-          grantedCaps.clipboard &&
-          grantedCaps.file_transfer &&
+          grantedCapsRef.current.clipboard &&
+          grantedCapsRef.current.file_transfer &&
           payload.files?.length &&
-          payload.files.length <= 25
+          payload.files.length <= 20
         ) {
           const sig = clipboardSignature({ kind: 'files', files: payload.files });
           if (sig !== lastSyncedClipboardRef.current) {
-            const totalBytes = payload.files.reduce((sum, f) => sum + (f.size || 0), 0);
-            if (totalBytes <= 0 || totalBytes > 100 * 1024 * 1024) {
+            const totalBytes = payload.files.reduce((sum, f) => sum + Math.max(0, f.size || 0), 0);
+            if (totalBytes < 0 || totalBytes > 100 * 1024 * 1024) {
               break;
             }
             lastSyncedClipboardRef.current = sig;
@@ -1679,9 +1959,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               if (clipDownloadsRef.current.size >= 4) {
                 clipDownloadsRef.current.clear();
               }
+              const uniqueNames = disambiguateFilenames(payload.files.map((f) => f.name));
               const expectedTransfers = new Map<string, string>();
-              payload.files.forEach((f, idx) => {
-                expectedTransfers.set(`cbdl_${payload.batch_id}_${idx}`, f.name);
+              payload.files.forEach((_f, idx) => {
+                expectedTransfers.set(`cbdl_${payload.batch_id}_${idx}`, uniqueNames[idx]);
               });
               clipDownloadsRef.current.set(payload.batch_id, {
                 batchId: payload.batch_id,
@@ -1689,8 +1970,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 totalBytes,
                 receivedBytes: 0,
                 expectedTransfers,
+                hashers: new Map(),
+                completedTransfers: new Set(),
                 completedNames: [],
                 seenTransfers: new Set(),
+                failed: false,
               });
               flashFeedback(
                 payload.files.length === 1
@@ -1705,8 +1989,13 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 });
               });
             } else {
+              setRemoteOfferedFiles({
+                batchId: payload.batch_id,
+                files: payload.files,
+                totalBytes,
+              });
               flashFeedback(
-                `Remote copied ${payload.files.length} file(s) — open Files tab to download`
+                `Remote copied ${payload.files.length} file${payload.files.length === 1 ? '' : 's'} (${formatBytes(totalBytes)}) — click Download`
               );
             }
           }
@@ -1875,6 +2164,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (performance.now() - lastTouchTimeRef.current < 500) return;
+    if (pendingRemoteClipRef.current) {
+      void flushPendingRemoteClipboard();
+    }
     const { x, y } = normCoords(e);
     if (laserMode) {
       setLaserDot({ x, y });
@@ -1950,6 +2242,22 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     if (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'm') return;
     if (e.ctrlKey && e.shiftKey && ['h', 'l'].includes(e.key.toLowerCase())) return;
     if (e.ctrlKey && e.altKey && ['1', '2', '3', '4'].includes(e.key)) return;
+    const isPasteShortcut =
+      ((e.ctrlKey || e.metaKey) && (e.code === 'KeyV' || e.key.toLowerCase() === 'v')) ||
+      (e.shiftKey && e.code === 'Insert');
+    // In plain HTTP browser mode (no native Desktop IPC and no navigator.clipboard), let the
+    // browser's native `paste` event fire so `onBrowserPaste` receives text/image/file data!
+    if (
+      pressed &&
+      !e.repeat &&
+      isPasteShortcut &&
+      clipboardSyncRef.current &&
+      grantedCapsRef.current.clipboard &&
+      !hasNativeDesktopClipboard() &&
+      !window.isSecureContext
+    ) {
+      return;
+    }
     e.preventDefault();
     const keyPayload: E2eePayload = {
       kind: 'key_event',
@@ -1962,26 +2270,27 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       meta: e.metaKey,
     };
     // Before sending Ctrl+V / Cmd+V / Shift+Insert to the remote PC, sync any updated local text OR
-    // image clipboard FIRST and serialize ALL subsequent key events (including KeyV up, Control/Meta
+    // image/file clipboard FIRST and serialize ALL subsequent key events (including KeyV up, Control/Meta
     // up, and trailing Enter) behind the paste chain so rapid synthetic dictation tools (e.g. Whisper)
     // never let Ctrl UP overtake the delayed V DOWN and type a bare 'v'!
-    const isPasteShortcut =
-      ((e.ctrlKey || e.metaKey) && (e.code === 'KeyV' || e.key.toLowerCase() === 'v')) ||
-      (e.shiftKey && e.code === 'Insert');
-    if (pressed && isPasteShortcut && clipboardSyncRef.current && grantedCaps.clipboard) {
+    if (pressed && !e.repeat && isPasteShortcut && clipboardSyncRef.current && grantedCapsRef.current.clipboard) {
       pasteInFlightRef.current += 1;
       pasteDispatchChainRef.current = pasteDispatchChainRef.current
         .then(async () => {
           const pushed = await syncLocalClipboardToRemote(false);
           if (clipboardFileUploadRef.current) {
             // Wait cleanly for copied local file(s) to finish staging onto remote OS clipboard before Ctrl+V!
-            await Promise.race([
+            const uploadOk = await Promise.race([
               clipboardFileUploadRef.current,
-              new Promise((r) => window.setTimeout(r, 8000)),
+              new Promise<boolean>((r) => window.setTimeout(() => r(false), 15000)),
             ]);
+            if (!uploadOk) {
+              return;
+            }
           }
           if (pushed) {
-            await new Promise((r) => window.setTimeout(r, 45));
+            // Host ClipboardBarrier guarantees exact write-before-paste ordering; small 20ms yield ensures framing flush
+            await new Promise((r) => window.setTimeout(r, 20));
           }
           sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
         })
@@ -2004,80 +2313,326 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     sessionRef.current?.sendPayload(ChannelId.Input, keyPayload);
   };
 
-  const handleFileUpload = async (fileList: FileList | null, destDirOverride?: string) => {
+  const handleFileUpload = async (
+    fileList: FileList | File[] | null,
+    destDirOverride?: string
+  ) => {
     if (!fileList || fileList.length === 0 || !sessionRef.current) return;
-    const filesToSend = Array.from(fileList);
+    if (!grantedCapsRef.current.file_transfer) {
+      flashFeedback('File transfer permission is disabled on this host');
+      return;
+    }
+    const filesToSend = Array.isArray(fileList) ? fileList : Array.from(fileList);
     const destDir = destDirOverride ?? currentPathRef.current;
     const isCanvasDrop = Boolean(destDirOverride);
-    let sentCount = 0;
+    let okCount = 0;
+    let lastOkMsg = '';
+    let lastErrMsg = '';
+    const chunkSize = 160 * 1024;
 
-    for (const file of filesToSend) {
+    for (let idx = 0; idx < filesToSend.length; idx++) {
+      const file = filesToSend[idx];
       const sessStart = sessionRef.current;
       if (!sessStart) break;
-      const buf = new Uint8Array(await file.arrayBuffer());
-      const transferId = `up_${Date.now()}_${sentCount}`;
-      const digest = blake3Hex(buf);
-      setFileStatus(`Encrypting & uploading ${file.name}...`);
+      const transferId = `up_${Date.now()}_${idx}`;
+      const ackPromise = waitForUploadAck(transferId, 30000);
+      setFileStatus(`Encrypting & uploading ${file.name}…`);
       if (isCanvasDrop) {
-        flashFeedback(`Sending ${file.name} to remote Desktop…`);
+        flashFeedback(`Sending ${file.name} (${formatBytes(file.size)})…`);
       }
       sessStart.sendPayload(ChannelId.Files, {
         kind: 'file_upload_start',
         transfer_id: transferId,
         dest_dir: destDir,
         filename: file.name,
-        total_size: buf.length,
+        total_size: file.size,
       });
 
-      const chunkSize = 160 * 1024;
-      for (let off = 0; off < buf.length || (buf.length === 0 && off === 0); off += chunkSize) {
+      const hasher = createBlake3Hasher();
+      let aborted = false;
+      for (let off = 0; off < file.size || (file.size === 0 && off === 0); off += chunkSize) {
         const sess: E2eeRemoteSession | null = sessionRef.current;
-        if (!sess) break;
+        if (!sess) {
+          aborted = true;
+          break;
+        }
         // Pace chunks against WebSocket backpressure so large uploads never freeze the UI or drop the WS
         while (sess.bufferedAmount > 1_500_000 && sessionRef.current === sess) {
           await new Promise((r) => window.setTimeout(r, 25));
         }
-        if (sessionRef.current !== sess) break;
-        const slice = buf.subarray(off, Math.min(buf.length, off + chunkSize));
-        const isLast = off + chunkSize >= buf.length;
+        if (sessionRef.current !== sess) {
+          aborted = true;
+          break;
+        }
+        const end = Math.min(file.size, off + chunkSize);
+        const slice =
+          file.size === 0
+            ? new Uint8Array(0)
+            : new Uint8Array(await file.slice(off, end).arrayBuffer());
+        if (slice.byteLength > 0) {
+          hasher.update(slice);
+        }
+        const isLast = end >= file.size;
         sess.sendPayload(ChannelId.Files, {
           kind: 'file_chunk',
           transfer_id: transferId,
           filename: file.name,
           offset: off,
-          total_size: buf.length,
+          total_size: file.size,
           data_b64: toBase64(slice),
-          blake3_hex: isLast ? digest : null,
+          blake3_hex: isLast ? hasher.digestHex() : null,
           is_last: isLast,
         });
-        if (buf.length > chunkSize && !isLast) {
-          const pct = Math.min(99, Math.round(((off + slice.length) / buf.length) * 100));
-          setFileStatus(`Uploading ${file.name} (${pct}%)...`);
+        if (file.size > chunkSize && !isLast) {
+          const pct = Math.min(99, Math.round((end / file.size) * 100));
+          setFileStatus(`Uploading ${file.name} (${pct}%)…`);
           await new Promise((r) => window.setTimeout(r, 0));
         }
-        if (buf.length === 0) break;
+        if (file.size === 0) break;
       }
-      sentCount += 1;
+      if (aborted) break;
+      const ack = await ackPromise;
+      if (ack.ok) {
+        okCount += 1;
+        lastOkMsg = ack.message;
+      } else {
+        lastErrMsg = ack.message;
+      }
     }
 
-    if (isCanvasDrop && sentCount > 0) {
+    if (isCanvasDrop) {
+      if (okCount > 0) {
+        flashFeedback(
+          okCount === 1
+            ? `${filesToSend[0].name} sent (${lastOkMsg || 'saved on remote PC'})`
+            : `Sent ${okCount} files (${lastOkMsg || 'saved on remote PC'})`
+        );
+      } else if (lastErrMsg) {
+        flashFeedback(`Upload failed: ${lastErrMsg}`);
+      }
+    }
+  };
+
+  /**
+   * Streams browser `File` objects directly into `__kestrel_clipboard__/<batch>/`, verifies each
+   * file's BLAKE3 + host `file_transfer_ack`, commits them to the remote OS file clipboard, and
+   * optionally clicks the exact drop coordinate `(nx, ny)` and injects Ctrl+V / Cmd+V so dropping
+   * a file onto ANY open remote Explorer/Finder folder, Desktop, or app drops it right there!
+   */
+  const stageBrowserFilesToRemoteClipboard = async (
+    droppedFiles: File[],
+    autoPasteAtDrop: boolean,
+    dropPt?: { x: number; y: number } | null
+  ): Promise<boolean> => {
+    const sess0 = sessionRef.current;
+    if (!sess0 || droppedFiles.length === 0) return false;
+    const totalBytes = droppedFiles.reduce((acc, f) => acc + f.size, 0);
+    const batchId = `drop_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const uniqueNames = disambiguateFilenames(droppedFiles.map((f) => f.name));
+    const chunkSize = 160 * 1024;
+    const stagedNames: string[] = [];
+
+    flashFeedback(
+      droppedFiles.length === 1
+        ? `Dropping ${droppedFiles[0].name} (${formatBytes(totalBytes)}) into remote window…`
+        : `Dropping ${droppedFiles.length} files (${formatBytes(totalBytes)}) into remote window…`
+    );
+
+    for (let i = 0; i < droppedFiles.length; i++) {
+      const file = droppedFiles[i];
+      const safeName = uniqueNames[i];
+      const curSess = sessionRef.current;
+      if (!curSess) return false;
+      const transferId = `cbd_${batchId}_${i}`;
+      const ackPromise = waitForUploadAck(transferId, 30000);
+      curSess.sendPayload(ChannelId.Files, {
+        kind: 'file_upload_start',
+        transfer_id: transferId,
+        dest_dir: `__kestrel_clipboard__/${batchId}`,
+        filename: safeName,
+        total_size: file.size,
+      });
+
+      const hasher = createBlake3Hasher();
+      let aborted = false;
+      for (let off = 0; off < file.size || (file.size === 0 && off === 0); off += chunkSize) {
+        const activeSess = sessionRef.current;
+        if (!activeSess) {
+          aborted = true;
+          break;
+        }
+        while (activeSess.bufferedAmount > 1_500_000 && sessionRef.current === activeSess) {
+          await new Promise((r) => window.setTimeout(r, 25));
+        }
+        if (sessionRef.current !== activeSess) {
+          aborted = true;
+          break;
+        }
+        const end = Math.min(file.size, off + chunkSize);
+        const slice =
+          file.size === 0
+            ? new Uint8Array(0)
+            : new Uint8Array(await file.slice(off, end).arrayBuffer());
+        if (slice.byteLength > 0) {
+          hasher.update(slice);
+        }
+        const isLast = end >= file.size;
+        activeSess.sendPayload(ChannelId.Files, {
+          kind: 'file_chunk',
+          transfer_id: transferId,
+          filename: safeName,
+          offset: off,
+          total_size: file.size,
+          data_b64: toBase64(slice),
+          blake3_hex: isLast ? hasher.digestHex() : null,
+          is_last: isLast,
+        });
+        if (file.size === 0) break;
+      }
+      if (aborted) return false;
+      const ack = await ackPromise;
+      if (!ack.ok) {
+        flashFeedback(`Drop failed on ${safeName}: ${ack.message}`);
+        return false;
+      }
+      stagedNames.push(safeName);
+    }
+
+    const finalSess = sessionRef.current;
+    if (!finalSess || stagedNames.length === 0) return false;
+    finalSess.sendPayload(ChannelId.Clipboard, {
+      kind: 'clipboard_files_stage',
+      batch_id: batchId,
+      filenames: stagedNames,
+    });
+
+    if (autoPasteAtDrop && grantedCapsRef.current.input_control && !viewOnly) {
+      // Focus the exact remote folder/window/Desktop under the drop point, then send Ctrl+V / Cmd+V!
+      // Host InputController automatically waits on ClipboardBarrier until CF_HDROP / Finder pasteboard commits.
+      if (dropPt) {
+        finalSess.sendPayload(ChannelId.Input, { kind: 'mouse_move', x: dropPt.x, y: dropPt.y });
+        finalSess.sendPayload(ChannelId.Input, {
+          kind: 'mouse_button',
+          button: 'left',
+          pressed: true,
+          x: dropPt.x,
+          y: dropPt.y,
+        });
+        finalSess.sendPayload(ChannelId.Input, {
+          kind: 'mouse_button',
+          button: 'left',
+          pressed: false,
+          x: dropPt.x,
+          y: dropPt.y,
+        });
+        await new Promise((r) => window.setTimeout(r, 70));
+      } else {
+        await new Promise((r) => window.setTimeout(r, 30));
+      }
+      const s = sessionRef.current;
+      if (s) {
+        const isMacHost = device.os === 'macos';
+        const modCode = isMacHost ? 'MetaLeft' : 'ControlLeft';
+        const modKey = isMacHost ? 'Meta' : 'Control';
+        s.sendPayload(ChannelId.Input, {
+          kind: 'key_event',
+          code: modCode,
+          key: modKey,
+          pressed: true,
+          ctrl: !isMacHost,
+          alt: false,
+          shift: false,
+          meta: isMacHost,
+        });
+        s.sendPayload(ChannelId.Input, {
+          kind: 'key_event',
+          code: 'KeyV',
+          key: 'v',
+          pressed: true,
+          ctrl: !isMacHost,
+          alt: false,
+          shift: false,
+          meta: isMacHost,
+        });
+        s.sendPayload(ChannelId.Input, {
+          kind: 'key_event',
+          code: 'KeyV',
+          key: 'v',
+          pressed: false,
+          ctrl: !isMacHost,
+          alt: false,
+          shift: false,
+          meta: isMacHost,
+        });
+        s.sendPayload(ChannelId.Input, {
+          kind: 'key_event',
+          code: modCode,
+          key: modKey,
+          pressed: false,
+          ctrl: false,
+          alt: false,
+          shift: false,
+          meta: false,
+        });
+      }
       flashFeedback(
-        sentCount === 1
-          ? `Sent ${filesToSend[0].name} to remote Desktop`
-          : `Sent ${sentCount} files to remote Desktop`
+        stagedNames.length === 1
+          ? `Dropped ${stagedNames[0]} into remote window`
+          : `Dropped ${stagedNames.length} files into remote window`
+      );
+    } else {
+      flashFeedback(
+        stagedNames.length === 1
+          ? `Ready to paste ${stagedNames[0]} on remote PC`
+          : `Ready to paste ${stagedNames.length} files on remote PC`
       );
     }
+    return true;
+  };
+
+  const handleCanvasDropFiles = async (
+    droppedFiles: File[],
+    skippedDirs: number,
+    dropPt: { x: number; y: number } | null
+  ) => {
+    if (droppedFiles.length === 0) {
+      if (skippedDirs > 0) {
+        flashFeedback('Folders cannot be dragged directly yet — zip the folder or drop individual files');
+      }
+      return;
+    }
+    if (skippedDirs > 0) {
+      flashFeedback(`Skipped ${skippedDirs} folder${skippedDirs === 1 ? '' : 's'} — transferring files…`);
+    }
+    const totalBytes = droppedFiles.reduce((acc, f) => acc + f.size, 0);
+    // True RDP-style drop directly into the open remote Explorer/Finder folder, Desktop, or app
+    if (
+      grantedCapsRef.current.clipboard &&
+      grantedCapsRef.current.file_transfer &&
+      grantedCapsRef.current.input_control &&
+      !viewOnly &&
+      dropPt &&
+      droppedFiles.length <= 20 &&
+      totalBytes <= 100 * 1024 * 1024
+    ) {
+      const ok = await stageBrowserFilesToRemoteClipboard(droppedFiles, true, dropPt);
+      if (ok) return;
+    }
+    // Fallback for >100 MiB files, view-only mode, or disabled clipboard: stream to remote Desktop
+    await handleFileUpload(droppedFiles, '~/Desktop');
   };
 
   const uploadLocalClipboardFilesToRemote = (
     clipFiles: ClipboardFileEntry[],
     manual: boolean
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const sess = sessionRef.current;
-    if (!sess || clipFiles.length === 0) return Promise.resolve();
+    if (!sess || clipFiles.length === 0) return Promise.resolve(false);
+    const myGen = ++clipUploadGenRef.current;
     const totalBytes = clipFiles.reduce((acc, f) => acc + (f.size || 0), 0);
     const batchId = `lcb_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-    const task = (async () => {
+    const uniqueNames = disambiguateFilenames(clipFiles.map((f) => f.name));
+    const task = (async (): Promise<boolean> => {
       if (manual || totalBytes > 512 * 1024) {
         flashFeedback(
           clipFiles.length === 1
@@ -2088,51 +2643,70 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       const stagedNames: string[] = [];
       const chunkSize = 160 * 1024;
       for (let i = 0; i < clipFiles.length; i++) {
+        if (clipUploadGenRef.current !== myGen) return false;
         const f = clipFiles[i];
+        const safeName = uniqueNames[i];
         const curSess = sessionRef.current;
-        if (!curSess) return;
+        if (!curSess) return false;
         const transferId = `cbup_${batchId}_${i}`;
+        const ackPromise = waitForUploadAck(transferId, 30000);
         curSess.sendPayload(ChannelId.Files, {
           kind: 'file_upload_start',
           transfer_id: transferId,
           dest_dir: `__kestrel_clipboard__/${batchId}`,
-          filename: f.name,
+          filename: safeName,
           total_size: f.size,
         });
 
+        const hasher = createBlake3Hasher();
         let offset = 0;
         let failed = false;
         while (true) {
+          if (clipUploadGenRef.current !== myGen) return false;
           const activeSess = sessionRef.current;
-          if (!activeSess) return;
+          if (!activeSess) return false;
           while (activeSess.bufferedAmount > 1_500_000 && sessionRef.current === activeSess) {
             await new Promise((r) => window.setTimeout(r, 25));
           }
+          if (clipUploadGenRef.current !== myGen || sessionRef.current !== activeSess) return false;
           const chunk = await readNativeClipboardFileChunk(f.path, offset, chunkSize);
           if (chunk.error) {
+            flashFeedback(`Clipboard file read error (${f.name}): ${chunk.error}`);
             failed = true;
             break;
           }
           const b64 = chunk.data_b64 || '';
-          const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
-          const rawLen = b64.length > 0 ? Math.floor((b64.length * 3) / 4) - pad : 0;
+          const rawBytes = b64 ? fromBase64(b64) : new Uint8Array(0);
+          if (rawBytes.byteLength > 0) {
+            hasher.update(rawBytes);
+          }
           activeSess.sendPayload(ChannelId.Files, {
             kind: 'file_chunk',
             transfer_id: transferId,
-            filename: f.name,
+            filename: safeName,
             offset,
             total_size: f.size,
-            data_b64: chunk.data_b64,
-            blake3_hex: null,
+            data_b64: b64,
+            blake3_hex: chunk.eof ? hasher.digestHex() : null,
             is_last: chunk.eof,
           });
-          offset += rawLen;
+          offset += rawBytes.byteLength;
           if (chunk.eof) break;
         }
-        if (!failed) {
-          stagedNames.push(f.name);
+        if (failed) {
+          lastSyncedClipboardRef.current = '';
+          return false;
         }
+        const ack = await ackPromise;
+        if (clipUploadGenRef.current !== myGen) return false;
+        if (!ack.ok) {
+          lastSyncedClipboardRef.current = '';
+          flashFeedback(`Clipboard file sync error: ${ack.message}`);
+          return false;
+        }
+        stagedNames.push(safeName);
       }
+      if (clipUploadGenRef.current !== myGen) return false;
       if (stagedNames.length > 0 && sessionRef.current) {
         sessionRef.current.sendPayload(ChannelId.Clipboard, {
           kind: 'clipboard_files_stage',
@@ -2141,10 +2715,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         });
         flashFeedback(
           stagedNames.length === 1
-            ? `Ready to Ctrl+V ${stagedNames[0]} on remote PC`
-            : `Ready to Ctrl+V ${stagedNames.length} files on remote PC`
+            ? `Ready to paste ${stagedNames[0]} on remote PC (Ctrl+V or Right-Click)`
+            : `Ready to paste ${stagedNames.length} files on remote PC (Ctrl+V or Right-Click)`
         );
+        return true;
       }
+      return false;
     })();
 
     const tracked = task.finally(() => {
@@ -2162,20 +2738,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     if (!manual && sig === lastSyncedClipboardRef.current) {
       return false;
     }
-    lastSyncedClipboardRef.current = sig;
     if (item.kind === 'text') {
       sessionRef.current.sendPayload(ChannelId.Clipboard, {
         kind: 'clipboard_sync',
         text: item.text,
       });
+      lastSyncedClipboardRef.current = sig;
       if (manual) flashFeedback('Clipboard text sent to remote PC');
       return true;
     }
     if (item.kind === 'files') {
-      if (!grantedCaps.file_transfer) {
+      if (!grantedCapsRef.current.file_transfer) {
         if (manual) flashFeedback('File transfer permission is disabled on this host');
         return false;
       }
+      lastSyncedClipboardRef.current = sig;
       void uploadLocalClipboardFilesToRemote(item.files, manual);
       return true;
     }
@@ -2185,6 +2762,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       width: item.width,
       height: item.height,
     });
+    lastSyncedClipboardRef.current = sig;
     if (manual) {
       flashFeedback(
         item.width && item.height
@@ -2197,7 +2775,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   const syncLocalClipboardToRemote = async (manual = false): Promise<boolean> => {
     try {
-      const item = await readLocalClipboard(true, manual ? 600 : 220);
+      const item = await readLocalClipboard(true, manual ? 2500 : 2000);
       if (item) {
         return sendClipboardItemToRemote(item, manual);
       }
@@ -3875,6 +4453,61 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           {actionFeedback}
         </div>
       )}
+      {!backgroundOnly && pendingRemoteClip && (
+        <div className="absolute top-28 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#131822]/98 border border-cyan-500/40 text-xs text-slate-100 shadow-xl">
+          <Clipboard className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+          <span>
+            {pendingRemoteClip.kind === 'image'
+              ? 'Remote image ready to copy'
+              : 'Remote text ready to copy'}
+          </span>
+          <button
+            type="button"
+            onClick={() => void flushPendingRemoteClipboard()}
+            className="px-2.5 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-[#0B0E14] font-semibold text-[11px] transition"
+          >
+            Copy Now
+          </button>
+          <button
+            type="button"
+            onClick={() => setPendingRemoteClip(null)}
+            className="text-slate-400 hover:text-white"
+            aria-label="Dismiss clipboard prompt"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {!backgroundOnly && remoteOfferedFiles && (
+        <div className="absolute bottom-5 right-5 z-30 flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#131822]/98 border border-cyan-500/40 text-xs text-slate-100 shadow-2xl max-w-md">
+          <Download className="w-4 h-4 text-cyan-400 shrink-0" />
+          <div className="min-w-0">
+            <div className="font-medium truncate">
+              {remoteOfferedFiles.files.length === 1
+                ? remoteOfferedFiles.files[0].name
+                : `${remoteOfferedFiles.files.length} copied files`}
+            </div>
+            <div className="text-[10px] text-slate-400">
+              Copied on {device.name} · {formatBytes(remoteOfferedFiles.totalBytes)}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => triggerOfferedFilesDownload(remoteOfferedFiles)}
+            className="px-2.5 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-[#0B0E14] font-semibold text-[11px] shrink-0 transition"
+          >
+            Download
+          </button>
+          <button
+            type="button"
+            onClick={() => setRemoteOfferedFiles(null)}
+            className="text-slate-400 hover:text-white shrink-0"
+            aria-label="Dismiss remote files"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
       {!backgroundOnly && dictating && (
         <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#131822]/95 border border-red-500/40 text-xs text-zinc-100 shadow-xl max-w-md">
           <Mic className="w-3.5 h-3.5 text-red-400 animate-pulse shrink-0" />
@@ -3899,19 +4532,32 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             if (!grantedCaps.file_transfer || status !== 'connected') return;
             if (Array.from(e.dataTransfer.types).includes('Files')) {
               e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
               setCanvasFileDragActive(true);
             }
           }}
           onDragLeave={(e) => {
-            if (e.currentTarget === e.target) setCanvasFileDragActive(false);
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setCanvasFileDragActive(false);
+            }
           }}
           onDrop={(e) => {
+            setCanvasFileDragActive(false);
             if (!grantedCaps.file_transfer || status !== 'connected') return;
-            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-              e.preventDefault();
-              setCanvasFileDragActive(false);
-              void handleFileUpload(e.dataTransfer.files, '~/Desktop');
+            e.preventDefault();
+            const { files: droppedFiles, skippedDirs } = extractDroppedFiles(e.dataTransfer);
+            let dropPt: { x: number; y: number } | null = null;
+            const canvas = canvasRef.current;
+            if (canvas) {
+              const rect = canvas.getBoundingClientRect();
+              if (rect.width > 0 && rect.height > 0) {
+                dropPt = {
+                  x: Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)),
+                  y: Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height)),
+                };
+              }
             }
+            void handleCanvasDropFiles(droppedFiles, skippedDirs, dropPt);
           }}
           className={`flex-1 flex bg-[#06080D] relative p-0 ${
             displayDims.overflows
@@ -3923,7 +4569,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <div className="pointer-events-none absolute inset-4 z-30 rounded-2xl border-2 border-dashed border-cyan-400 bg-[#0B0E14]/85 backdrop-blur-sm flex flex-col items-center justify-center gap-2 text-center shadow-2xl">
               <Upload className="w-8 h-8 text-cyan-400" />
               <div className="text-sm font-semibold text-white">
-                Drop files to send to {device.name}&apos;s Desktop
+                {grantedCaps.clipboard && grantedCaps.input_control && !viewOnly
+                  ? `Drop files right into ${device.name}'s open folder or window`
+                  : `Drop files to send to ${device.name}'s Desktop`}
               </div>
               <div className="text-xs text-slate-400">
                 Encrypted end-to-end (BLAKE3 verified)
@@ -4204,26 +4852,45 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   </div>
                   <label
                     onDragOver={(e) => {
+                      if (!grantedCaps.file_transfer) return;
                       e.preventDefault();
                       setDragActive(true);
                     }}
-                    onDragLeave={() => setDragActive(false)}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setDragActive(false);
+                      }
+                    }}
                     onDrop={(e) => {
                       e.preventDefault();
                       setDragActive(false);
-                      void handleFileUpload(e.dataTransfer.files);
+                      if (!grantedCaps.file_transfer) return;
+                      const { files: droppedFiles, skippedDirs } = extractDroppedFiles(e.dataTransfer);
+                      if (skippedDirs > 0 && droppedFiles.length === 0) {
+                        setFileStatus('Folders cannot be uploaded directly — zip the folder or choose files');
+                        return;
+                      }
+                      void handleFileUpload(droppedFiles);
                     }}
-                    className={`block p-4 rounded-xl border border-dashed bg-[#0B0E14] text-center cursor-pointer transition ${
-                      dragActive
-                        ? 'border-cyan-400 bg-cyan-500/10'
-                        : 'border-[#334155] hover:border-cyan-400/60'
+                    className={`block p-4 rounded-xl border border-dashed bg-[#0B0E14] text-center transition ${
+                      !grantedCaps.file_transfer
+                        ? 'opacity-50 cursor-not-allowed border-[#334155]'
+                        : dragActive
+                          ? 'cursor-pointer border-cyan-400 bg-cyan-500/10'
+                          : 'cursor-pointer border-[#334155] hover:border-cyan-400/60'
                     }`}
                   >
                     <Upload className="w-5 h-5 text-cyan-400 mx-auto mb-1" />
-                    <span className="text-xs text-slate-300 block">Drop or click for E2EE upload</span>
+                    <span className="text-xs text-slate-300 block">
+                      {grantedCaps.file_transfer
+                        ? 'Drop or click for E2EE upload'
+                        : 'File transfer disabled on this host'}
+                    </span>
                     <span className="text-[10px] text-slate-500">BLAKE3 verified chunked transfer</span>
                     <input
                       type="file"
+                      multiple
+                      disabled={!grantedCaps.file_transfer}
                       className="hidden"
                       onChange={(e) => {
                         void handleFileUpload(e.target.files);

@@ -31,6 +31,19 @@ export function blake3Hex(data: Uint8Array): string {
   return bytesToHex(blake3(data));
 }
 
+export function createBlake3Hasher(): {
+  update: (chunk: Uint8Array) => void;
+  digestHex: () => string;
+} {
+  const h = blake3.create();
+  return {
+    update: (chunk: Uint8Array) => {
+      h.update(chunk);
+    },
+    digestHex: () => bytesToHex(h.digest()),
+  };
+}
+
 export function handshakeTranscript(
   sessionId: string,
   clientEphPubB64: string,

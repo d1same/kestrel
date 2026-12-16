@@ -493,6 +493,13 @@ fn send_wol_local(mac_str: &str) {
     }
 }
 
+enum ClipboardWorkerCmd {
+    WriteText { seq: u64, text: String },
+    WriteImage { seq: u64, png_b64: String },
+    StageFiles { seq: u64, batch_id: String, filenames: Vec<String> },
+    WakePoll,
+}
+
 struct PeerSession {
     session_id: String,
     controller_name: String,
@@ -503,7 +510,8 @@ struct PeerSession {
     stop_tx: watch::Sender<bool>,
     audio_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     privacy: privacy::PrivacyController,
-    clipboard_tracker: Arc<Mutex<clipboard::ClipboardTracker>>,
+    clip_cmd_tx: Option<std::sync::mpsc::Sender<ClipboardWorkerCmd>>,
+    clip_barrier: Arc<clipboard::ClipboardBarrier>,
     file_mgr: Arc<Mutex<files::FileManager>>,
     shell_mgr: Arc<Mutex<shell::ShellManager>>,
 }
@@ -1208,17 +1216,21 @@ async fn run_connection_once(
                             );
                         }
 
-                        if granted_caps.clipboard {
-                            spawn_clipboard_watcher(
+                        let clip_barrier = Arc::new(clipboard::ClipboardBarrier::default());
+                        let clip_cmd_tx = if granted_caps.clipboard {
+                            Some(spawn_clipboard_worker(
                                 session_id.clone(),
                                 Arc::clone(&cipher),
                                 Arc::clone(&granted_arc),
                                 Arc::clone(&control.capabilities),
                                 Arc::clone(&clipboard_tracker),
+                                Arc::clone(&clip_barrier),
                                 out_tx.clone(),
                                 stop_rx,
-                            );
-                        }
+                            ))
+                        } else {
+                            None
+                        };
 
                         {
                             let mut st = control.status.lock().unwrap();
@@ -1238,7 +1250,8 @@ async fn run_connection_once(
                                 stop_tx,
                                 audio_stop_tx: Arc::new(Mutex::new(None)),
                                 privacy: privacy::PrivacyController::new(),
-                                clipboard_tracker,
+                                clip_cmd_tx,
+                                clip_barrier,
                                 file_mgr: Arc::new(Mutex::new(files::FileManager::new())),
                                 shell_mgr: Arc::new(Mutex::new(shell::ShellManager::new())),
                             },
@@ -1425,30 +1438,91 @@ fn send_binary_video_frame(
     true
 }
 
-/// Lightweight host-to-client clipboard watcher (runs only during an active session).
-/// Polls every 450ms and sends E2EE `ClipboardSync` (text) or `ClipboardImage` (PNG) when changed.
-fn spawn_clipboard_watcher(
+/// Single dedicated FIFO clipboard worker thread per session:
+/// - Attaches to the active Windows input desktop (`sync_thread_to_input_desktop`) before every OS clipboard op.
+/// - Keeps a persistent `arboard::Clipboard` on Unix so Linux X11 clipboard ownership never vanishes on drop.
+/// - Processes incoming remote writes strictly in FIFO order, signaling `clip_barrier` on completion so
+///   `Ctrl+V` / `Cmd+V` never overtakes an image or file stage write.
+/// - Polls for local host copies without racing writes, retrying quickly on `Busy` instead of dropping copies,
+///   and wakes immediately (~75ms) after remote `Ctrl+C` / `Ctrl+X`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_clipboard_worker(
     session_id: String,
     cipher: Arc<Mutex<SessionCipher>>,
     granted_caps: Arc<Mutex<Capabilities>>,
     live_host_caps: Arc<Mutex<Capabilities>>,
     tracker: Arc<Mutex<clipboard::ClipboardTracker>>,
+    barrier: Arc<clipboard::ClipboardBarrier>,
     out_tx: mpsc::UnboundedSender<AgentOutbound>,
     stop_rx: watch::Receiver<bool>,
-) {
+) -> std::sync::mpsc::Sender<ClipboardWorkerCmd> {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<ClipboardWorkerCmd>();
     std::thread::spawn(move || {
-        #[cfg(windows)]
-        let mut last_win_seq: u32 = {
-            extern "system" {
-                fn GetClipboardSequenceNumber() -> u32;
-            }
-            unsafe { GetClipboardSequenceNumber() }
-        };
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            clipboard::seed_tracker(&mut cb, &tracker);
+        crate::win_service::sync_thread_to_input_desktop();
+        let mut persistent_cb: Option<arboard::Clipboard> = arboard::Clipboard::new().ok();
+        if let Some(ref mut cb) = persistent_cb {
+            clipboard::seed_tracker(cb, &tracker);
         }
+
+        let mut next_poll_wait = Duration::from_millis(350);
         while !*stop_rx.borrow() {
-            std::thread::sleep(Duration::from_millis(450));
+            let mut woke_for_copy = false;
+            match cmd_rx.recv_timeout(next_poll_wait) {
+                Ok(first_cmd) => {
+                    crate::win_service::sync_thread_to_input_desktop();
+                    let mut handle_cmd = |cmd: ClipboardWorkerCmd| {
+                        match cmd {
+                            ClipboardWorkerCmd::WriteText { seq, text } => {
+                                if persistent_cb.is_none() {
+                                    persistent_cb = arboard::Clipboard::new().ok();
+                                }
+                                if let Some(ref mut cb) = persistent_cb {
+                                    let _ = clipboard::write_host_text_with(cb, text, &tracker);
+                                }
+                                barrier.finish_write(seq);
+                            }
+                            ClipboardWorkerCmd::WriteImage { seq, png_b64 } => {
+                                if persistent_cb.is_none() {
+                                    persistent_cb = arboard::Clipboard::new().ok();
+                                }
+                                if let Some(ref mut cb) = persistent_cb {
+                                    let _ = clipboard::write_host_image_png_b64_with(
+                                        cb, &png_b64, &tracker,
+                                    );
+                                }
+                                barrier.finish_write(seq);
+                            }
+                            ClipboardWorkerCmd::StageFiles {
+                                seq,
+                                batch_id,
+                                filenames,
+                            } => {
+                                let _ = clipboard::stage_host_files_to_clipboard(
+                                    &batch_id, &filenames, &tracker,
+                                );
+                                barrier.finish_write(seq);
+                            }
+                            ClipboardWorkerCmd::WakePoll => {
+                                woke_for_copy = true;
+                            }
+                        }
+                    };
+                    handle_cmd(first_cmd);
+                    while let Ok(more) = cmd_rx.try_recv() {
+                        handle_cmd(more);
+                    }
+                    if woke_for_copy {
+                        // Brief pause so the target app finishes populating the OS clipboard after Ctrl+C
+                        std::thread::sleep(Duration::from_millis(75));
+                    } else {
+                        next_poll_wait = Duration::from_millis(350);
+                        continue;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+
             if *stop_rx.borrow() {
                 break;
             }
@@ -1457,24 +1531,21 @@ fn spawn_clipboard_watcher(
                 .unwrap()
                 .intersect(*live_host_caps.lock().unwrap());
             if !eff.clipboard {
+                next_poll_wait = Duration::from_millis(450);
                 continue;
             }
-            // On Windows, skip opening/decoding the clipboard completely if OS sequence counter hasn't changed!
-            #[cfg(windows)]
-            {
-                extern "system" {
-                    fn GetClipboardSequenceNumber() -> u32;
-                }
-                let seq = unsafe { GetClipboardSequenceNumber() };
-                if seq != 0 && seq == last_win_seq {
-                    continue;
-                }
-                last_win_seq = seq;
+
+            crate::win_service::sync_thread_to_input_desktop();
+            if persistent_cb.is_none() {
+                persistent_cb = arboard::Clipboard::new().ok();
             }
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                if let Some(change) =
-                    clipboard::poll_clipboard_change(&mut cb, &tracker, eff.file_transfer)
-                {
+            let Some(ref mut cb) = persistent_cb else {
+                next_poll_wait = Duration::from_millis(450);
+                continue;
+            };
+            match clipboard::poll_clipboard_change(cb, &tracker, eff.file_transfer) {
+                clipboard::PollOutcome::Changed(change) => {
+                    next_poll_wait = Duration::from_millis(350);
                     let payload = match change {
                         clipboard::ClipboardChange::Text(text) => E2eePayload::ClipboardSync { text },
                         clipboard::ClipboardChange::Image {
@@ -1498,9 +1569,17 @@ fn spawn_clipboard_watcher(
                         &out_tx,
                     );
                 }
+                clipboard::PollOutcome::Busy => {
+                    // Clipboard was transiently locked by another app; retry quickly without losing the copy!
+                    next_poll_wait = Duration::from_millis(45);
+                }
+                clipboard::PollOutcome::Unchanged => {
+                    next_poll_wait = Duration::from_millis(350);
+                }
             }
         }
     });
+    cmd_tx
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2043,7 +2122,22 @@ fn handle_e2ee_payload(
             shift,
             meta,
         } if caps.input_control => {
+            // If this is a paste shortcut, ensure all queued ClipboardSync / ClipboardImage /
+            // ClipboardFilesStage writes finish committing to the OS clipboard BEFORE Ctrl+V fires!
+            let is_paste = pressed
+                && (((ctrl || meta) && code == "KeyV") || (shift && code == "Insert"));
+            if is_paste && caps.clipboard {
+                input_ctrl.wait_clipboard_barrier(Arc::clone(&sess.clip_barrier));
+            }
+            let is_copy_release = !pressed
+                && (ctrl || meta)
+                && (code == "KeyC" || code == "KeyX" || code == "Insert");
             input_ctrl.key_event(&code, &key, pressed, ctrl, alt, shift, meta);
+            if is_copy_release {
+                if let Some(ref tx) = sess.clip_cmd_tx {
+                    let _ = tx.send(ClipboardWorkerCmd::WakePoll);
+                }
+            }
             wake_capture(&sess.input_wake);
         }
         E2eePayload::TextInput { text } if caps.input_control => {
@@ -2073,22 +2167,41 @@ fn handle_e2ee_payload(
             wake_capture(&sess.input_wake);
         }
         E2eePayload::ClipboardSync { text } if caps.clipboard => {
-            clipboard::write_host_text(text, &sess.clipboard_tracker);
+            if let Some(ref tx) = sess.clip_cmd_tx {
+                let seq = sess.clip_barrier.begin_write();
+                if tx.send(ClipboardWorkerCmd::WriteText { seq, text }).is_err() {
+                    sess.clip_barrier.finish_write(seq);
+                }
+            }
         }
         E2eePayload::ClipboardImage { png_b64, .. } if caps.clipboard => {
-            let tracker = Arc::clone(&sess.clipboard_tracker);
-            tokio::task::spawn_blocking(move || {
-                clipboard::write_host_image_png_b64(&png_b64, &tracker);
-            });
+            if let Some(ref tx) = sess.clip_cmd_tx {
+                let seq = sess.clip_barrier.begin_write();
+                if tx
+                    .send(ClipboardWorkerCmd::WriteImage { seq, png_b64 })
+                    .is_err()
+                {
+                    sess.clip_barrier.finish_write(seq);
+                }
+            }
         }
         E2eePayload::ClipboardFilesStage {
             batch_id,
             filenames,
         } if caps.clipboard && caps.file_transfer => {
-            let tracker = Arc::clone(&sess.clipboard_tracker);
-            tokio::task::spawn_blocking(move || {
-                clipboard::stage_host_files_to_clipboard(&batch_id, &filenames, &tracker);
-            });
+            if let Some(ref tx) = sess.clip_cmd_tx {
+                let seq = sess.clip_barrier.begin_write();
+                if tx
+                    .send(ClipboardWorkerCmd::StageFiles {
+                        seq,
+                        batch_id,
+                        filenames,
+                    })
+                    .is_err()
+                {
+                    sess.clip_barrier.finish_write(seq);
+                }
+            }
         }
         E2eePayload::FileListReq { req_id, path } if caps.file_transfer => {
             let confined = !caps.shell;

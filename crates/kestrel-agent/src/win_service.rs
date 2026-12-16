@@ -24,6 +24,92 @@ pub fn service_data_dir() -> PathBuf {
     }
 }
 
+/// Dedicated clipboard staging folder OUTSIDE `C:\ProgramData\Kestrel` (which locks down service secrets
+/// to SYSTEM + Admins only). Keeping staging in a sibling directory lets medium-integrity `explorer.exe`
+/// and standard/UAC-split users read and paste staged `CF_HDROP` files cleanly.
+pub fn service_clipboard_staging_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+        PathBuf::from(base).join("KestrelClipboard")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/tmp/kestrel-clipboard")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum UserKnownFolder {
+    Home,
+    Desktop,
+    Downloads,
+}
+
+/// Resolve the real logged-in interactive user's Home / Desktop / Downloads folder even when
+/// `kestrel-agent` runs as `NT AUTHORITY\SYSTEM` (`--service-child`) or Unix `root`.
+/// On Windows, uses `WTSQueryUserToken` + `SHGetKnownFolderPath` (automatically respects
+/// OneDrive-redirected Desktop/Documents!). Returns `None` if no interactive user is logged in.
+pub fn active_user_folder(kind: UserKnownFolder) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        imp::active_user_folder(kind)
+    }
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 {
+            return None;
+        }
+        // Try SUDO_USER / macOS /dev/console owner to resolve the active desktop user's home
+        let home: Option<PathBuf> = {
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata("/dev/console")
+                    .ok()
+                    .and_then(|m| {
+                        let uid = m.uid();
+                        if uid == 0 {
+                            return None;
+                        }
+                        let pw = unsafe { libc::getpwuid(uid) };
+                        if pw.is_null() {
+                            return None;
+                        }
+                        let dir = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }
+                            .to_string_lossy()
+                            .to_string();
+                        if dir.is_empty() { None } else { Some(PathBuf::from(dir)) }
+                    })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                std::env::var("SUDO_USER")
+                    .ok()
+                    .filter(|u| !u.is_empty() && u != "root")
+                    .and_then(|user| {
+                        let c_user = std::ffi::CString::new(user).ok()?;
+                        let pw = unsafe { libc::getpwnam(c_user.as_ptr()) };
+                        if pw.is_null() {
+                            return None;
+                        }
+                        let dir = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }
+                            .to_string_lossy()
+                            .to_string();
+                        if dir.is_empty() { None } else { Some(PathBuf::from(dir)) }
+                    })
+            }
+        };
+        let home = home?;
+        match kind {
+            UserKnownFolder::Home => Some(home),
+            UserKnownFolder::Desktop => Some(home.join("Desktop")),
+            UserKnownFolder::Downloads => Some(home.join("Downloads")),
+        }
+    }
+}
+
 /// Attach the calling thread (capture or input) to the currently active Windows input desktop
 /// (`Winlogon` login/lock/UAC desktop OR `Default` user desktop). Returns `true` when the active
 /// desktop switched so callers can invalidate cached GDI surfaces & monitor bounds.
@@ -807,5 +893,67 @@ mod imp {
             }
         }
         Ok(())
+    }
+
+    pub fn active_user_folder(kind: super::UserKnownFolder) -> Option<std::path::PathBuf> {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::System::RemoteDesktop::{
+            ProcessIdToSessionId, WTSQueryUserToken,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::Shell::{
+            FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Profile, FOLDERID_Public,
+            FOLDERID_PublicDesktop, SHGetKnownFolderPath,
+        };
+
+        // Only needed when running under LocalSystem service child (otherwise UserDirs is already the user)
+        if std::env::var("KESTREL_SERVICE_CHILD").ok().as_deref() != Some("1") {
+            return None;
+        }
+
+        let folder_id = match kind {
+            super::UserKnownFolder::Home => &FOLDERID_Profile,
+            super::UserKnownFolder::Desktop => &FOLDERID_Desktop,
+            super::UserKnownFolder::Downloads => &FOLDERID_Downloads,
+        };
+
+        unsafe {
+            let mut sid: u32 = 0;
+            if ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) == 0 || sid == 0 {
+                sid = WTSGetActiveConsoleSessionId();
+            }
+            let mut token: HANDLE = null_mut();
+            let has_user = sid != 0xFFFF_FFFF && sid != 0 && WTSQueryUserToken(sid, &mut token) != 0;
+
+            let mut raw_ptr: *mut u16 = null_mut();
+            let hr = if has_user && !token.is_null() {
+                let r = SHGetKnownFolderPath(folder_id, 0, token, &mut raw_ptr);
+                CloseHandle(token);
+                r
+            } else {
+                // At Lock/Login screen with no logged-in session, fall back to C:\Users\Public
+                let pub_id = match kind {
+                    super::UserKnownFolder::Desktop => &FOLDERID_PublicDesktop,
+                    _ => &FOLDERID_Public,
+                };
+                SHGetKnownFolderPath(pub_id, 0, null_mut(), &mut raw_ptr)
+            };
+
+            if hr != 0 || raw_ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *raw_ptr.add(len) != 0 && len < 32768 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw_ptr, len);
+            let path = std::path::PathBuf::from(String::from_utf16_lossy(slice));
+            CoTaskMemFree(raw_ptr.cast());
+            if path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(path)
+            }
+        }
     }
 }

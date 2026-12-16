@@ -3,7 +3,7 @@ use enigo::Coordinate;
 #[cfg(not(target_os = "macos"))]
 use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use kestrel_proto::{MouseBtn, SpecialActionKind};
-#[cfg(not(target_os = "macos"))]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -37,6 +37,7 @@ enum InputCommand {
     TextInput { text: String },
     SpecialAction { action: SpecialActionKind },
     ReleaseAllModifiers,
+    WaitClipboardBarrier(Arc<crate::clipboard::ClipboardBarrier>),
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +283,13 @@ impl InputController {
     pub fn release_all_modifiers(&self) {
         let _ = self.tx.send(InputCommand::ReleaseAllModifiers);
     }
+
+    /// Block the OS input thread briefly (up to 900ms) until all previously queued host clipboard
+    /// writes (`ClipboardSync` / `ClipboardImage` / `ClipboardFilesStage`) have committed to the
+    /// OS clipboard, so `Ctrl+V` / `Cmd+V` never overtakes an image or file stage write.
+    pub fn wait_clipboard_barrier(&self, barrier: Arc<crate::clipboard::ClipboardBarrier>) {
+        let _ = self.tx.send(InputCommand::WaitClipboardBarrier(barrier));
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -292,6 +300,8 @@ fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
     let mut last_desk_sync = Instant::now();
     let mut deferred: Option<InputCommand> = None;
     let mut held_mods = HeldModifiers::default();
+    #[cfg(target_os = "windows")]
+    let mut last_modified_keydown: Option<Instant> = None;
     loop {
         let first = match deferred.take() {
             Some(cmd) => cmd,
@@ -300,6 +310,10 @@ fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
                 None => break,
             },
         };
+        if let InputCommand::WaitClipboardBarrier(barrier) = first {
+            barrier.wait_idle(Duration::from_millis(900));
+            continue;
+        }
         // Keep input thread attached to whichever Windows desktop is active (Login Screen / UAC / Default)
         if last_desk_sync.elapsed() >= Duration::from_millis(250)
             || !matches!(first, InputCommand::MouseMove { .. })
@@ -310,6 +324,39 @@ fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
         if enigo.is_none() && last_init_retry.elapsed() >= Duration::from_secs(5) {
             last_init_retry = Instant::now();
             enigo = try_create_enigo();
+        }
+        #[cfg(target_os = "windows")]
+        if let InputCommand::KeyEvent {
+            code,
+            key,
+            pressed,
+            ctrl,
+            alt,
+            shift,
+            meta,
+        } = first
+        {
+            // Keep Ctrl/Alt/Meta held for >=30ms after a modified keydown (e.g. Ctrl+V flushed in one
+            // JS microtask burst) so target apps observe GetAsyncKeyState(VK_CONTROL) < 0 on WM_KEYDOWN!
+            let is_mod_code = matches!(
+                code.as_str(),
+                "ControlLeft" | "ControlRight" | "AltLeft" | "AltRight" | "MetaLeft" | "MetaRight"
+            );
+            if !pressed && (is_mod_code || held_mods.synth_ctrl || held_mods.synth_alt || held_mods.synth_meta) {
+                if let Some(t) = last_modified_keydown {
+                    let min_hold = Duration::from_millis(30);
+                    let elapsed = t.elapsed();
+                    if elapsed < min_hold {
+                        std::thread::sleep(min_hold - elapsed);
+                    }
+                    last_modified_keydown = None;
+                }
+            }
+            if pressed && !is_mod_code && (ctrl || alt || meta) {
+                last_modified_keydown = Some(Instant::now());
+            }
+            win_handle_key_event(&mut held_mods, &code, &key, pressed, ctrl, alt, shift, meta);
+            continue;
         }
         let Some(ref mut e) = enigo else { continue };
         match first {
@@ -452,6 +499,7 @@ fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
                     let _ = e.button(b, Direction::Release);
                 }
             }
+            InputCommand::WaitClipboardBarrier(_) => {}
         }
     }
 }
@@ -900,9 +948,32 @@ fn win_plan_key_event(
     shift: bool,
     meta: bool,
 ) -> WinKeyAction {
-    if mods.update_from_code(code, pressed) {
+    // If a right-side modifier UP arrives while a Left synthetic modifier is active, emit BOTH releases!
+    if !pressed {
+        let extra_left_vk = match code {
+            "ControlRight" if mods.synth_ctrl => Some(0xA2u16),
+            "ShiftRight" if mods.synth_shift => Some(0xA0u16),
+            "AltRight" if mods.synth_alt => Some(0xA4u16),
+            "MetaRight" if mods.synth_meta => Some(0x5Bu16),
+            _ => None,
+        };
+        if mods.update_from_code(code, false) {
+            let mut seq = Vec::with_capacity(2);
+            if let Some(vk) = dom_code_to_windows_vk(code) {
+                seq.push((vk, false));
+            }
+            if let Some(lvk) = extra_left_vk {
+                seq.push((lvk, false));
+            }
+            return if seq.is_empty() {
+                WinKeyAction::None
+            } else {
+                WinKeyAction::Vk(seq)
+            };
+        }
+    } else if mods.update_from_code(code, true) {
         if let Some(vk) = dom_code_to_windows_vk(code) {
-            return WinKeyAction::Vk(vec![(vk, pressed)]);
+            return WinKeyAction::Vk(vec![(vk, true)]);
         }
         return WinKeyAction::None;
     }
@@ -919,25 +990,56 @@ fn win_plan_key_event(
 
     if let Some(vk) = physical_vk {
         if pressed {
-            let mut seq: Vec<(u16, bool)> = Vec::with_capacity(8);
-            // Heal any lingering synthetic or physical modifiers that are no longer reported active.
-            if !ctrl && mods.synth_ctrl {
-                seq.push((0xA2, false));
-                mods.synth_ctrl = false;
+            let mut seq: Vec<(u16, bool)> = Vec::with_capacity(12);
+            // Heal ALL lingering synthetic OR physical modifiers that are no longer reported active
+            // (prevents stuck Ctrl/Alt/Meta/Shift after Alt+Tab, focus loss, or paste prompts).
+            if !ctrl {
+                if mods.synth_ctrl {
+                    seq.push((0xA2, false));
+                    mods.synth_ctrl = false;
+                }
+                if mods.lctrl {
+                    seq.push((0xA2, false));
+                    mods.lctrl = false;
+                }
+                if mods.rctrl {
+                    seq.push((0xA3, false));
+                    mods.rctrl = false;
+                }
             }
-            if !alt && mods.synth_alt {
-                seq.push((0xA4, false));
-                mods.synth_alt = false;
+            if !alt {
+                if mods.synth_alt {
+                    seq.push((0xA4, false));
+                    mods.synth_alt = false;
+                }
+                if mods.lalt {
+                    seq.push((0xA4, false));
+                    mods.lalt = false;
+                }
+                if mods.ralt {
+                    seq.push((0xA5, false));
+                    mods.ralt = false;
+                }
             }
-            if !meta && mods.synth_meta {
-                seq.push((0x5B, false));
-                mods.synth_meta = false;
+            if !meta {
+                if mods.synth_meta {
+                    seq.push((0x5B, false));
+                    mods.synth_meta = false;
+                }
+                if mods.lmeta {
+                    seq.push((0x5B, false));
+                    mods.lmeta = false;
+                }
+                if mods.rmeta {
+                    seq.push((0x5C, false));
+                    mods.rmeta = false;
+                }
             }
-            if !shift && mods.synth_shift {
-                seq.push((0xA0, false));
-                mods.synth_shift = false;
-            }
-            if !shift && mods.shift() {
+            if !shift {
+                if mods.synth_shift {
+                    seq.push((0xA0, false));
+                    mods.synth_shift = false;
+                }
                 if mods.lshift {
                     seq.push((0xA0, false));
                     mods.lshift = false;
@@ -998,7 +1100,45 @@ fn win_handle_key_event(
     match win_plan_key_event(mods, code, key, pressed, ctrl, alt, shift, meta) {
         WinKeyAction::None => {}
         WinKeyAction::Vk(seq) => win_send_vk_inputs(&seq),
-        WinKeyAction::Unicode(ch) => {
+                WinKeyAction::Unicode(ch) => {
+            // Heal any stuck physical/synthetic Ctrl/Alt/Meta before Unicode injection
+            let mut heal: Vec<(u16, bool)> = Vec::new();
+            if !ctrl {
+                if mods.synth_ctrl || mods.lctrl {
+                    heal.push((0xA2, false));
+                    mods.synth_ctrl = false;
+                    mods.lctrl = false;
+                }
+                if mods.rctrl {
+                    heal.push((0xA3, false));
+                    mods.rctrl = false;
+                }
+            }
+            if !alt {
+                if mods.synth_alt || mods.lalt {
+                    heal.push((0xA4, false));
+                    mods.synth_alt = false;
+                    mods.lalt = false;
+                }
+                if mods.ralt {
+                    heal.push((0xA5, false));
+                    mods.ralt = false;
+                }
+            }
+            if !meta {
+                if mods.synth_meta || mods.lmeta {
+                    heal.push((0x5B, false));
+                    mods.synth_meta = false;
+                    mods.lmeta = false;
+                }
+                if mods.rmeta {
+                    heal.push((0x5C, false));
+                    mods.rmeta = false;
+                }
+            }
+            if !heal.is_empty() {
+                win_send_vk_inputs(&heal);
+            }
             let mut utf8 = [0u8; 4];
             win_send_unicode_str(ch.encode_utf8(&mut utf8));
         }
@@ -2095,6 +2235,9 @@ mod macos_input {
                 InputCommand::TextInput { text } => state.type_unicode(&text),
                 InputCommand::SpecialAction { action } => state.special_action(action),
                 InputCommand::ReleaseAllModifiers => state.release_all(),
+                InputCommand::WaitClipboardBarrier(barrier) => {
+                    barrier.wait_idle(Duration::from_millis(900));
+                }
             }
         }
     }
@@ -2231,6 +2374,28 @@ mod tests {
         assert_eq!(
             win_plan_key_event(&mut mods, "KeyA", "a", true, false, false, false, false),
             WinKeyAction::Vk(vec![(0xA2, false), (b'A' as u16, true)])
+        );
+        assert!(!mods.synth_ctrl);
+
+        // Stuck physical ControlLeft (e.g. lost keyup across window blur) must heal before typing 'a'.
+        assert_eq!(
+            win_plan_key_event(&mut mods, "ControlLeft", "Control", true, true, false, false, false),
+            WinKeyAction::Vk(vec![(0xA2, true)])
+        );
+        assert_eq!(
+            win_plan_key_event(&mut mods, "KeyA", "a", true, false, false, false, false),
+            WinKeyAction::Vk(vec![(0xA2, false), (b'A' as u16, true)])
+        );
+        assert!(!mods.lctrl);
+
+        // Right-side modifier UP must also release synth Left Ctrl if browser reported ctrl=true before CtrlRight UP.
+        assert_eq!(
+            win_plan_key_event(&mut mods, "KeyV", "v", true, true, false, false, false),
+            WinKeyAction::Vk(vec![(0xA2, true), (b'V' as u16, true)])
+        );
+        assert_eq!(
+            win_plan_key_event(&mut mods, "ControlRight", "Control", false, false, false, false, false),
+            WinKeyAction::Vk(vec![(0xA3, false), (0xA2, false)])
         );
         assert!(!mods.synth_ctrl);
     }

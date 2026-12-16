@@ -8,8 +8,54 @@ use image::{
 use kestrel_proto::ClipboardFileEntry;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Strict FIFO write-completion barrier shared between the dedicated clipboard worker thread
+/// and the dedicated input injection thread so `Ctrl+V` / `Cmd+V` NEVER races ahead of a queued
+/// `ClipboardSync`, `ClipboardImage`, or `ClipboardFilesStage` write!
+#[derive(Default)]
+pub struct ClipboardBarrier {
+    state: Mutex<(u64, u64)>, // (queued_seq, done_seq)
+    cv: Condvar,
+}
+
+impl std::fmt::Debug for ClipboardBarrier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardBarrier").finish()
+    }
+}
+
+impl ClipboardBarrier {
+    pub fn begin_write(&self) -> u64 {
+        let mut guard = self.state.lock().unwrap();
+        guard.0 = guard.0.saturating_add(1);
+        guard.0
+    }
+
+    pub fn finish_write(&self, seq: u64) {
+        let mut guard = self.state.lock().unwrap();
+        if seq > guard.1 {
+            guard.1 = seq;
+        }
+        self.cv.notify_all();
+    }
+
+    pub fn wait_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().unwrap();
+        while guard.1 < guard.0 {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, res) = self.cv.wait_timeout(guard, rem).unwrap();
+            guard = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+}
 
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 512 * 1024;
 pub const MAX_CLIPBOARD_PNG_BYTES: usize = 5_500_000;
@@ -23,6 +69,49 @@ pub struct ClipboardTracker {
     pub last_text_hash: Option<[u8; 32]>,
     pub last_image_hash: Option<[u8; 32]>,
     pub last_files_hash: Option<[u8; 32]>,
+    pub last_win_seq: Option<u32>,
+    pub last_mac_change_count: Option<i64>,
+}
+
+pub enum PollOutcome {
+    Changed(ClipboardChange),
+    Unchanged,
+    Busy,
+}
+
+#[cfg(target_os = "windows")]
+pub fn windows_clipboard_seq() -> u32 {
+    extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_pasteboard_change_count() -> Option<i64> {
+    use std::ffi::c_void;
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
+        fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
+        #[link_name = "objc_msgSend"]
+        fn msg_send_ptr(obj: *mut c_void, sel: *mut c_void) -> *mut c_void;
+        #[link_name = "objc_msgSend"]
+        fn msg_send_isize(obj: *mut c_void, sel: *mut c_void) -> isize;
+    }
+    unsafe {
+        let cls = objc_getClass(c"NSPasteboard".as_ptr());
+        if cls.is_null() {
+            return None;
+        }
+        let sel_gp = sel_registerName(c"generalPasteboard".as_ptr());
+        let sel_cc = sel_registerName(c"changeCount".as_ptr());
+        let pb = msg_send_ptr(cls, sel_gp);
+        if pb.is_null() {
+            return None;
+        }
+        Some(msg_send_isize(pb, sel_cc) as i64)
+    }
 }
 
 pub enum ClipboardChange {
@@ -53,11 +142,8 @@ pub fn hash_rgba(width: u32, height: u32, rgba: &[u8]) -> [u8; 32] {
 pub fn hash_file_paths(paths: &[PathBuf]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     for p in paths {
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        h.update(name.as_bytes());
+        let full = p.to_string_lossy();
+        h.update(full.as_bytes());
         h.update(&[0u8]);
         if let Ok(meta) = std::fs::metadata(p) {
             h.update(&meta.len().to_le_bytes());
@@ -98,7 +184,7 @@ pub fn clipboard_staging_root() -> PathBuf {
     #[cfg(windows)]
     {
         if std::env::var("KESTREL_SERVICE_CHILD").ok().as_deref() == Some("1") {
-            return crate::win_service::service_data_dir().join("clipboard-staging");
+            return crate::win_service::service_clipboard_staging_dir();
         }
         if let Some(proj) = directories::ProjectDirs::from("io", "kestrel", "kestrel-agent") {
             return proj.cache_dir().join("clipboard-staging");
@@ -110,11 +196,11 @@ pub fn clipboard_staging_root() -> PathBuf {
         if euid == 0 {
             #[cfg(target_os = "macos")]
             {
-                return PathBuf::from("/Library/Application Support/Kestrel/clipboard-staging");
+                return PathBuf::from("/Library/Application Support/KestrelClipboard");
             }
             #[cfg(not(target_os = "macos"))]
             {
-                return PathBuf::from("/run/kestrel/clipboard-staging");
+                return PathBuf::from("/run/kestrel-clipboard");
             }
         }
         if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
@@ -168,12 +254,17 @@ pub fn clipboard_staging_dir(batch_id: &str) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let _ = crate::harden_windows_clipboard_staging_acl(&root);
+        static ACL_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        ACL_INIT.get_or_init(|| {
+            let _ = crate::harden_windows_clipboard_staging_acl(&root);
+        });
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+        // Root daemon staging must be readable (0o755) by the logged-in desktop user's Finder/Files!
+        let mode = if unsafe { libc::geteuid() } == 0 { 0o755 } else { 0o700 };
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode));
     }
     if !is_safe_owned_dir(&root) {
         return None;
@@ -186,6 +277,11 @@ pub fn clipboard_staging_dir(batch_id: &str) -> Option<PathBuf> {
         }
     } else {
         std::fs::create_dir_all(&dir).ok()?;
+    }
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
     }
     Some(dir)
 }
@@ -253,8 +349,8 @@ pub fn encode_rgba_to_png_b64(width: u32, height: u32, rgba: &[u8]) -> Option<(S
     if png.len() > MAX_CLIPBOARD_PNG_BYTES {
         let img = RgbaImage::from_raw(width, height, rgba.to_vec())?;
         for max_edge in [2560u32, 1920, 1280] {
-            if cur_w <= max_edge && cur_h <= max_edge && png.len() <= MAX_CLIPBOARD_PNG_BYTES {
-                break;
+            if cur_w.max(cur_h) <= max_edge {
+                continue;
             }
             let scale = (max_edge as f32 / width.max(height) as f32).min(1.0);
             let nw = ((width as f32 * scale).round() as u32).max(1);
@@ -290,7 +386,7 @@ pub fn decode_png_b64_to_rgba(png_b64: &str) -> Option<(u32, u32, Vec<u8>)> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_CLIPBOARD_IMAGE_DIM);
     limits.max_image_height = Some(MAX_CLIPBOARD_IMAGE_DIM);
-    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
     let (hdr_w, hdr_h) = reader.into_dimensions().ok()?;
     if hdr_w == 0
@@ -307,7 +403,7 @@ pub fn decode_png_b64_to_rgba(png_b64: &str) -> Option<(u32, u32, Vec<u8>)> {
     let mut dec_limits = image::Limits::default();
     dec_limits.max_image_width = Some(MAX_CLIPBOARD_IMAGE_DIM);
     dec_limits.max_image_height = Some(MAX_CLIPBOARD_IMAGE_DIM);
-    dec_limits.max_alloc = Some(64 * 1024 * 1024);
+    dec_limits.max_alloc = Some(256 * 1024 * 1024);
     dec_reader.limits(dec_limits);
     let dyn_img = dec_reader.decode().ok()?;
     let rgba = dyn_img.to_rgba8();
@@ -381,19 +477,38 @@ fn percent_encode_file_uri(path: &Path) -> String {
 }
 
 #[cfg(target_os = "windows")]
-pub fn read_os_clipboard_files() -> Vec<PathBuf> {
+unsafe fn open_clipboard_with_retry() -> bool {
+    use windows_sys::Win32::System::DataExchange::OpenClipboard;
+    for attempt in 0..12 {
+        if OpenClipboard(std::ptr::null_mut()) != 0 {
+            return true;
+        }
+        if attempt < 11 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    false
+}
+
+/// Marker error returned when the OS clipboard lock is transiently held by another app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardBusy;
+
+/// Returns `Ok(paths)` on clean read, or `Err(ClipboardBusy)` if the OS clipboard was transiently locked/busy.
+#[cfg(target_os = "windows")]
+pub fn read_os_clipboard_files_checked() -> Result<Vec<PathBuf>, ClipboardBusy> {
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
     };
     use windows_sys::Win32::UI::Shell::DragQueryFileW;
 
     const CF_HDROP: u32 = 15;
     unsafe {
         if IsClipboardFormatAvailable(CF_HDROP) == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Vec::new();
+        if !open_clipboard_with_retry() {
+            return Err(ClipboardBusy);
         }
         let mut paths = Vec::new();
         let hdrop = GetClipboardData(CF_HDROP);
@@ -413,15 +528,16 @@ pub fn read_os_clipboard_files() -> Vec<PathBuf> {
             }
         }
         CloseClipboard();
-        paths
+        Ok(paths)
     }
 }
 
 #[cfg(target_os = "windows")]
 pub fn write_os_clipboard_files(paths: &[PathBuf]) -> bool {
+    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
@@ -429,6 +545,7 @@ pub fn write_os_clipboard_files(paths: &[PathBuf]) -> bool {
     use windows_sys::Win32::UI::Shell::DROPFILES;
 
     const CF_HDROP: u32 = 15;
+    const DROPEFFECT_COPY: u32 = 1;
     if paths.is_empty() {
         return false;
     }
@@ -436,7 +553,8 @@ pub fn write_os_clipboard_files(paths: &[PathBuf]) -> bool {
     let mut wide_chars: Vec<u16> = Vec::new();
     for p in paths {
         let s = p.to_string_lossy();
-        wide_chars.extend(s.encode_utf16());
+        let cleaned = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        wide_chars.extend(std::ffi::OsStr::new(cleaned).encode_wide());
         wide_chars.push(0);
     }
     wide_chars.push(0); // double-NUL terminator
@@ -468,12 +586,37 @@ pub fn write_os_clipboard_files(paths: &[PathBuf]) -> bool {
         );
         GlobalUnlock(hmem);
 
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry() {
             GlobalFree(hmem);
             return false;
         }
-        EmptyClipboard();
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            GlobalFree(hmem);
+            return false;
+        }
         let ok = !SetClipboardData(CF_HDROP, hmem).is_null();
+        if ok {
+            // Explicitly set Preferred DropEffect = DROPEFFECT_COPY so Explorer ALWAYS copies
+            // staged files instead of attempting to move/delete from read-only staging.
+            let fmt_name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
+            let cf_drop_effect = RegisterClipboardFormatW(fmt_name.as_ptr());
+            if cf_drop_effect != 0 {
+                let heff = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4);
+                if !heff.is_null() {
+                    let eptr = GlobalLock(heff) as *mut u32;
+                    if !eptr.is_null() {
+                        *eptr = DROPEFFECT_COPY;
+                        GlobalUnlock(heff);
+                        if SetClipboardData(cf_drop_effect, heff).is_null() {
+                            GlobalFree(heff);
+                        }
+                    } else {
+                        GlobalFree(heff);
+                    }
+                }
+            }
+        }
         CloseClipboard();
         if !ok {
             GlobalFree(hmem);
@@ -483,7 +626,7 @@ pub fn write_os_clipboard_files(paths: &[PathBuf]) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub fn read_os_clipboard_files() -> Vec<PathBuf> {
+pub fn read_os_clipboard_files_checked() -> Result<Vec<PathBuf>, ClipboardBusy> {
     let script = r#"use framework "AppKit"
 set pb to current application's NSPasteboard's generalPasteboard()
 set classes to {current application's NSURL}
@@ -500,18 +643,17 @@ return outLines as text"#;
         .args(["-e", script])
         .output()
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if !out.status.success() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(str::trim)
         .filter(|l| !l.is_empty())
         .take(MAX_CLIPBOARD_FILES_COUNT)
         .map(PathBuf::from)
-        .collect()
+        .collect())
 }
 
 #[cfg(target_os = "macos")]
@@ -519,8 +661,9 @@ pub fn write_os_clipboard_files(paths: &[PathBuf]) -> bool {
     if paths.is_empty() {
         return false;
     }
-    let script = r#"on run argv
-use framework "AppKit"
+    // `use framework "AppKit"` MUST be at top-level (before `on run argv`) in AppleScript!
+    let script = r#"use framework "AppKit"
+on run argv
 set pb to current application's NSPasteboard's generalPasteboard()
 pb's clearContents()
 set arr to current application's NSMutableArray's array()
@@ -539,7 +682,7 @@ end run"#;
 }
 
 #[cfg(target_os = "linux")]
-pub fn read_os_clipboard_files() -> Vec<PathBuf> {
+pub fn read_os_clipboard_files_checked() -> Result<Vec<PathBuf>, ClipboardBusy> {
     let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let out = if is_wayland {
         std::process::Command::new("wl-paste")
@@ -553,12 +696,12 @@ pub fn read_os_clipboard_files() -> Vec<PathBuf> {
             .ok()
     };
     let Some(o) = out.filter(|o| o.status.success()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    parse_file_uri_list(&String::from_utf8_lossy(&o.stdout))
+    Ok(parse_file_uri_list(&String::from_utf8_lossy(&o.stdout))
         .into_iter()
         .take(MAX_CLIPBOARD_FILES_COUNT)
-        .collect()
+        .collect())
 }
 
 #[cfg(target_os = "linux")]
@@ -570,24 +713,24 @@ pub fn write_os_clipboard_files(paths: &[PathBuf]) -> bool {
         return false;
     }
     let uris: Vec<String> = paths.iter().map(|p| percent_encode_file_uri(p)).collect();
-    let payload = format!("copy\n{}", uris.join("\n"));
+    // Standard RFC 2483 text/uri-list works across GNOME, KDE Dolphin, Thunar, Chromium, and our own reader
+    let payload = format!("{}\r\n", uris.join("\r\n"));
     let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let mut cmd = if is_wayland {
         let mut c = Command::new("wl-copy");
-        c.args(["--type", "x-special/gnome-copied-files"]);
+        c.args(["--type", "text/uri-list"]);
         c
     } else {
         let mut c = Command::new("xclip");
-        c.args([
-            "-selection",
-            "clipboard",
-            "-i",
-            "-t",
-            "x-special/gnome-copied-files",
-        ]);
+        c.args(["-selection", "clipboard", "-i", "-t", "text/uri-list"]);
         c
     };
-    if let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+    if let Ok(mut child) = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(payload.as_bytes());
         }
@@ -597,8 +740,8 @@ pub fn write_os_clipboard_files(paths: &[PathBuf]) -> bool {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-pub fn read_os_clipboard_files() -> Vec<PathBuf> {
-    Vec::new()
+pub fn read_os_clipboard_files_checked() -> Result<Vec<PathBuf>, ClipboardBusy> {
+    Ok(Vec::new())
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -639,165 +782,274 @@ fn collect_valid_clipboard_files(paths: &[PathBuf]) -> Vec<(PathBuf, ClipboardFi
     out
 }
 
-pub fn seed_tracker(cb: &mut Clipboard, tracker: &Mutex<ClipboardTracker>) {
-    let mut guard = tracker.lock().unwrap();
-    let files = read_os_clipboard_files();
-    if !files.is_empty() {
-        guard.last_files_hash = Some(hash_file_paths(&files));
+fn text_looks_like_image_accompaniment(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
     }
-    if let Ok(text) = cb.get_text() {
-        if !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
-            guard.last_text_hash = Some(hash_text(&text));
+    // Browsers (Chrome/Edge/Safari/Discord) often populate a single URL or image filename alongside a copied image.
+    !t.contains('\n')
+        && (t.starts_with("http://")
+            || t.starts_with("https://")
+            || t.starts_with("data:image/")
+            || t.starts_with("file://"))
+}
+
+fn record_os_seq(guard: &mut ClipboardTracker) {
+    #[cfg(target_os = "windows")]
+    {
+        let seq = windows_clipboard_seq();
+        if seq != 0 {
+            guard.last_win_seq = Some(seq);
         }
     }
-    if let Ok(img) = cb.get_image() {
-        if img.width > 0 && img.height > 0 {
-            guard.last_image_hash = Some(hash_rgba(img.width as u32, img.height as u32, &img.bytes));
-        }
+    #[cfg(target_os = "macos")]
+    {
+        guard.last_mac_change_count = macos_pasteboard_change_count();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = guard;
     }
 }
 
-/// Checks OS clipboard for newly copied files, text, or bitmap images.
-/// Checks files first (since copying files in Finder/Explorer can also populate text filename strings).
+pub fn seed_tracker(cb: &mut Clipboard, tracker: &Mutex<ClipboardTracker>) {
+    let files_opt = read_os_clipboard_files_checked().ok().and_then(|raw| {
+        let valid = collect_valid_clipboard_files(&raw);
+        if valid.is_empty() {
+            None
+        } else {
+            let paths: Vec<PathBuf> = valid.into_iter().map(|(p, _)| p).collect();
+            Some(hash_file_paths(&paths))
+        }
+    });
+    let text_opt = cb
+        .get_text()
+        .ok()
+        .filter(|t| !t.is_empty() && t.len() <= MAX_CLIPBOARD_TEXT_BYTES)
+        .map(|t| hash_text(&t));
+    let img_opt = cb
+        .get_image()
+        .ok()
+        .filter(|i| i.width > 0 && i.height > 0)
+        .map(|i| hash_rgba(i.width as u32, i.height as u32, &i.bytes));
+
+    let mut guard = tracker.lock().unwrap();
+    guard.last_files_hash = files_opt;
+    guard.last_text_hash = text_opt;
+    guard.last_image_hash = img_opt;
+    record_os_seq(&mut guard);
+}
+
+/// Checks OS clipboard for newly copied files, images, or text.
+/// Returns `PollOutcome::Busy` when the OS clipboard is transiently occupied so the caller NEVER
+/// advances `last_win_seq` / `last_mac_change_count` and permanently drops a copy!
 pub fn poll_clipboard_change(
     cb: &mut Clipboard,
     tracker: &Mutex<ClipboardTracker>,
     allow_files: bool,
-) -> Option<ClipboardChange> {
+) -> PollOutcome {
+    // Fast OS-level change gate (zero allocations & zero subprocesses when unchanged)
+    #[cfg(target_os = "windows")]
+    let cur_win_seq = {
+        let seq = windows_clipboard_seq();
+        if seq != 0 && tracker.lock().unwrap().last_win_seq == Some(seq) {
+            return PollOutcome::Unchanged;
+        }
+        seq
+    };
+    #[cfg(target_os = "macos")]
+    let cur_mac_cc = {
+        let cc = macos_pasteboard_change_count();
+        if cc.is_some() && tracker.lock().unwrap().last_mac_change_count == cc {
+            return PollOutcome::Unchanged;
+        }
+        cc
+    };
+
+    let commit_seq = |guard: &mut ClipboardTracker| {
+        #[cfg(target_os = "windows")]
+        if cur_win_seq != 0 {
+            guard.last_win_seq = Some(cur_win_seq);
+        }
+        #[cfg(target_os = "macos")]
+        if cur_mac_cc.is_some() {
+            guard.last_mac_change_count = cur_mac_cc;
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = guard;
+    };
+
     if allow_files {
-        let raw_files = read_os_clipboard_files();
-        if !raw_files.is_empty() {
-            let valid = collect_valid_clipboard_files(&raw_files);
-            if !valid.is_empty() {
-                let valid_paths: Vec<PathBuf> = valid.iter().map(|(p, _)| p.clone()).collect();
-                let h = hash_file_paths(&valid_paths);
-                let changed = {
-                    let mut guard = tracker.lock().unwrap();
-                    if guard.last_files_hash != Some(h) {
-                        guard.last_files_hash = Some(h);
-                        guard.last_text_hash = None;
-                        guard.last_image_hash = None;
-                        true
-                    } else {
-                        false
+        match read_os_clipboard_files_checked() {
+            Err(ClipboardBusy) => return PollOutcome::Busy,
+            Ok(raw_files) if !raw_files.is_empty() => {
+                let valid = collect_valid_clipboard_files(&raw_files);
+                if !valid.is_empty() {
+                    let valid_paths: Vec<PathBuf> = valid.iter().map(|(p, _)| p.clone()).collect();
+                    let h = hash_file_paths(&valid_paths);
+                    let changed = {
+                        let mut guard = tracker.lock().unwrap();
+                        commit_seq(&mut guard);
+                        if guard.last_files_hash != Some(h) {
+                            guard.last_files_hash = Some(h);
+                            guard.last_text_hash = None;
+                            guard.last_image_hash = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let batch_id = format!(
+                            "rf_{}_{}",
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0),
+                            std::process::id()
+                        );
+                        return PollOutcome::Changed(ClipboardChange::Files {
+                            batch_id,
+                            files: valid.into_iter().map(|(_, e)| e).collect(),
+                        });
                     }
-                };
-                if changed {
-                    let batch_id = format!(
-                        "rf_{}_{}",
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_millis())
-                            .unwrap_or(0),
-                        std::process::id()
-                    );
-                    return Some(ClipboardChange::Files {
-                        batch_id,
-                        files: valid.into_iter().map(|(_, e)| e).collect(),
-                    });
+                    return PollOutcome::Unchanged;
                 }
-            }
-            // Clipboard currently holds files (already synced) — don't also emit filename text
-            return None;
-        }
-    }
-
-    if let Ok(text) = cb.get_text() {
-        if !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
-            let h = hash_text(&text);
-            let mut guard = tracker.lock().unwrap();
-            if guard.last_text_hash != Some(h) {
-                guard.last_text_hash = Some(h);
-                guard.last_image_hash = None;
+                // Clipboard holds folders/unsupported files — clear last_files_hash so re-copying previous files works
+                let mut guard = tracker.lock().unwrap();
                 guard.last_files_hash = None;
-                return Some(ClipboardChange::Text(text));
+                commit_seq(&mut guard);
+                return PollOutcome::Unchanged;
             }
+            Ok(_) => {}
         }
     }
 
-    if let Ok(img) = cb.get_image() {
-        if img.width > 0 && img.height > 0 {
+    let text_res = cb.get_text();
+    if matches!(text_res, Err(arboard::Error::ClipboardOccupied)) {
+        return PollOutcome::Busy;
+    }
+    let img_res = cb.get_image();
+    if matches!(img_res, Err(arboard::Error::ClipboardOccupied)) {
+        return PollOutcome::Busy;
+    }
+
+    let text_opt = text_res
+        .ok()
+        .filter(|t| !t.is_empty() && t.len() <= MAX_CLIPBOARD_TEXT_BYTES);
+    let img_opt = img_res.ok().filter(|i| i.width > 0 && i.height > 0);
+
+    let text_hash = text_opt.as_deref().map(hash_text);
+    let img_hash = img_opt
+        .as_ref()
+        .map(|i| hash_rgba(i.width as u32, i.height as u32, &i.bytes));
+
+    let (text_changed, img_changed) = {
+        let mut guard = tracker.lock().unwrap();
+        let tc = text_hash.is_some() && guard.last_text_hash != text_hash;
+        let ic = img_hash.is_some() && guard.last_image_hash != img_hash;
+        // Record ALL present format hashes together so multi-format clipboards (e.g. Chrome/Word
+        // setting both URL text and PNG image) NEVER ping-pong between Text and Image on next tick!
+        guard.last_files_hash = None;
+        guard.last_text_hash = text_hash;
+        guard.last_image_hash = img_hash;
+        commit_seq(&mut guard);
+        (tc, ic)
+    };
+
+    // Smart format priority:
+    // - If image changed AND (text didn't change OR text is absent/URL/whitespace), send Image!
+    // - Otherwise if text changed, send Text (preserves Excel cells & rich-text documents).
+    let prefer_image = img_changed
+        && (!text_changed
+            || text_opt
+                .as_deref()
+                .map(text_looks_like_image_accompaniment)
+                .unwrap_or(true));
+
+    if prefer_image {
+        if let Some(img) = img_opt {
             let w = img.width as u32;
             let h = img.height as u32;
-            let digest = hash_rgba(w, h, &img.bytes);
-            let changed = {
-                let mut guard = tracker.lock().unwrap();
-                if guard.last_image_hash != Some(digest) {
-                    guard.last_image_hash = Some(digest);
-                    guard.last_text_hash = None;
-                    guard.last_files_hash = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if changed {
-                if let Some((png_b64, enc_w, enc_h)) = encode_rgba_to_png_b64(w, h, &img.bytes) {
-                    return Some(ClipboardChange::Image {
-                        png_b64,
-                        width: enc_w,
-                        height: enc_h,
-                    });
-                }
+            if let Some((png_b64, enc_w, enc_h)) = encode_rgba_to_png_b64(w, h, &img.bytes) {
+                return PollOutcome::Changed(ClipboardChange::Image {
+                    png_b64,
+                    width: enc_w,
+                    height: enc_h,
+                });
             }
         }
     }
 
-    None
+    if text_changed {
+        if let Some(text) = text_opt {
+            return PollOutcome::Changed(ClipboardChange::Text(text));
+        }
+    }
+
+    PollOutcome::Unchanged
 }
 
-pub fn write_host_text(text: String, tracker: &Mutex<ClipboardTracker>) -> bool {
+pub fn write_host_text_with(
+    cb: &mut Clipboard,
+    text: String,
+    tracker: &Mutex<ClipboardTracker>,
+) -> bool {
     if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
         return false;
     }
-    {
-        let mut guard = tracker.lock().unwrap();
-        guard.last_text_hash = Some(hash_text(&text));
-        guard.last_image_hash = None;
-        guard.last_files_hash = None;
+    // Strip embedded NUL bytes so Windows CF_UNICODETEXT doesn't truncate and mismatch on readback
+    let clean = if text.contains('\0') {
+        text.replace('\0', "")
+    } else {
+        text
+    };
+    if cb.set_text(clean.clone()).is_err() {
+        return false;
     }
-    if let Ok(mut cb) = Clipboard::new() {
-        return cb.set_text(text).is_ok();
-    }
-    false
+    let mut guard = tracker.lock().unwrap();
+    guard.last_text_hash = Some(hash_text(&clean));
+    guard.last_image_hash = None;
+    guard.last_files_hash = None;
+    record_os_seq(&mut guard);
+    true
 }
 
-pub fn write_host_image_png_b64(png_b64: &str, tracker: &Mutex<ClipboardTracker>) -> bool {
+pub fn write_host_image_png_b64_with(
+    cb: &mut Clipboard,
+    png_b64: &str,
+    tracker: &Mutex<ClipboardTracker>,
+) -> bool {
     let Some((w, h, rgba)) = decode_png_b64_to_rgba(png_b64) else {
         return false;
     };
     let digest = hash_rgba(w, h, &rgba);
-    {
-        let mut guard = tracker.lock().unwrap();
-        guard.last_image_hash = Some(digest);
-        guard.last_text_hash = None;
-        guard.last_files_hash = None;
+    let img = ImageData {
+        width: w as usize,
+        height: h as usize,
+        bytes: Cow::Owned(rgba),
+    };
+    if cb.set_image(img).is_err() {
+        return false;
     }
-    if let Ok(mut cb) = Clipboard::new() {
-        let img = ImageData {
-            width: w as usize,
-            height: h as usize,
-            bytes: Cow::Owned(rgba),
-        };
-        if cb.set_image(img).is_ok() {
-            if let Ok(actual) = cb.get_image() {
-                if actual.width > 0 && actual.height > 0 {
-                    let actual_hash = hash_rgba(
-                        actual.width as u32,
-                        actual.height as u32,
-                        &actual.bytes,
-                    );
-                    tracker.lock().unwrap().last_image_hash = Some(actual_hash);
-                }
-            }
-            return true;
-        }
-    }
-    false
+    let actual_hash = cb
+        .get_image()
+        .ok()
+        .filter(|a| a.width > 0 && a.height > 0)
+        .map(|a| hash_rgba(a.width as u32, a.height as u32, &a.bytes))
+        .unwrap_or(digest);
+    let mut guard = tracker.lock().unwrap();
+    guard.last_image_hash = Some(actual_hash);
+    guard.last_text_hash = None;
+    guard.last_files_hash = None;
+    record_os_seq(&mut guard);
+    true
 }
 
-/// Loads staged files from `<temp_dir>/kestrel-clipboard/<batch_id>/` onto the remote host's native OS
-/// file clipboard (`CF_HDROP` / macOS Finder / Linux file manager) so `Ctrl+V` pastes the actual files!
+/// Loads staged files from `<staging_root>/<batch_id>/` onto the remote host's native OS
+/// file clipboard (`CF_HDROP` + `DROPEFFECT_COPY` / macOS Finder / Linux `text/uri-list`)
+/// so `Ctrl+V` or Right-Click -> Paste places the actual files!
 pub fn stage_host_files_to_clipboard(
     batch_id: &str,
     filenames: &[String],
@@ -807,33 +1059,33 @@ pub fn stage_host_files_to_clipboard(
         return 0;
     }
     let dir = clipboard_staging_root().join(batch_id);
-    if !dir.is_dir() {
+    if !is_safe_owned_dir(&dir) {
         return 0;
     }
     let mut paths = Vec::new();
     for raw in filenames.iter().take(MAX_CLIPBOARD_FILES_COUNT) {
         if let Some(safe) = sanitize_clip_filename(raw) {
             let candidate = dir.join(&safe);
-            if candidate.is_file() {
-                paths.push(candidate);
+            if let Ok(sm) = std::fs::symlink_metadata(&candidate) {
+                if !sm.file_type().is_symlink() && sm.is_file() {
+                    paths.push(candidate);
+                }
             }
         }
     }
     if paths.is_empty() {
         return 0;
     }
+    if !write_os_clipboard_files(&paths) {
+        return 0;
+    }
     let h = hash_file_paths(&paths);
-    {
-        let mut guard = tracker.lock().unwrap();
-        guard.last_files_hash = Some(h);
-        guard.last_text_hash = None;
-        guard.last_image_hash = None;
-    }
-    if write_os_clipboard_files(&paths) {
-        paths.len()
-    } else {
-        0
-    }
+    let mut guard = tracker.lock().unwrap();
+    guard.last_files_hash = Some(h);
+    guard.last_text_hash = None;
+    guard.last_image_hash = None;
+    record_os_seq(&mut guard);
+    paths.len()
 }
 
 #[cfg(test)]
@@ -875,5 +1127,37 @@ mod tests {
         assert!(!is_safe_batch_id("../escape"));
         assert!(sanitize_clip_filename("report.pdf").is_some());
         assert!(sanitize_clip_filename("..").is_none());
+    }
+
+    #[test]
+    fn clipboard_barrier_waits_for_inflight_write_before_paste() {
+        let barrier = std::sync::Arc::new(ClipboardBarrier::default());
+        let b2 = std::sync::Arc::clone(&barrier);
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c2 = std::sync::Arc::clone(&completed);
+
+        let seq = barrier.begin_write();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(45));
+            c2.store(true, std::sync::atomic::Ordering::SeqCst);
+            b2.finish_write(seq);
+        });
+
+        barrier.wait_idle(std::time::Duration::from_millis(500));
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn dual_format_accompaniment_and_full_path_hashing() {
+        assert!(text_looks_like_image_accompaniment("https://example.com/a.png"));
+        assert!(text_looks_like_image_accompaniment("file:///tmp/photo.jpg"));
+        assert!(text_looks_like_image_accompaniment(""));
+        assert!(!text_looks_like_image_accompaniment("Quarterly sales summary"));
+        assert!(!text_looks_like_image_accompaniment("https://a.com\nhttps://b.com"));
+
+        let h1 = hash_file_paths(&[PathBuf::from("/dir_a/report.pdf")]);
+        let h2 = hash_file_paths(&[PathBuf::from("/dir_b/report.pdf")]);
+        assert_ne!(h1, h2);
     }
 }

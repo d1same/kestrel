@@ -60,29 +60,54 @@ impl FileManager {
     }
 
     pub fn default_root() -> PathBuf {
+        if let Some(p) = crate::win_service::active_user_folder(crate::win_service::UserKnownFolder::Home) {
+            if p.exists() {
+                return p;
+            }
+        }
         directories::UserDirs::new()
             .map(|u| u.home_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
+    pub fn desktop_dir() -> PathBuf {
+        if let Some(p) =
+            crate::win_service::active_user_folder(crate::win_service::UserKnownFolder::Desktop)
+        {
+            if p.exists() {
+                return p;
+            }
+        }
+        directories::UserDirs::new()
+            .and_then(|u| u.desktop_dir().map(|d| d.to_path_buf()))
+            .filter(|d| d.exists())
+            .unwrap_or_else(Self::default_root)
+    }
+
     /// Safe confined directory used when `caps.shell == false` (e.g. Quick Support or restricted policy).
     pub fn confined_root() -> PathBuf {
-        let base = directories::UserDirs::new()
-            .and_then(|u| u.download_dir().map(|d| d.to_path_buf()))
-            .unwrap_or_else(Self::default_root);
+        let base = crate::win_service::active_user_folder(
+            crate::win_service::UserKnownFolder::Downloads,
+        )
+        .filter(|d| d.exists())
+        .or_else(|| {
+            directories::UserDirs::new().and_then(|u| u.download_dir().map(|d| d.to_path_buf()))
+        })
+        .unwrap_or_else(Self::default_root);
         let dir = base.join("Kestrel Transfers");
         let _ = std::fs::create_dir_all(&dir);
         std::fs::canonicalize(&dir).unwrap_or(dir)
     }
 
     fn resolve_path(raw_path: &str, confined: bool) -> Result<PathBuf> {
+        let trimmed = raw_path.trim();
         if confined {
             let root = Self::confined_root();
             let candidate =
-                if raw_path.trim().is_empty() || raw_path == "~" || raw_path == "~/Desktop" {
+                if trimmed.is_empty() || trimmed == "~" || trimmed.starts_with("~/") {
                     root.clone()
                 } else {
-                    let p = PathBuf::from(raw_path);
+                    let p = PathBuf::from(trimmed);
                     if p.is_absolute() { p } else { root.join(p) }
                 };
             let canon = std::fs::canonicalize(&candidate)?;
@@ -93,15 +118,25 @@ impl FileManager {
                 anyhow::bail!("symlinks are blocked in confined transfer mode");
             }
             Ok(canon)
-        } else if raw_path == "~/Desktop" {
-            let desktop = directories::UserDirs::new()
-                .and_then(|u| u.desktop_dir().map(|d| d.to_path_buf()))
-                .filter(|d| d.exists());
-            Ok(desktop.unwrap_or_else(Self::default_root))
-        } else if raw_path.trim().is_empty() || raw_path == "~" {
+        } else if trimmed == "~/Desktop" {
+            Ok(Self::desktop_dir())
+        } else if trimmed == "~/Downloads" {
+            let dl = crate::win_service::active_user_folder(
+                crate::win_service::UserKnownFolder::Downloads,
+            )
+            .filter(|d| d.exists())
+            .or_else(|| {
+                directories::UserDirs::new()
+                    .and_then(|u| u.download_dir().map(|d| d.to_path_buf()))
+                    .filter(|d| d.exists())
+            });
+            Ok(dl.unwrap_or_else(Self::default_root))
+        } else if trimmed.is_empty() || trimmed == "~" {
             Ok(Self::default_root())
+        } else if let Some(rel) = trimmed.strip_prefix("~/") {
+            Ok(Self::default_root().join(rel))
         } else {
-            Ok(PathBuf::from(raw_path))
+            Ok(PathBuf::from(trimmed))
         }
     }
 
@@ -250,11 +285,16 @@ impl FileManager {
                 message: "too many concurrent uploads".into(),
             };
         }
-        let safe_name = Path::new(filename)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .filter(|n| !n.is_empty() && n != "." && n != ".." && !is_windows_reserved_name(n))
-            .unwrap_or_else(|| "uploaded.bin".into());
+        let is_clip_stage = dest_dir.starts_with("__kestrel_clipboard__/");
+        let safe_name = if is_clip_stage {
+            crate::clipboard::sanitize_clip_filename(filename).unwrap_or_else(|| "uploaded.bin".into())
+        } else {
+            Path::new(filename)
+                .file_name()
+                .map(|n| n.to_string_lossy().trim().to_string())
+                .filter(|n| !n.is_empty() && n != "." && n != ".." && !is_windows_reserved_name(n))
+                .unwrap_or_else(|| "uploaded.bin".into())
+        };
 
         let dir = if let Some(batch_id) = dest_dir.strip_prefix("__kestrel_clipboard__/") {
             match crate::clipboard::clipboard_staging_dir(batch_id) {
@@ -291,16 +331,9 @@ impl FileManager {
             }
         }
 
-        // Write into an exclusive staging file first so pre-existing files are never truncated/deleted on BLAKE3 failure
+        // Write into a short exclusive staging file so long filenames never trip Windows 260-char MAX_PATH
         let seq_nonce = UPLOAD_NONCE.fetch_add(1, Ordering::Relaxed);
-        let ts_nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let staging_path = dir.join(format!(
-            ".{}.{}.{}.kestrel.part",
-            safe_name, ts_nonce, seq_nonce
-        ));
+        let staging_path = dir.join(format!(".kestrel-{}-{}.part", std::process::id(), seq_nonce));
 
         match OpenOptions::new()
             .create_new(true)
@@ -390,17 +423,23 @@ impl FileManager {
                     });
                 }
             }
-            if let Err(e) = std::fs::rename(&finished.staging_path, &finished.final_path) {
-                // On Windows rename cannot overwrite existing file; replace safely after verification
-                let _ = std::fs::remove_file(&finished.final_path);
-                if let Err(e2) = std::fs::rename(&finished.staging_path, &finished.final_path) {
-                    let _ = std::fs::remove_file(&finished.staging_path);
-                    return Some(E2eePayload::FileTransferAck {
-                        transfer_id,
-                        ok: false,
-                        message: format!("commit failed: {} / {}", e, e2),
-                    });
-                }
+            if let Err(e) = replace_file_atomically(&finished.staging_path, &finished.final_path) {
+                let _ = std::fs::remove_file(&finished.staging_path);
+                return Some(E2eePayload::FileTransferAck {
+                    transfer_id,
+                    ok: false,
+                    message: format!("commit failed: {}", e),
+                });
+            }
+            #[cfg(unix)]
+            if finished.final_path.to_string_lossy().contains("clipboard")
+                && unsafe { libc::geteuid() } == 0
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &finished.final_path,
+                    std::fs::Permissions::from_mode(0o644),
+                );
             }
             return Some(E2eePayload::FileTransferAck {
                 transfer_id,
@@ -409,6 +448,41 @@ impl FileManager {
             });
         }
         None
+    }
+}
+
+fn replace_file_atomically(staging: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src: Vec<u16> = staging.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut last_err = std::io::Error::last_os_error();
+        // Retry briefly in case Windows Defender is scanning the freshly written .part file
+        for attempt in 0..8 {
+            let ok = unsafe {
+                MoveFileExW(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            last_err = std::io::Error::last_os_error();
+            if attempt < 7 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        Err(last_err)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(staging, target)
     }
 }
 

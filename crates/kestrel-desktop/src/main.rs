@@ -776,7 +776,32 @@ fn toggle_window_fullscreen(win: &Window, wv: &WebView, state: &mut WindowUiStat
     }
 }
 
+fn window_id_key(id: WindowId) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut h);
+    h.finish()
+}
+
+#[derive(serde::Deserialize)]
+struct StageChunkIpc {
+    batch_id: String,
+    filename: String,
+    is_first: bool,
+    data_b64: String,
+}
+
+#[derive(serde::Deserialize)]
+struct StageCommitIpc {
+    batch_id: String,
+    filenames: Vec<String>,
+}
+
 enum StageCmd {
+    Watch {
+        win_key: u64,
+        enabled: bool,
+    },
     Chunk {
         batch_id: String,
         filename: String,
@@ -784,6 +809,7 @@ enum StageCmd {
         data_b64: String,
     },
     Commit {
+        win_id: WindowId,
         batch_id: String,
         filenames: Vec<String>,
     },
@@ -795,16 +821,21 @@ fn handle_clipboard_ipc(
     body: &str,
     win_id: WindowId,
     cb: &Arc<clipboard::DesktopClipboard>,
-    stage_tx: &std::sync::mpsc::SyncSender<StageCmd>,
+    stage_tx: &std::sync::mpsc::Sender<StageCmd>,
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
 ) -> bool {
     if body == "clipboard_watch:on" {
-        let cb_bg = Arc::clone(cb);
-        std::thread::spawn(move || cb_bg.set_watching(true));
+        let _ = stage_tx.send(StageCmd::Watch {
+            win_key: window_id_key(win_id),
+            enabled: true,
+        });
         return true;
     }
     if body == "clipboard_watch:off" {
-        cb.set_watching(false);
+        let _ = stage_tx.send(StageCmd::Watch {
+            win_key: window_id_key(win_id),
+            enabled: false,
+        });
         return true;
     }
     if let Some(rest) = body.strip_prefix("clipboard_read:") {
@@ -847,30 +878,45 @@ fn handle_clipboard_ipc(
         return true;
     }
     if let Some(rest) = body.strip_prefix("clipboard_stage_chunk:") {
-        // Format: <batch_id>|<is_first:0|1>|<filename>|<data_b64>
-        let mut parts = rest.splitn(4, '|');
-        if let (Some(batch_id), Some(first_s), Some(filename), Some(data_b64)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        {
-            let _ = stage_tx.try_send(StageCmd::Chunk {
-                batch_id: batch_id.to_string(),
-                filename: filename.to_string(),
-                is_first: first_s == "1",
-                data_b64: data_b64.to_string(),
+        if let Ok(parsed) = serde_json::from_str::<StageChunkIpc>(rest) {
+            let _ = stage_tx.send(StageCmd::Chunk {
+                batch_id: parsed.batch_id,
+                filename: parsed.filename,
+                is_first: parsed.is_first,
+                data_b64: parsed.data_b64,
             });
+        } else {
+            // Legacy pipe-delimited fallback: <batch_id>|<is_first:0|1>|<filename>|<data_b64>
+            let mut parts = rest.splitn(4, '|');
+            if let (Some(batch_id), Some(first_s), Some(filename), Some(data_b64)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                let _ = stage_tx.send(StageCmd::Chunk {
+                    batch_id: batch_id.to_string(),
+                    filename: filename.to_string(),
+                    is_first: first_s == "1",
+                    data_b64: data_b64.to_string(),
+                });
+            }
         }
         return true;
     }
     if let Some(rest) = body.strip_prefix("clipboard_stage_commit:") {
-        // Format: <batch_id>|<file1>\n<file2>
-        if let Some((batch_id, names_raw)) = rest.split_once('|') {
+        if let Ok(parsed) = serde_json::from_str::<StageCommitIpc>(rest) {
+            let _ = stage_tx.send(StageCmd::Commit {
+                win_id,
+                batch_id: parsed.batch_id,
+                filenames: parsed.filenames,
+            });
+        } else if let Some((batch_id, names_raw)) = rest.split_once('|') {
             let filenames: Vec<String> = names_raw
                 .lines()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .collect();
-            let _ = stage_tx.try_send(StageCmd::Commit {
+            let _ = stage_tx.send(StageCmd::Commit {
+                win_id,
                 batch_id: batch_id.to_string(),
                 filenames,
             });
@@ -878,11 +924,11 @@ fn handle_clipboard_ipc(
         return true;
     }
     if let Some(text) = body.strip_prefix("clipboard_set_text:") {
-        let _ = stage_tx.try_send(StageCmd::SetText(text.to_string()));
+        let _ = stage_tx.send(StageCmd::SetText(text.to_string()));
         return true;
     }
     if let Some(png_b64) = body.strip_prefix("clipboard_set_image:") {
-        let _ = stage_tx.try_send(StageCmd::SetImage(png_b64.to_string()));
+        let _ = stage_tx.send(StageCmd::SetImage(png_b64.to_string()));
         return true;
     }
     false
@@ -985,14 +1031,18 @@ fn main() -> anyhow::Result<()> {
     }
 
     let desktop_clipboard = Arc::new(clipboard::DesktopClipboard::new());
-    let (stage_tx, stage_rx) = std::sync::mpsc::sync_channel::<StageCmd>(256);
+    let (stage_tx, stage_rx) = std::sync::mpsc::channel::<StageCmd>();
 
-    // Single ordered bounded worker for clipboard writes, PNG decode, and staged remote file commits
+    // Single ordered reliable FIFO worker for watch toggles, clipboard writes, PNG decode, and staged remote file commits
     {
         let cb_stage = Arc::clone(&desktop_clipboard);
+        let stage_proxy = proxy.clone();
         std::thread::spawn(move || {
             while let Ok(cmd) = stage_rx.recv() {
                 match cmd {
+                    StageCmd::Watch { win_key, enabled } => {
+                        cb_stage.set_window_watching(win_key, enabled);
+                    }
                     StageCmd::Chunk {
                         batch_id,
                         filename,
@@ -1002,10 +1052,20 @@ fn main() -> anyhow::Result<()> {
                         cb_stage.stage_download_chunk(&batch_id, &filename, is_first, &data_b64);
                     }
                     StageCmd::Commit {
+                        win_id,
                         batch_id,
                         filenames,
                     } => {
-                        cb_stage.commit_staged_files(&batch_id, &filenames);
+                        let count = cb_stage.commit_staged_files(&batch_id, &filenames);
+                        let ev = clipboard::NativeClipboardEvent::StageResult {
+                            batch_id,
+                            ok: count > 0,
+                            count,
+                        };
+                        if let Ok(json) = serde_json::to_string(&ev) {
+                            let _ = stage_proxy
+                                .send_event(UserEvent::NativeClipboard(Some(win_id), json));
+                        }
                     }
                     StageCmd::SetText(text) => {
                         cb_stage.write_text(text);
@@ -1022,11 +1082,24 @@ fn main() -> anyhow::Result<()> {
     {
         let cb_watch = Arc::clone(&desktop_clipboard);
         let cb_proxy = proxy.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(450));
-            if let Some(ev) = cb_watch.poll_change() {
-                if let Ok(json) = serde_json::to_string(&ev) {
-                    let _ = cb_proxy.send_event(UserEvent::NativeClipboard(None, json));
+        std::thread::spawn(move || {
+            let mut delay_ms = 350u64;
+            loop {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                match cb_watch.poll_change() {
+                    clipboard::PollResult::Event(ev) => {
+                        delay_ms = 350;
+                        if let Ok(json) = serde_json::to_string(&ev) {
+                            let _ = cb_proxy.send_event(UserEvent::NativeClipboard(None, json));
+                        }
+                    }
+                    clipboard::PollResult::Unchanged => {
+                        delay_ms = 350;
+                    }
+                    clipboard::PollResult::Busy => {
+                        // Transient OS clipboard lock (e.g. another app mid-Ctrl+C): retry fast!
+                        delay_ms = 50;
+                    }
                 }
             }
         });
@@ -1046,6 +1119,7 @@ fn main() -> anyhow::Result<()> {
     let desktop_init_script = build_desktop_init_script();
 
     let mut builder = WebViewBuilder::with_web_context(&mut web_context)
+        .with_clipboard(true)
         .with_background_color((13, 15, 19, 255))
         .with_initialization_script(&desktop_init_script)
         .with_new_window_req_handler(move |target_url| {
@@ -1143,6 +1217,7 @@ fn main() -> anyhow::Result<()> {
 
     let webview = builder.build(&window)?;
     let mut main_ui_state = WindowUiState::default();
+    let mut active_window_id = main_window_id;
     // Tuple order: WebView BEFORE Window so the child WebView always drops before its parent native Window.
     let mut secondary_windows: HashMap<WindowId, (WebView, Window, WindowUiState)> = HashMap::new();
     let loop_proxy = proxy.clone();
@@ -1156,11 +1231,15 @@ fn main() -> anyhow::Result<()> {
                 ..
             } => {
                 if window_id == main_window_id {
-                    desktop_clipboard.set_watching(false);
+                    desktop_clipboard.clear_all_watching();
                     secondary_windows.clear();
                     *control_flow = ControlFlow::Exit;
                 } else {
+                    desktop_clipboard.set_window_watching(window_id_key(window_id), false);
                     secondary_windows.remove(&window_id);
+                    if active_window_id == window_id {
+                        active_window_id = main_window_id;
+                    }
                 }
             }
             Event::WindowEvent {
@@ -1168,6 +1247,9 @@ fn main() -> anyhow::Result<()> {
                 event: WindowEvent::Focused(is_focused),
                 ..
             } => {
+                if is_focused {
+                    active_window_id = window_id;
+                }
                 if window_id == main_window_id {
                     handle_window_activity(&window, &webview, &mut main_ui_state, Some(is_focused));
                 } else if let Some((swv, swin, sstate)) = secondary_windows.get_mut(&window_id) {
@@ -1220,7 +1302,7 @@ fn main() -> anyhow::Result<()> {
             }
             Event::UserEvent(UserEvent::ShowLauncher) => {
                 // Only mark launcher active when actually switching back to built-in launcher HTML
-                desktop_clipboard.set_watching(false);
+                desktop_clipboard.clear_all_watching();
                 launcher_active.store(true, Ordering::SeqCst);
                 let _ = webview.load_html(LAUNCHER_HTML);
             }
@@ -1237,7 +1319,11 @@ fn main() -> anyhow::Result<()> {
                 let mut local_mons: Vec<_> = elwt.available_monitors().collect();
                 local_mons.sort_by_key(|m| (m.position().x, m.position().y));
 
+                for sid in secondary_windows.keys() {
+                    desktop_clipboard.set_window_watching(window_id_key(*sid), false);
+                }
                 secondary_windows.clear();
+                active_window_id = main_window_id;
 
                 // Place main window (Display 1 / index 0) cleanly on the leftmost local monitor
                 if let Some(m0) = local_mons.first() {
@@ -1280,6 +1366,7 @@ fn main() -> anyhow::Result<()> {
                     let sec_cb = Arc::clone(&desktop_clipboard);
                     let sec_stage = stage_tx.clone();
                     let sec_wv = WebViewBuilder::with_web_context(&mut web_context)
+                        .with_clipboard(true)
                         .with_background_color((13, 15, 19, 255))
                         .with_initialization_script(&desktop_init_script)
                         .with_new_window_req_handler(move |u| {
@@ -1339,6 +1426,7 @@ fn main() -> anyhow::Result<()> {
                     let sec_cb = Arc::clone(&desktop_clipboard);
                     let sec_stage = stage_tx.clone();
                     if let Ok(wv) = WebViewBuilder::with_web_context(&mut web_context)
+                        .with_clipboard(true)
                         .with_background_color((13, 15, 19, 255))
                         .with_initialization_script(&desktop_init_script)
                         .with_new_window_req_handler(move |u| {
@@ -1403,7 +1491,18 @@ fn main() -> anyhow::Result<()> {
                             dispatch_native_clipboard(swv, &payload_json);
                         }
                     }
-                    _ => {
+                    Some(_) => {
+                        dispatch_native_clipboard(&webview, &payload_json);
+                    }
+                    None => {
+                        // Background poll event: route to the active Kestrel window so popout
+                        // sessions receive local copies without duplicating uploads across windows.
+                        if active_window_id != main_window_id {
+                            if let Some((swv, _, _)) = secondary_windows.get(&active_window_id) {
+                                dispatch_native_clipboard(swv, &payload_json);
+                                return;
+                            }
+                        }
                         dispatch_native_clipboard(&webview, &payload_json);
                     }
                 }
