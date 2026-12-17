@@ -1,0 +1,5 @@
+# Statically link the Windows MSVC C runtime (`libcmt` / `libvcruntime`) into all Windows
+# binaries (`kestrel-desktop`, `kestrel-agent`, `kestrel-quicksupport`, `kestrel-server`)
+# so fresh Windows 10/11 machines never hit "VCRUNTIME140.dll was not found".
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

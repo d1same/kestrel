@@ -111,6 +111,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release -p kestrel-desktop -p kestrel-agent -p kestrel-quicksupport
+      - name: Verify Zero VCRUNTIME140 / VC++ Redist Dependency
+        shell: pwsh
+        run: |
+          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio","C:\Program Files (x86)\Microsoft Visual Studio" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          foreach ($f in @("target\release\kestrel-desktop.exe","target\release\kestrel-agent.exe","target\release\kestrel-quicksupport.exe")) {
+            $deps = (& $dumpbin /dependents $f | Out-String)
+            if ($deps -match '(?i)(vcruntime|msvcp|concrt)140') {
+              throw "$f dynamically imports VC++ runtime DLL (missing +crt-static):`n$deps"
+            }
+          }
+          Write-Host "PASS: All Windows release binaries statically link CRT (zero VCRUNTIME140.dll dependency)"
       - name: Optional Authenticode Signing (Binaries before Inno Setup)
         shell: pwsh
         env:
