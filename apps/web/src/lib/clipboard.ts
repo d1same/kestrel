@@ -4,6 +4,7 @@ import { ClipboardFileEntry } from './types';
 interface KestrelDesktopWindow extends Window {
   __KESTREL_DESKTOP__?: boolean;
   __KESTREL_NATIVE_CLIPBOARD__?: boolean;
+  __KESTREL_CLIPBOARD_PROTO__?: number;
   ipc?: { postMessage: (msg: string) => void };
 }
 
@@ -32,6 +33,13 @@ function desktopWin(): KestrelDesktopWindow | null {
 export function hasNativeDesktopClipboard(): boolean {
   const w = desktopWin();
   return Boolean(w?.__KESTREL_NATIVE_CLIPBOARD__ && w?.ipc);
+}
+
+export function hasNativeClipboardProtoV2(): boolean {
+  const w = desktopWin();
+  return Boolean(
+    w?.__KESTREL_NATIVE_CLIPBOARD__ && w?.ipc && (w.__KESTREL_CLIPBOARD_PROTO__ ?? 1) >= 2
+  );
 }
 
 export function setNativeClipboardWatch(enabled: boolean): void {
@@ -319,7 +327,8 @@ export function stageNativeClipboardChunk(
   dataB64: string
 ): void {
   const w = desktopWin();
-  if (w?.__KESTREL_NATIVE_CLIPBOARD__ && w?.ipc) {
+  if (!w?.__KESTREL_NATIVE_CLIPBOARD__ || !w?.ipc) return;
+  if (hasNativeClipboardProtoV2()) {
     w.ipc.postMessage(
       `clipboard_stage_chunk:${JSON.stringify({
         batch_id: batchId,
@@ -328,28 +337,51 @@ export function stageNativeClipboardChunk(
         data_b64: dataB64,
       })}`
     );
+  } else {
+    // Backward compatibility with pre-v2 Kestrel Console binaries (pipe-delimited IPC)
+    const legacyName = filename.replace(/[|\r\n]/g, '_');
+    w.ipc.postMessage(
+      `clipboard_stage_chunk:${batchId}|${isFirst ? '1' : '0'}|${legacyName}|${dataB64}`
+    );
   }
 }
 
 export function commitNativeClipboardFiles(batchId: string, filenames: string[]): void {
   const w = desktopWin();
-  if (w?.__KESTREL_NATIVE_CLIPBOARD__ && w?.ipc && filenames.length > 0) {
+  if (!w?.__KESTREL_NATIVE_CLIPBOARD__ || !w?.ipc || filenames.length === 0) return;
+  if (hasNativeClipboardProtoV2()) {
     w.ipc.postMessage(
       `clipboard_stage_commit:${JSON.stringify({
         batch_id: batchId,
         filenames,
       })}`
     );
+  } else {
+    const legacyNames = filenames.map((n) => n.replace(/[|\r\n]/g, '_')).join('\n');
+    w.ipc.postMessage(`clipboard_stage_commit:${batchId}|${legacyNames}`);
+  }
+}
+
+export function abortNativeClipboardBatch(batchId: string): void {
+  const w = desktopWin();
+  if (hasNativeClipboardProtoV2() && w?.ipc) {
+    w.ipc.postMessage(`clipboard_stage_abort:${batchId}`);
   }
 }
 
 export function waitForNativeStageResult(
   batchId: string,
-  timeoutMs = 8000
+  timeoutMs = 30000
 ): Promise<{ ok: boolean; count: number }> {
   const w = desktopWin();
   if (!w?.__KESTREL_NATIVE_CLIPBOARD__ || !w?.ipc) {
     return Promise.resolve({ ok: false, count: 0 });
+  }
+  if (!hasNativeClipboardProtoV2()) {
+    // Legacy pre-v2 Console binaries do not emit `stage_result` events
+    return new Promise((resolve) =>
+      window.setTimeout(() => resolve({ ok: true, count: 1 }), 150)
+    );
   }
   return new Promise((resolve) => {
     let settled = false;

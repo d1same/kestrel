@@ -396,6 +396,7 @@ const LAUNCHER_HTML: &str = r#"<!doctype html>
 const DESKTOP_INIT_SCRIPT: &str = r#"
   window.__KESTREL_DESKTOP__ = true;
   window.__KESTREL_NATIVE_CLIPBOARD__ = true;
+  window.__KESTREL_CLIPBOARD_PROTO__ = 2;
   window.__KESTREL_FULLSCREEN__ = false;
   window.addEventListener('keydown', (e) => {
     if (e.key === 'F11') {
@@ -830,6 +831,7 @@ enum StageCmd {
         batch_id: String,
         filenames: Vec<String>,
     },
+    Abort(String),
     SetText(String),
     SetImage(String),
 }
@@ -940,6 +942,10 @@ fn handle_clipboard_ipc(
         }
         return true;
     }
+    if let Some(batch_id) = body.strip_prefix("clipboard_stage_abort:") {
+        let _ = stage_tx.send(StageCmd::Abort(batch_id.trim().to_string()));
+        return true;
+    }
     if let Some(text) = body.strip_prefix("clipboard_set_text:") {
         let _ = stage_tx.send(StageCmd::SetText(text.to_string()));
         return true;
@@ -952,9 +958,12 @@ fn handle_clipboard_ipc(
 }
 
 fn dispatch_native_clipboard(wv: &WebView, payload_json: &str) {
+    let safe_json = payload_json
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     let script = format!(
         "window.dispatchEvent(new CustomEvent('kestrel-native-clipboard',{{detail:{}}}));",
-        payload_json
+        safe_json
     );
     let _ = wv.evaluate_script(&script);
 }
@@ -1086,6 +1095,9 @@ fn main() -> anyhow::Result<()> {
                             let _ = stage_proxy
                                 .send_event(UserEvent::NativeClipboard(Some(win_id), json));
                         }
+                    }
+                    StageCmd::Abort(batch_id) => {
+                        cb_stage.abort_staged_batch(&batch_id);
                     }
                     StageCmd::SetText(text) => {
                         cb_stage.write_text(text);

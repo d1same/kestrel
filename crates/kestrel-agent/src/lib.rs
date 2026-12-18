@@ -522,6 +522,7 @@ struct PeerSession {
     privacy: privacy::PrivacyController,
     clip_cmd_tx: Option<std::sync::mpsc::Sender<ClipboardWorkerCmd>>,
     clip_barrier: Arc<clipboard::ClipboardBarrier>,
+    clipboard_tracker: Arc<Mutex<clipboard::ClipboardTracker>>,
     file_mgr: Arc<Mutex<files::FileManager>>,
     shell_mgr: Arc<Mutex<shell::ShellManager>>,
 }
@@ -1264,6 +1265,7 @@ async fn run_connection_once(
                                 privacy: privacy::PrivacyController::new(),
                                 clip_cmd_tx,
                                 clip_barrier,
+                                clipboard_tracker,
                                 file_mgr: Arc::new(Mutex::new(files::FileManager::new())),
                                 shell_mgr: Arc::new(Mutex::new(shell::ShellManager::new())),
                             },
@@ -1477,6 +1479,7 @@ fn spawn_clipboard_worker(
         }
 
         let mut next_poll_wait = Duration::from_millis(350);
+        let mut busy_streak: u8 = 0;
         while !*stop_rx.borrow() {
             let mut woke_for_copy = false;
             match cmd_rx.recv_timeout(next_poll_wait) {
@@ -1557,6 +1560,7 @@ fn spawn_clipboard_worker(
             };
             match clipboard::poll_clipboard_change(cb, &tracker, eff.file_transfer) {
                 clipboard::PollOutcome::Changed(change) => {
+                    busy_streak = 0;
                     next_poll_wait = Duration::from_millis(350);
                     let payload = match change {
                         clipboard::ClipboardChange::Text(text) => E2eePayload::ClipboardSync { text },
@@ -1582,10 +1586,17 @@ fn spawn_clipboard_worker(
                     );
                 }
                 clipboard::PollOutcome::Busy => {
-                    // Clipboard was transiently locked by another app; retry quickly without losing the copy!
-                    next_poll_wait = Duration::from_millis(45);
+                    // Clipboard was transiently locked/rendering by another app; retry quickly up to 8 times
+                    // (~360ms) then relax cadence so a wedged OLE clipboard owner cannot spin CPU!
+                    busy_streak = busy_streak.saturating_add(1);
+                    next_poll_wait = if busy_streak <= 8 {
+                        Duration::from_millis(45)
+                    } else {
+                        Duration::from_millis(350)
+                    };
                 }
                 clipboard::PollOutcome::Unchanged => {
+                    busy_streak = 0;
                     next_poll_wait = Duration::from_millis(350);
                 }
             }
@@ -2141,11 +2152,10 @@ fn handle_e2ee_payload(
             if is_paste && caps.clipboard {
                 input_ctrl.wait_clipboard_barrier(Arc::clone(&sess.clip_barrier));
             }
-            let is_copy_release = !pressed
-                && (ctrl || meta)
+            let is_copy_combo = (ctrl || meta)
                 && (code == "KeyC" || code == "KeyX" || code == "Insert");
             input_ctrl.key_event(&code, &key, pressed, ctrl, alt, shift, meta);
-            if is_copy_release {
+            if is_copy_combo {
                 if let Some(ref tx) = sess.clip_cmd_tx {
                     let _ = tx.send(ClipboardWorkerCmd::WakePoll);
                 }
@@ -2221,7 +2231,11 @@ fn handle_e2ee_payload(
             send_encrypted_payload(session_id, ChannelId::Files, &resp, &sess.cipher, out_tx);
         }
         E2eePayload::FileDownloadReq { transfer_id, path } if caps.file_transfer => {
-            let confined = !caps.shell;
+            let is_offered_clip = (transfer_id.starts_with("cbdl_")
+                || transfer_id.starts_with("dl_clip_"))
+                && caps.clipboard
+                && clipboard::is_offered_clipboard_path(&sess.clipboard_tracker, &path);
+            let confined = !caps.shell && !is_offered_clip;
             let cipher = Arc::clone(&sess.cipher);
             let tx = out_tx.clone();
             let bulk = Arc::clone(pending_bulk);

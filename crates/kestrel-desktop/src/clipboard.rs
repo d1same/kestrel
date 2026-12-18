@@ -85,11 +85,21 @@ pub enum NativeClipboardEvent {
     },
 }
 
+struct ActiveStageFile {
+    batch_id: String,
+    safe_name: String,
+    file: std::fs::File,
+    root_bytes_est: u64,
+}
+
 pub struct DesktopClipboard {
     tracker: Mutex<Tracker>,
     /// Serializes OS clipboard reads & writes so writes never race `poll_change()` and
     /// holds a persistent `arboard::Clipboard` so Linux X11 clipboard ownership never drops!
     io_cb: Mutex<Option<Clipboard>>,
+    /// Keeps the current staged remote file open across chunks so Windows Defender never
+    /// triggers `ERROR_SHARING_VIOLATION` between chunks and avoids O(N^2) dir walks.
+    stage_writer: Mutex<Option<ActiveStageFile>>,
     watching: AtomicBool,
 }
 
@@ -139,6 +149,40 @@ pub fn is_safe_batch_id(batch_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+fn is_windows_reserved_filename(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn sanitize_clip_filename(raw: &str) -> Option<String> {
     let base = Path::new(raw).file_name()?.to_string_lossy().trim().to_string();
     if base.is_empty()
@@ -149,7 +193,25 @@ pub fn sanitize_clip_filename(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(base)
+    // Deterministically replace Windows-illegal chars (`:*?"<>|`) so files copied from
+    // macOS/Linux (e.g. timestamps with colons) stage cleanly on Windows too!
+    let mut cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    while cleaned.ends_with(['.', ' ']) {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    if is_windows_reserved_filename(&cleaned) {
+        cleaned.insert(0, '_');
+    }
+    Some(cleaned)
 }
 
 fn staging_root() -> PathBuf {
@@ -448,19 +510,21 @@ fn read_os_clipboard_files_checked() -> Result<Vec<PathBuf>, ()> {
         }
         let mut paths = Vec::new();
         let hdrop = GetClipboardData(CF_HDROP);
-        if !hdrop.is_null() {
-            let count = DragQueryFileW(hdrop as _, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
-            for i in 0..count.min(MAX_CLIPBOARD_FILES_COUNT as u32) {
-                let len = DragQueryFileW(hdrop as _, i, std::ptr::null_mut(), 0);
-                if len == 0 || len > 32767 {
-                    continue;
-                }
-                let mut buf = vec![0u16; (len + 1) as usize];
-                let copied = DragQueryFileW(hdrop as _, i, buf.as_mut_ptr(), buf.len() as u32);
-                if copied > 0 {
-                    buf.truncate(copied as usize);
-                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf)));
-                }
+        if hdrop.is_null() {
+            CloseClipboard();
+            return Err(());
+        }
+        let count = DragQueryFileW(hdrop as _, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+        for i in 0..count.min(MAX_CLIPBOARD_FILES_COUNT as u32) {
+            let len = DragQueryFileW(hdrop as _, i, std::ptr::null_mut(), 0);
+            if len == 0 || len > 32767 {
+                continue;
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = DragQueryFileW(hdrop as _, i, buf.as_mut_ptr(), buf.len() as u32);
+            if copied > 0 {
+                buf.truncate(copied as usize);
+                paths.push(PathBuf::from(String::from_utf16_lossy(&buf)));
             }
         }
         CloseClipboard();
@@ -772,6 +836,7 @@ impl DesktopClipboard {
         Self {
             tracker: Mutex::new(Tracker::default()),
             io_cb: Mutex::new(None),
+            stage_writer: Mutex::new(None),
             watching: AtomicBool::new(false),
         }
     }
@@ -993,7 +1058,34 @@ impl DesktopClipboard {
         g.failed_batches.insert(batch_id.to_string());
     }
 
+    fn close_stage_writer(&self) {
+        if let Some(active) = self.stage_writer.lock().unwrap().take() {
+            let _ = active.file.sync_all();
+            drop(active.file);
+        }
+    }
+
+    pub fn abort_staged_batch(&self, batch_id: &str) {
+        if !is_safe_batch_id(batch_id) {
+            return;
+        }
+        {
+            let mut sw = self.stage_writer.lock().unwrap();
+            if sw.as_ref().map(|a| a.batch_id.as_str()) == Some(batch_id) {
+                sw.take();
+            }
+        }
+        self.mark_batch_failed(batch_id);
+        let dir = staging_root().join(batch_id);
+        if is_safe_owned_dir(&dir) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// Writes a downloaded chunk from a remote copied file into the local temp clipboard staging folder.
+    /// Keeps the file handle open across consecutive chunks of the same file so Windows Defender
+    /// real-time scanning never locks the file between chunks (`ERROR_SHARING_VIOLATION`) and
+    /// avoids rescanning the staging directory tree on every chunk.
     pub fn stage_download_chunk(
         &self,
         batch_id: &str,
@@ -1011,9 +1103,51 @@ impl DesktopClipboard {
             }
         }
         let Some(safe_name) = sanitize_clip_filename(filename) else {
+            self.close_stage_writer();
             self.mark_batch_failed(batch_id);
             return false;
         };
+        let Ok(bytes) = B64.decode(data_b64.as_bytes()) else {
+            self.close_stage_writer();
+            self.mark_batch_failed(batch_id);
+            return false;
+        };
+
+        // Fast path: continue streaming into the already-open file handle for this file!
+        if !is_first {
+            let mut sw = self.stage_writer.lock().unwrap();
+            if let Some(ref mut active) = *sw {
+                if active.batch_id == batch_id && active.safe_name == safe_name {
+                    let next_total = active.root_bytes_est.saturating_add(bytes.len() as u64);
+                    if next_total > MAX_CLIPBOARD_FILES_TOTAL_BYTES {
+                        let root = staging_root();
+                        evict_other_staging_batches(&root, batch_id);
+                        let refreshed = dir_size_bytes(&root);
+                        if refreshed.saturating_add(bytes.len() as u64)
+                            > MAX_CLIPBOARD_FILES_TOTAL_BYTES
+                        {
+                            *sw = None;
+                            drop(sw);
+                            self.mark_batch_failed(batch_id);
+                            return false;
+                        }
+                        active.root_bytes_est = refreshed;
+                    }
+                    if active.file.write_all(&bytes).is_err() {
+                        *sw = None;
+                        drop(sw);
+                        self.mark_batch_failed(batch_id);
+                        return false;
+                    }
+                    active.root_bytes_est = active.root_bytes_est.saturating_add(bytes.len() as u64);
+                    return true;
+                }
+            }
+        }
+
+        // Switching files or starting a new file: close any prior open staging handle cleanly.
+        self.close_stage_writer();
+
         let root = staging_root();
         if let Ok(sm) = std::fs::symlink_metadata(&root) {
             if sm.file_type().is_symlink() || !is_safe_owned_dir(&root) {
@@ -1046,10 +1180,6 @@ impl DesktopClipboard {
             self.mark_batch_failed(batch_id);
             return false;
         }
-        let Ok(bytes) = B64.decode(data_b64.as_bytes()) else {
-            self.mark_batch_failed(batch_id);
-            return false;
-        };
         // Hard cumulative disk quota (100 MiB across all staged clipboard files) prevents
         // a malicious remote host or Quick-Support guest from filling local disk. If old
         // batches are consuming quota, evict them before rejecting the new transfer!
@@ -1076,20 +1206,42 @@ impl DesktopClipboard {
         } else {
             opts.append(true);
         }
-        let Ok(mut f) = opts.open(&target) else {
+        let mut opened = None;
+        for attempt in 0..8 {
+            match opts.open(&target) {
+                Ok(f) => {
+                    opened = Some(f);
+                    break;
+                }
+                Err(_) if attempt < 7 => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+        let Some(mut f) = opened else {
             self.mark_batch_failed(batch_id);
             return false;
         };
         if f.write_all(&bytes).is_err() {
+            drop(f);
             self.mark_batch_failed(batch_id);
             return false;
         }
+        *self.stage_writer.lock().unwrap() = Some(ActiveStageFile {
+            batch_id: batch_id.to_string(),
+            safe_name,
+            file: f,
+            root_bytes_est: existing_bytes.saturating_add(bytes.len() as u64),
+        });
         true
     }
 
     /// Loads locally staged remote files onto the local OS file clipboard (`CF_HDROP` / Finder / Linux)
     /// so `Ctrl+V` pastes the actual files right into local Explorer/Finder/apps!
     pub fn commit_staged_files(&self, batch_id: &str, filenames: &[String]) -> usize {
+        // Flush and close the active open staging file handle BEFORE Explorer/Finder reads it!
+        self.close_stage_writer();
         if !is_safe_batch_id(batch_id) || filenames.is_empty() {
             return 0;
         }
@@ -1131,12 +1283,6 @@ impl DesktopClipboard {
             g.last_files_hash = Some(h);
             g.last_text_hash = None;
             g.last_image_hash = None;
-            if g.allowed_read_paths.len().saturating_add(paths.len()) > 64 {
-                g.allowed_read_paths.clear();
-            }
-            for p in &paths {
-                g.allowed_read_paths.insert(p.clone());
-            }
             record_os_seq(&mut g);
         }
         paths.len()
@@ -1211,6 +1357,13 @@ impl DesktopClipboard {
                 let valid = collect_valid_clipboard_files(&raw_files);
                 if !valid.is_empty() {
                     let valid_paths: Vec<PathBuf> = valid.iter().map(|(p, _)| p.clone()).collect();
+                    let stage_root = staging_root();
+                    // Never re-upload our own locally staged remote files back to the remote host!
+                    if valid_paths.iter().all(|p| p.starts_with(&stage_root)) {
+                        let mut g = self.tracker.lock().unwrap();
+                        record_os_seq(&mut g);
+                        return PollResult::Unchanged;
+                    }
                     let h = hash_file_paths(&valid_paths);
                     let changed = {
                         let mut g = self.tracker.lock().unwrap();
@@ -1418,5 +1571,41 @@ mod tests {
         assert!(cb.stage_download_chunk(batch, "a.txt", true, "aGVsbG8="));
         assert!(!cb.stage_download_chunk(batch, "a.txt", false, "!!!not-base64!!!"));
         assert_eq!(cb.commit_staged_files(batch, &["a.txt".to_string()]), 0);
+    }
+
+    #[test]
+    fn multi_chunk_staging_cross_os_filenames_and_abort_cleanup() {
+        // Cross-OS filenames (macOS/Linux colons, Windows reserved names, trailing dots) sanitize deterministically
+        assert_eq!(
+            sanitize_clip_filename("Screenshot 12:30:45.png").as_deref(),
+            Some("Screenshot 12_30_45.png")
+        );
+        assert_eq!(sanitize_clip_filename("CON.txt").as_deref(), Some("_CON.txt"));
+        assert_eq!(sanitize_clip_filename("notes... ").as_deref(), Some("notes"));
+
+        let cb = DesktopClipboard::new();
+        let batch = format!("test_multi_chunk_{}", std::process::id());
+        let part1 = vec![0x41u8; 200_000];
+        let part2 = vec![0x42u8; 150_000];
+        let part3 = b"FINAL-TAIL".to_vec();
+        let raw_name = "report 12:34.bin";
+        assert!(cb.stage_download_chunk(&batch, raw_name, true, &B64.encode(&part1)));
+        assert!(cb.stage_download_chunk(&batch, raw_name, false, &B64.encode(&part2)));
+        assert!(cb.stage_download_chunk(&batch, raw_name, false, &B64.encode(&part3)));
+        cb.close_stage_writer();
+
+        let staged_path = staging_root()
+            .join(&batch)
+            .join(sanitize_clip_filename(raw_name).unwrap());
+        let assembled = std::fs::read(&staged_path).expect("staged file readable");
+        assert_eq!(assembled.len(), part1.len() + part2.len() + part3.len());
+        assert_eq!(&assembled[..part1.len()], &part1[..]);
+        assert_eq!(&assembled[part1.len()..part1.len() + part2.len()], &part2[..]);
+        assert_eq!(&assembled[part1.len() + part2.len()..], &part3[..]);
+
+        // Abort closes handle, deletes staged folder, and prevents subsequent commit
+        cb.abort_staged_batch(&batch);
+        assert!(!staging_root().join(&batch).exists());
+        assert_eq!(cb.commit_staged_files(&batch, &[raw_name.to_string()]), 0);
     }
 }

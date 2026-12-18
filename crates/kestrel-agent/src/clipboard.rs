@@ -7,6 +7,7 @@ use image::{
 };
 use kestrel_proto::ClipboardFileEntry;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -71,6 +72,24 @@ pub struct ClipboardTracker {
     pub last_files_hash: Option<[u8; 32]>,
     pub last_win_seq: Option<u32>,
     pub last_mac_change_count: Option<i64>,
+    /// Exact paths explicitly copied on the remote host and offered via `ClipboardFilesOffer`.
+    /// Allows `FileDownloadReq` (`cbdl_` / `dl_clip_`) to serve host-copied files even when
+    /// `caps.shell == false` (Quick Support / restricted policies) without opening arbitrary paths.
+    pub offered_file_paths: HashSet<PathBuf>,
+}
+
+pub fn is_offered_clipboard_path(tracker: &Mutex<ClipboardTracker>, raw_path: &str) -> bool {
+    let p = PathBuf::from(raw_path);
+    tracker.lock().unwrap().offered_file_paths.contains(&p)
+}
+
+fn metadata_with_user_fallback(p: &Path) -> std::io::Result<std::fs::Metadata> {
+    let res = std::fs::metadata(p);
+    #[cfg(windows)]
+    if res.is_err() && std::env::var("KESTREL_SERVICE_CHILD").ok().as_deref() == Some("1") {
+        return crate::win_service::with_active_user_impersonation(|| std::fs::metadata(p));
+    }
+    res
 }
 
 pub enum PollOutcome {
@@ -142,7 +161,7 @@ pub fn hash_file_paths(paths: &[PathBuf]) -> [u8; 32] {
         let full = p.to_string_lossy();
         h.update(full.as_bytes());
         h.update(&[0u8]);
-        if let Ok(meta) = std::fs::metadata(p) {
+        if let Ok(meta) = metadata_with_user_fallback(p) {
             h.update(&meta.len().to_le_bytes());
             let mtime = meta
                 .modified()
@@ -545,19 +564,23 @@ pub fn read_os_clipboard_files_checked() -> Result<Vec<PathBuf>, ClipboardBusy> 
         }
         let mut paths = Vec::new();
         let hdrop = GetClipboardData(CF_HDROP);
-        if !hdrop.is_null() {
-            let count = DragQueryFileW(hdrop as _, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
-            for i in 0..count.min(MAX_CLIPBOARD_FILES_COUNT as u32) {
-                let len = DragQueryFileW(hdrop as _, i, std::ptr::null_mut(), 0);
-                if len == 0 || len > 32767 {
-                    continue;
-                }
-                let mut buf = vec![0u16; (len + 1) as usize];
-                let copied = DragQueryFileW(hdrop as _, i, buf.as_mut_ptr(), buf.len() as u32);
-                if copied > 0 {
-                    buf.truncate(copied as usize);
-                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf)));
-                }
+        if hdrop.is_null() {
+            // Explorer registered CF_HDROP via OLE delayed rendering, but rendering returned NULL
+            // transiently (e.g. mid-copy). Signal Busy so we retry instead of swallowing the copy!
+            CloseClipboard();
+            return Err(ClipboardBusy);
+        }
+        let count = DragQueryFileW(hdrop as _, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+        for i in 0..count.min(MAX_CLIPBOARD_FILES_COUNT as u32) {
+            let len = DragQueryFileW(hdrop as _, i, std::ptr::null_mut(), 0);
+            if len == 0 || len > 32767 {
+                continue;
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = DragQueryFileW(hdrop as _, i, buf.as_mut_ptr(), buf.len() as u32);
+            if copied > 0 {
+                buf.truncate(copied as usize);
+                paths.push(PathBuf::from(String::from_utf16_lossy(&buf)));
             }
         }
         CloseClipboard();
@@ -786,7 +809,7 @@ fn collect_valid_clipboard_files(paths: &[PathBuf]) -> Vec<(PathBuf, ClipboardFi
     let mut total: u64 = 0;
     let mut out = Vec::new();
     for p in paths.iter().take(MAX_CLIPBOARD_FILES_COUNT) {
-        let Ok(meta) = std::fs::metadata(p) else {
+        let Ok(meta) = metadata_with_user_fallback(p) else {
             continue;
         };
         if !meta.is_file() {
@@ -923,11 +946,35 @@ pub fn poll_clipboard_change(
                     let h = hash_file_paths(&valid_paths);
                     let changed = {
                         let mut guard = tracker.lock().unwrap();
+                        let os_seq_changed = {
+                            #[cfg(target_os = "windows")]
+                            {
+                                cur_win_seq != 0
+                                    && guard.last_win_seq.is_some()
+                                    && guard.last_win_seq != Some(cur_win_seq)
+                            }
+                            #[cfg(target_os = "macos")]
+                            {
+                                cur_mac_cc.is_some()
+                                    && guard.last_mac_change_count.is_some()
+                                    && guard.last_mac_change_count != cur_mac_cc
+                            }
+                            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                            {
+                                false
+                            }
+                        };
                         commit_seq(&mut guard);
-                        if guard.last_files_hash != Some(h) {
+                        if os_seq_changed || guard.last_files_hash != Some(h) {
                             guard.last_files_hash = Some(h);
                             guard.last_text_hash = None;
                             guard.last_image_hash = None;
+                            if guard.offered_file_paths.len().saturating_add(valid_paths.len()) > 64 {
+                                guard.offered_file_paths.clear();
+                            }
+                            for vp in &valid_paths {
+                                guard.offered_file_paths.insert(vp.clone());
+                            }
                             true
                         } else {
                             false
@@ -1192,5 +1239,18 @@ mod tests {
         let h1 = hash_file_paths(&[PathBuf::from("/dir_a/report.pdf")]);
         let h2 = hash_file_paths(&[PathBuf::from("/dir_b/report.pdf")]);
         assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn offered_clipboard_paths_allowlist_tracks_only_offered_files() {
+        let tracker = Mutex::new(ClipboardTracker::default());
+        assert!(!is_offered_clipboard_path(&tracker, r"C:\Users\alice\Downloads\invoice.pdf"));
+        tracker
+            .lock()
+            .unwrap()
+            .offered_file_paths
+            .insert(PathBuf::from(r"C:\Users\alice\Downloads\invoice.pdf"));
+        assert!(is_offered_clipboard_path(&tracker, r"C:\Users\alice\Downloads\invoice.pdf"));
+        assert!(!is_offered_clipboard_path(&tracker, r"C:\Windows\System32\cmd.exe"));
     }
 }

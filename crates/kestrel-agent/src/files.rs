@@ -154,7 +154,20 @@ impl FileManager {
         };
 
         let resolved = target.to_string_lossy().to_string();
-        match std::fs::read_dir(&target) {
+        let read_dir_res = {
+            let r = std::fs::read_dir(&target);
+            #[cfg(windows)]
+            let r = if r.is_err()
+                && !confined
+                && std::env::var("KESTREL_SERVICE_CHILD").ok().as_deref() == Some("1")
+            {
+                crate::win_service::with_active_user_impersonation(|| std::fs::read_dir(&target))
+            } else {
+                r
+            };
+            r
+        };
+        match read_dir_res {
             Ok(rd) => {
                 let mut entries = Vec::new();
                 // Read up to 5000 entries BEFORE sorting so directories with >300 files never
@@ -216,7 +229,19 @@ impl FileManager {
         F: FnMut(E2eePayload) -> bool,
     {
         let path = Self::resolve_path(raw_path, confined)?;
-        let mut f = File::open(&path)?;
+        let mut f = {
+            let res = File::open(&path);
+            #[cfg(windows)]
+            let res = if res.is_err()
+                && !confined
+                && std::env::var("KESTREL_SERVICE_CHILD").ok().as_deref() == Some("1")
+            {
+                crate::win_service::with_active_user_impersonation(|| File::open(&path))
+            } else {
+                res
+            };
+            res?
+        };
         let total_size = f.metadata()?.len();
         let filename = path
             .file_name()

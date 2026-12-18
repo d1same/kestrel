@@ -110,6 +110,22 @@ pub fn active_user_folder(kind: UserKnownFolder) -> Option<PathBuf> {
     }
 }
 
+/// Run a brief filesystem operation while impersonating the active interactive Windows console
+/// user when `kestrel-agent` runs as `NT AUTHORITY\SYSTEM` (`--service-child`).
+/// This allows reading files copied from per-user mapped network drives (`Z:\`, `Y:\`),
+/// OneDrive Files On-Demand placeholders, and user-private folders.
+/// Always reverts to SYSTEM via a Drop guard (even on panic). Safe no-op on non-Windows.
+pub fn with_active_user_impersonation<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(windows)]
+    {
+        imp::with_active_user_impersonation(f)
+    }
+    #[cfg(not(windows))]
+    {
+        f()
+    }
+}
+
 /// Attach the calling thread (capture or input) to the currently active Windows input desktop
 /// (`Winlogon` login/lock/UAC desktop OR `Default` user desktop). Returns `true` when the active
 /// desktop switched so callers can invalidate cached GDI surfaces & monitor bounds.
@@ -205,8 +221,8 @@ mod imp {
         ERROR_SERVICE_NOT_ACTIVE, GENERIC_ALL, HANDLE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::{
-        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary,
-        TokenSessionId, TOKEN_ALL_ACCESS,
+        DuplicateTokenEx, ImpersonateLoggedOnUser, RevertToSelf, SecurityImpersonation,
+        SetTokenInformation, TokenPrimary, TokenSessionId, TOKEN_ALL_ACCESS,
     };
     use windows_sys::Win32::System::Power::{
         SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
@@ -955,5 +971,56 @@ mod imp {
                 Some(path)
             }
         }
+    }
+
+    pub fn with_active_user_impersonation<T>(f: impl FnOnce() -> T) -> T {
+        use windows_sys::Win32::System::RemoteDesktop::{
+            ProcessIdToSessionId, WTSQueryUserToken,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+        if std::env::var("KESTREL_SERVICE_CHILD").ok().as_deref() != Some("1") {
+            return f();
+        }
+
+        struct RevertGuard {
+            impersonated: bool,
+            token: HANDLE,
+        }
+        impl Drop for RevertGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if self.impersonated {
+                        let _ = RevertToSelf();
+                    }
+                    if !self.token.is_null() {
+                        CloseHandle(self.token);
+                    }
+                }
+            }
+        }
+
+        let _guard = unsafe {
+            let mut sid: u32 = 0;
+            if ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) == 0 || sid == 0 {
+                sid = pick_best_interactive_session();
+            }
+            let mut token: HANDLE = null_mut();
+            let impersonated = if sid != INVALID_SESSION_ID
+                && sid != 0
+                && WTSQueryUserToken(sid, &mut token) != 0
+                && !token.is_null()
+            {
+                ImpersonateLoggedOnUser(token) != 0
+            } else {
+                false
+            };
+            RevertGuard {
+                impersonated,
+                token,
+            }
+        };
+
+        f()
     }
 }

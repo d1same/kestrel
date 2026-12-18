@@ -70,6 +70,7 @@ import { blake3Hex, createBlake3Hasher, fromBase64, toBase64 } from '../lib/cryp
 import {
   ClipboardContent,
   NativeClipboardDetail,
+  abortNativeClipboardBatch,
   clipboardSignature,
   commitNativeClipboardFiles,
   copyImagePngBase64,
@@ -559,6 +560,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   // Refs for bi-directional clipboard & speech-to-text dictation
   const clipboardSyncRef = useRef<boolean>(true);
   const lastSyncedClipboardRef = useRef<string>('');
+  const lastRemoteFileOfferBatchRef = useRef<string>('');
   const pasteDispatchChainRef = useRef<Promise<void>>(Promise.resolve());
   const pasteInFlightRef = useRef<number>(0);
   const clipboardFileUploadRef = useRef<Promise<boolean> | null>(null);
@@ -688,6 +690,50 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           : 'Copied remote text to clipboard'
       );
     }
+  };
+
+  const startNativeClipboardBatchDownload = (
+    batchId: string,
+    offeredFiles: ClipboardFileEntry[],
+    totalBytes: number
+  ) => {
+    const sess = sessionRef.current;
+    if (!sess || offeredFiles.length === 0) return;
+    if (clipDownloadsRef.current.size >= 4) {
+      for (const staleBatchId of clipDownloadsRef.current.keys()) {
+        abortNativeClipboardBatch(staleBatchId);
+      }
+      clipDownloadsRef.current.clear();
+    }
+    const uniqueNames = disambiguateFilenames(offeredFiles.map((f) => f.name));
+    const expectedTransfers = new Map<string, string>();
+    offeredFiles.forEach((_f, idx) => {
+      expectedTransfers.set(`cbdl_${batchId}_${idx}`, uniqueNames[idx]);
+    });
+    clipDownloadsRef.current.set(batchId, {
+      batchId,
+      expectedCount: offeredFiles.length,
+      totalBytes,
+      receivedBytes: 0,
+      expectedTransfers,
+      hashers: new Map(),
+      completedTransfers: new Set(),
+      completedNames: [],
+      seenTransfers: new Set(),
+      failed: false,
+    });
+    flashFeedback(
+      offeredFiles.length === 1
+        ? `Syncing copied file ${offeredFiles[0].name} (${formatBytes(totalBytes)})…`
+        : `Syncing ${offeredFiles.length} copied files (${formatBytes(totalBytes)})…`
+    );
+    offeredFiles.forEach((f, idx) => {
+      sess.sendPayload(ChannelId.Files, {
+        kind: 'file_download_req',
+        transfer_id: `cbdl_${batchId}_${idx}`,
+        path: f.path,
+      });
+    });
   };
 
   const triggerOfferedFilesDownload = (offer: {
@@ -1242,6 +1288,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           // Reset shell flag & clipboard dedupe cache on fresh/reconnected E2EE session
           shellOpenedRef.current = false;
           lastSyncedClipboardRef.current = '';
+          lastRemoteFileOfferBatchRef.current = '';
           setRemoteOfferedFiles(null);
           setReconnectAttempt(0);
           setReconnectInSec(0);
@@ -1776,6 +1823,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             if (batch.receivedBytes > MAX_CLIP_BATCH_BYTES) {
               batch.failed = true;
               clipDownloadsRef.current.delete(batchId);
+              abortNativeClipboardBatch(batchId);
               flashFeedback('Copied remote files exceeded 100 MiB safety limit');
               break;
             }
@@ -1796,6 +1844,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               if (!payload.blake3_hex || computed !== payload.blake3_hex) {
                 batch.failed = true;
                 clipDownloadsRef.current.delete(batchId);
+                abortNativeClipboardBatch(batchId);
                 flashFeedback(`Clipboard integrity error (BLAKE3 mismatch) on ${expectedName}`);
                 break;
               }
@@ -1806,7 +1855,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 const totalSnap = batch.totalBytes;
                 clipDownloadsRef.current.delete(batchId);
                 // Register StageResult listener BEFORE posting commit IPC so fast replies never race!
-                const stageResPromise = waitForNativeStageResult(batchId, 8000);
+                const stageResPromise = waitForNativeStageResult(batchId, 30000);
                 commitNativeClipboardFiles(batchId, namesSnapshot);
                 void stageResPromise.then((res) => {
                   if (res.ok) {
@@ -1897,6 +1946,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             const sep = rest.lastIndexOf('_');
             const batchId = sep > 0 ? rest.slice(0, sep) : rest;
             clipDownloadsRef.current.delete(batchId);
+            abortNativeClipboardBatch(batchId);
             flashFeedback(`Remote clipboard file error: ${payload.message}`);
           }
           break;
@@ -1980,50 +2030,23 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           payload.files?.length &&
           payload.files.length <= 20
         ) {
-          const sig = clipboardSignature({ kind: 'files', files: payload.files });
-          if (sig !== lastSyncedClipboardRef.current) {
+          // Dedupe by unique host batch_id (NOT lastSyncedClipboardRef) so re-copying the
+          // same file on the remote PC always works!
+          if (payload.batch_id !== lastRemoteFileOfferBatchRef.current) {
             const totalBytes = payload.files.reduce((sum, f) => sum + Math.max(0, f.size || 0), 0);
             if (totalBytes < 0 || totalBytes > 100 * 1024 * 1024) {
+              flashFeedback(
+                `Copied remote file${payload.files.length === 1 ? '' : 's'} (${formatBytes(totalBytes)}) exceed 100 MiB clipboard limit — use the Files panel`
+              );
               break;
             }
-            lastSyncedClipboardRef.current = sig;
+            lastRemoteFileOfferBatchRef.current = payload.batch_id;
             if (
               hasNativeDesktopClipboard() &&
               sessionRef.current &&
               device.access_mode === 'permanent'
             ) {
-              if (clipDownloadsRef.current.size >= 4) {
-                clipDownloadsRef.current.clear();
-              }
-              const uniqueNames = disambiguateFilenames(payload.files.map((f) => f.name));
-              const expectedTransfers = new Map<string, string>();
-              payload.files.forEach((_f, idx) => {
-                expectedTransfers.set(`cbdl_${payload.batch_id}_${idx}`, uniqueNames[idx]);
-              });
-              clipDownloadsRef.current.set(payload.batch_id, {
-                batchId: payload.batch_id,
-                expectedCount: payload.files.length,
-                totalBytes,
-                receivedBytes: 0,
-                expectedTransfers,
-                hashers: new Map(),
-                completedTransfers: new Set(),
-                completedNames: [],
-                seenTransfers: new Set(),
-                failed: false,
-              });
-              flashFeedback(
-                payload.files.length === 1
-                  ? `Syncing copied file ${payload.files[0].name} (${formatBytes(totalBytes)})…`
-                  : `Syncing ${payload.files.length} copied files (${formatBytes(totalBytes)})…`
-              );
-              payload.files.forEach((f, idx) => {
-                sessionRef.current?.sendPayload(ChannelId.Files, {
-                  kind: 'file_download_req',
-                  transfer_id: `cbdl_${payload.batch_id}_${idx}`,
-                  path: f.path,
-                });
-              });
+              startNativeClipboardBatchDownload(payload.batch_id, payload.files, totalBytes);
             } else {
               setRemoteOfferedFiles({
                 batchId: payload.batch_id,
@@ -2031,7 +2054,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 totalBytes,
               });
               flashFeedback(
-                `Remote copied ${payload.files.length} file${payload.files.length === 1 ? '' : 's'} (${formatBytes(totalBytes)}) — click Download`
+                hasNativeDesktopClipboard()
+                  ? `Remote copied ${payload.files.length} file${payload.files.length === 1 ? '' : 's'} (${formatBytes(totalBytes)}) — click Copy or Download`
+                  : `Remote copied ${payload.files.length} file${payload.files.length === 1 ? '' : 's'} (${formatBytes(totalBytes)}) — click Download`
               );
             }
           }
@@ -2313,7 +2338,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       pasteInFlightRef.current += 1;
       pasteDispatchChainRef.current = pasteDispatchChainRef.current
         .then(async () => {
-          const pushed = await syncLocalClipboardToRemote(false);
+          const pushed = await syncLocalClipboardToRemote(false, true);
           if (clipboardFileUploadRef.current) {
             // Wait cleanly for copied local file(s) to finish staging onto remote OS clipboard before Ctrl+V!
             const uploadOk = await Promise.race([
@@ -2809,9 +2834,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     return true;
   };
 
-  const syncLocalClipboardToRemote = async (manual = false): Promise<boolean> => {
+  const syncLocalClipboardToRemote = async (
+    manual = false,
+    forceRead = manual
+  ): Promise<boolean> => {
     try {
-      const item = await readLocalClipboard(true, manual ? 2500 : 2000);
+      // Passive focus/visibility checks pass `forceRead = false` so they only push genuinely
+      // new local clipboard changes; explicit Ctrl+V / manual Push passes `forceRead = true`
+      // so pre-session local text/images and Whisper lock retries still paste seamlessly.
+      const item = await readLocalClipboard(forceRead, manual ? 2500 : 2000);
       if (item) {
         return sendClipboardItemToRemote(item, manual);
       }
@@ -4528,6 +4559,19 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               Copied on {device.name} · {formatBytes(remoteOfferedFiles.totalBytes)}
             </div>
           </div>
+          {hasNativeDesktopClipboard() && (
+            <button
+              type="button"
+              onClick={() => {
+                const offer = remoteOfferedFiles;
+                setRemoteOfferedFiles(null);
+                startNativeClipboardBatchDownload(offer.batchId, offer.files, offer.totalBytes);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#0B0E14] font-semibold text-[11px] shrink-0 transition"
+            >
+              Copy
+            </button>
+          )}
           <button
             type="button"
             onClick={() => triggerOfferedFilesDownload(remoteOfferedFiles)}
