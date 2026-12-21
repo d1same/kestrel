@@ -155,8 +155,8 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs text-slate-400">
-          <BellRing className="w-4 h-4 text-orange-400" />
+        <div className="flex items-center gap-2 text-xs text-[var(--k-text-muted)]">
+          <BellRing className="w-4 h-4 text-[var(--k-accent)]" />
           <span>
             {rules.filter((r) => r.enabled).length} active rule(s) ·{' '}
             <span className={firingCount > 0 ? 'text-red-400 font-semibold' : 'text-emerald-400'}>
@@ -167,7 +167,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
         <button
           onClick={load}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium k-btn-secondary"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh
@@ -177,9 +177,9 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
       {canOperate && (
         <form
           onSubmit={handleCreate}
-          className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3"
+          className="rounded-lg k-panel p-4 space-y-3"
         >
-          <div className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
+          <div className="text-[11px] font-medium text-[var(--k-text-subtle)] uppercase tracking-[0.08em]">
             New Alert &amp; Auto-Remediation Rule
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
@@ -187,7 +187,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Rule name (e.g. Disk > 90%)"
-              className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+              className="px-3 py-1.5 rounded-md text-xs k-input"
               required
             />
             <select
@@ -198,7 +198,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                 const def = METRIC_OPTIONS.find((o) => o.value === m);
                 if (def) setThreshold(def.defaultThreshold);
               }}
-              className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+              className="px-3 py-1.5 rounded-md text-xs k-input"
             >
               {METRIC_OPTIONS.map((o) => (
                 <option key={o.value} value={o.value}>
@@ -210,7 +210,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
               <select
                 value={operator}
                 onChange={(e) => setOperator(e.target.value as AlertRuleRecord['operator'])}
-                className="px-2 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="px-2 py-1.5 rounded-md text-xs k-input"
               >
                 <option value="gt">&gt;</option>
                 <option value="gte">&gt;=</option>
@@ -221,14 +221,14 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                 value={threshold}
                 onChange={(e) => setThreshold(Number(e.target.value))}
                 disabled={metric === 'reboot_required'}
-                className="w-full px-2.5 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="w-full px-2.5 py-1.5 rounded-md text-xs k-input tabular-nums"
                 placeholder="Threshold"
               />
             </div>
             <select
               value={groupFilter}
               onChange={(e) => setGroupFilter(e.target.value)}
-              className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+              className="px-3 py-1.5 rounded-md text-xs k-input"
             >
               <option value="">All Device Groups</option>
               {groups.map((g) => (
@@ -239,7 +239,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
             </select>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-            <label className="flex items-center gap-2 text-xs text-slate-400">
+            <label className="flex items-center gap-2 text-xs text-[var(--k-text-muted)]">
               <span>Sustain (s)</span>
               <input
                 type="number"
@@ -247,10 +247,10 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                 max={3600}
                 value={durationSecs}
                 onChange={(e) => setDurationSecs(Number(e.target.value))}
-                className="w-20 px-2 py-1.5 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="w-20 px-2 py-1.5 rounded-md text-xs k-input tabular-nums"
               />
             </label>
-            <label className="flex items-center gap-2 text-xs text-slate-400">
+            <label className="flex items-center gap-2 text-xs text-[var(--k-text-muted)]">
               <span>Cooldown (m)</span>
               <input
                 type="number"
@@ -258,7 +258,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                 max={1440}
                 value={cooldownMins}
                 onChange={(e) => setCooldownMins(Number(e.target.value))}
-                className="w-20 px-2 py-1.5 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="w-20 px-2 py-1.5 rounded-md text-xs k-input tabular-nums"
               />
             </label>
             <select
@@ -266,7 +266,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
               onChange={(e) =>
                 setRemediateAction(e.target.value as AlertRuleRecord['auto_remediate_action'])
               }
-              className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+              className="px-3 py-1.5 rounded-md text-xs k-input"
             >
               <option value="">Auto-Remediation: None</option>
               <option value="restart_service">Auto-Restart OS Service</option>
@@ -277,9 +277,9 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
               <select
                 value={remediateTarget}
                 onChange={(e) => setRemediateTarget(e.target.value)}
-                className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="px-3 py-1.5 rounded-md text-xs k-input"
               >
-                <option value="">Select Script...</option>
+                <option value="">Select Script…</option>
                 {scripts.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
@@ -291,13 +291,13 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                 value={remediateTarget}
                 onChange={(e) => setRemediateTarget(e.target.value)}
                 placeholder="Service name (e.g. Spooler)"
-                className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="px-3 py-1.5 rounded-md text-xs k-input"
               />
             ) : (
               <button
                 type="submit"
                 disabled={creating}
-                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-orange-600 hover:bg-orange-500 text-white"
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium k-btn-primary"
               >
                 <Plus className="w-3.5 h-3.5" />
                 Add Alert Rule
@@ -309,7 +309,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
               <button
                 type="submit"
                 disabled={creating}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-orange-600 hover:bg-orange-500 text-white"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium k-btn-primary"
               >
                 <Plus className="w-3.5 h-3.5" />
                 Add Alert Rule
@@ -320,52 +320,53 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
       )}
 
       {/* Rules List */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/50 divide-y divide-slate-800/80">
+      <div className="rounded-lg k-panel divide-y divide-[var(--k-border-subtle)] overflow-hidden">
         {rules.length === 0 ? (
-          <div className="p-6 text-center text-xs text-slate-500">
+          <div className="p-6 text-center text-xs text-[var(--k-text-muted)]">
             No alert rules configured yet. Alerts fire to your configured Discord / Slack / ntfy webhook and resolve automatically when healthy.
           </div>
         ) : (
           rules.map((r) => (
-            <div key={r.id} className="p-3 flex flex-wrap items-center justify-between gap-2">
+            <div key={r.id} className="p-3.5 flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-medium text-slate-100">{r.name}</span>
-                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[13px] font-medium text-[var(--k-text)]">{r.name}</span>
+                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] text-[var(--k-text-muted)]">
                     {r.metric} {r.operator} {r.threshold}
                   </span>
                   {r.group_filter && (
-                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] text-[var(--k-text-muted)]">
                       {r.group_filter}
                     </span>
                   )}
                   {r.auto_remediate_action && (
-                    <span className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-orange-500/15 text-orange-300">
+                    <span className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-[var(--k-accent-soft)] text-[var(--k-accent)]">
                       <Wrench className="w-3 h-3" />
                       {r.auto_remediate_action}
                       {r.auto_remediate_target ? `: ${r.auto_remediate_target}` : ''}
                     </span>
                   )}
                 </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
+                <div className="text-[11px] text-[var(--k-text-subtle)] mt-0.5 font-mono tabular-nums">
                   Sustain {r.duration_secs}s · Cooldown {r.cooldown_mins}m
                 </div>
               </div>
               {canOperate && (
                 <div className="flex items-center gap-2">
                   <button
+                    type="button"
+                    role="switch"
+                    aria-checked={r.enabled}
                     onClick={() => handleToggleRule(r)}
-                    className={`px-2.5 py-1 rounded-md text-xs border ${
-                      r.enabled
-                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                        : 'bg-slate-800 text-slate-400 border-slate-700'
-                    }`}
+                    className="k-switch"
+                    data-checked={r.enabled ? 'true' : 'false'}
+                    title={r.enabled ? 'Enabled — click to pause' : 'Paused — click to enable'}
                   >
-                    {r.enabled ? 'Enabled' : 'Paused'}
+                    <span className="k-switch-thumb" />
                   </button>
                   <button
                     onClick={() => handleDeleteRule(r.id)}
-                    className="p-1.5 rounded-md text-slate-400 hover:text-red-400 hover:bg-slate-800"
+                    className="p-1.5 rounded-md text-[var(--k-text-subtle)] hover:text-red-400 hover:bg-red-500/10 transition"
                     title="Delete rule"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -378,18 +379,18 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
       </div>
 
       {/* Alert History Feed */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/50">
-        <div className="px-4 py-2.5 border-b border-slate-800 text-xs font-semibold text-slate-300 uppercase tracking-wider">
+      <div className="rounded-lg k-panel overflow-hidden">
+        <div className="px-4 py-2.5 border-b border-[var(--k-border)] bg-[var(--k-rail)]/50 text-[11px] font-medium text-[var(--k-text-subtle)] uppercase tracking-[0.08em]">
           Recent Alert Events ({events.length})
         </div>
-        <div className="divide-y divide-slate-800/70 max-h-80 overflow-y-auto">
+        <div className="divide-y divide-[var(--k-border-subtle)] max-h-80 overflow-y-auto">
           {events.length === 0 ? (
-            <div className="p-5 text-center text-xs text-slate-500">
+            <div className="p-5 text-center text-xs text-[var(--k-text-muted)]">
               All clear — no alerts triggered.
             </div>
           ) : (
             events.map((ev) => (
-              <div key={ev.id} className="p-3 flex items-start justify-between gap-3">
+              <div key={ev.id} className="p-3.5 flex items-start justify-between gap-3">
                 <div className="flex items-start gap-2.5 min-w-0">
                   {ev.state === 'firing' ? (
                     <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
@@ -397,20 +398,20 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                     <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                   )}
                   <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-100">
-                      {ev.rule_name} · <span className="text-slate-300">{ev.device_name}</span>
+                    <div className="text-xs font-medium text-[var(--k-text)]">
+                      {ev.rule_name} · <span className="text-[var(--k-text-muted)]">{ev.device_name}</span>
                       <span
-                        className={`ml-2 text-[10px] uppercase px-1.5 py-0.5 rounded ${
+                        className={`ml-2 text-[10px] uppercase px-1.5 py-0.5 rounded font-medium ${
                           ev.state === 'firing'
-                            ? 'bg-red-500/20 text-red-300'
-                            : 'bg-emerald-500/20 text-emerald-300'
+                            ? 'bg-red-500/15 text-red-400'
+                            : 'bg-emerald-500/15 text-emerald-400'
                         }`}
                       >
                         {ev.state}
                       </span>
                     </div>
-                    <div className="text-xs text-slate-400 mt-0.5">{ev.message}</div>
-                    <div className="text-[11px] text-slate-500 mt-0.5">
+                    <div className="text-xs text-[var(--k-text-muted)] mt-0.5">{ev.message}</div>
+                    <div className="text-[11px] text-[var(--k-text-subtle)] mt-0.5 tabular-nums">
                       Triggered {new Date(ev.triggered_at).toLocaleString()}
                       {ev.resolved_at
                         ? ` · Resolved ${new Date(ev.resolved_at).toLocaleString()}`
@@ -421,7 +422,7 @@ export const AlertsTab: React.FC<AlertsTabProps> = ({
                 {canOperate && !ev.acknowledged && (
                   <button
                     onClick={() => handleAck(ev.id)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 shrink-0"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium k-btn-secondary shrink-0"
                   >
                     <Check className="w-3 h-3" />
                     Ack

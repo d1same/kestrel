@@ -92,7 +92,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           'radial-gradient(700px circle at 50% -10%, var(--k-accent-soft), transparent 60%)',
       }}
     >
-      <div className="w-full max-w-[380px] k-modal rounded-xl p-6">
+      <div className="w-full max-w-[380px] k-modal rounded-lg p-6">
         <div className="flex items-center gap-3 mb-6">
           <img
             src={branding?.logo_data_url || '/icon-192.png'}

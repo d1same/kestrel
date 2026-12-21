@@ -871,7 +871,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
         )}
 
-        <nav className="p-2 flex md:flex-col gap-1 md:gap-4 overflow-x-auto md:overflow-visible flex-1">
+        <nav className="p-2 flex md:flex-col gap-1 md:gap-4 overflow-x-auto md:overflow-visible flex-1 k-no-scrollbar">
           {navGroups.map((group) => (
             <div key={group.title} className="flex md:flex-col gap-0.5 shrink-0 md:shrink">
               {!sidebarCollapsed && (
@@ -998,7 +998,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-[52px] px-4 md:px-6 border-b border-[var(--k-border)] bg-[var(--k-bg)]/90 backdrop-blur-md sticky top-0 z-20 flex items-center justify-between gap-3">
+        <header className="h-[52px] px-4 md:px-6 border-b border-[var(--k-border)] bg-[var(--k-bg)]/92 backdrop-blur-md sticky top-0 z-20 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 flex-1 min-w-0">
             <div className="relative flex-1 max-w-xs">
               <Search className="w-3.5 h-3.5 text-[var(--k-text-subtle)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1016,15 +1016,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   }
                 }}
                 placeholder="Search computers…"
-                className="w-full pl-8 pr-12 py-1.5 rounded-md k-input text-xs"
+                className="w-full h-8 pl-8 pr-14 rounded-md k-input text-xs"
               />
-              <kbd className="hidden sm:inline-block absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-mono text-[var(--k-text-subtle)] pointer-events-none">
+              <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] font-mono text-[var(--k-text-subtle)] pointer-events-none">
                 Ctrl K
               </kbd>
             </div>
 
             {nav === 'devices' && (
-              <div className="hidden lg:flex items-center gap-0.5 text-xs border-l border-[var(--k-border)] pl-3">
+              <div
+                className="hidden lg:inline-flex items-center p-0.5 rounded-md bg-[var(--k-surface)] border border-[var(--k-border)] text-xs"
+                role="group"
+                aria-label="Filter devices by OS"
+              >
                 {(
                   [
                     ['all', 'All'],
@@ -1037,7 +1041,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <button
                     key={f}
                     onClick={() => setOsFilter(f)}
-                    className={`px-2.5 py-1 rounded-md transition-colors ${
+                    className={`h-7 px-2.5 rounded transition-colors ${
                       osFilter === f
                         ? 'bg-[var(--k-surface-2)] text-[var(--k-text)] font-medium'
                         : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
@@ -1050,12 +1054,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             {nav !== 'rmm' && rmmStatus.runningCount > 0 && (
               <button
                 type="button"
                 onClick={() => setNav('rmm')}
-                className="px-2.5 py-1.5 rounded-md bg-[var(--k-accent-soft)] hover:bg-[var(--k-accent-soft)] border border-[var(--k-accent-border)] text-[var(--k-accent)] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
+                className="h-8 px-2.5 rounded-md bg-[var(--k-accent-soft)] border border-[var(--k-accent-border)] text-[var(--k-accent)] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
                 title="Click to view running RMM tasks"
               >
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1067,7 +1071,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 setQuickJoinCode('');
                 setQuickJoinOpen(true);
               }}
-              className="px-2.5 py-1.5 rounded-md k-btn-ghost text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className="h-8 px-2.5 rounded-md k-btn-ghost text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               title="Join a Quick Support session with a 6-digit code"
             >
               <KeyRound className="w-3.5 h-3.5" />
@@ -1076,7 +1080,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
             <button
               onClick={() => setShowSupportModal(true)}
-              className="px-3 py-1.5 rounded-md k-btn-secondary font-medium text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className="h-8 px-3 rounded-md k-btn-secondary font-medium text-xs inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5 text-[var(--k-accent)]" />
               Support Link
@@ -2417,7 +2421,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <div
             role="dialog"
             aria-modal="true"
-            className="w-full max-w-md k-modal rounded-xl p-5 space-y-4"
+            className="w-full max-w-md k-modal rounded-lg p-5 space-y-4"
           >
             <div>
               <h2 className="text-sm font-semibold">{editingMeta.device.name}</h2>
@@ -2591,7 +2595,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               setQuickJoinOpen(false);
               setActiveSession({ device: selectedGuest, pairingCode: clean });
             }}
-            className="w-full max-w-sm k-modal rounded-xl p-5 space-y-4"
+            className="w-full max-w-sm k-modal rounded-lg p-5 space-y-4"
           >
             <div>
               <h2 className="text-sm font-semibold">Join by 6-Digit Code</h2>
@@ -2670,7 +2674,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               });
               setPairingPrompt(null);
             }}
-            className="w-full max-w-sm k-modal rounded-xl p-5 space-y-4"
+            className="w-full max-w-sm k-modal rounded-lg p-5 space-y-4"
           >
             <div>
               <h2 className="text-sm font-semibold">
@@ -2712,7 +2716,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       {activeSession && (
         <Suspense
           fallback={
-            <div className="fixed inset-0 z-50 bg-[#0B0E14] text-slate-300 flex items-center justify-center gap-2.5 text-xs">
+            <div className="fixed inset-0 z-50 bg-[#090b0f] text-[#939cad] flex items-center justify-center gap-2.5 text-xs">
               <span className="w-2 h-2 rounded-full bg-[var(--k-accent)] animate-pulse" />
               Opening encrypted remote session…
             </div>

@@ -71,7 +71,7 @@ export const SupportLinkModal: React.FC<SupportLinkModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-labelledby="support-modal-title"
-        className="w-full max-w-md k-modal rounded-xl p-5"
+        className="w-full max-w-md k-modal rounded-lg p-5"
       >
         <div className="flex items-center justify-between mb-4 pb-3 border-b border-[var(--k-border)]">
           <div className="flex items-center gap-2.5">

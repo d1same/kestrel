@@ -1476,10 +1476,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           fontSize: 12,
           fontFamily: 'JetBrains Mono, Consolas, monospace',
           theme: {
-            background: '#0B0E14',
-            foreground: '#E2E8F0',
-            cursor: '#22D3EE',
-            selectionBackground: '#22D3EE44',
+            background: '#0c0e13',
+            foreground: '#eef1f6',
+            cursor: '#e85d2a',
+            selectionBackground: '#e85d2a44',
           },
         });
         const fit = new FitAddonCtor();
@@ -3703,7 +3703,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-40 bg-[#080B10] flex flex-col overflow-hidden select-none"
+      className="k-session-dark fixed inset-0 z-40 bg-[#090b0f] flex flex-col overflow-hidden select-none"
       style={
         kbViewportStyle
           ? {
@@ -3714,18 +3714,26 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           : undefined
       }
     >
-      {/* Top Bar: Background Backstage Header OR Floating Remote Desktop Pill */}
+      {/* Top Bar: Background Backstage Header OR Floating Remote Desktop Toolbar */}
       {backgroundOnly ? (
-        <header className="h-14 px-4 bg-[#11151E] border-b border-[#1F2937] flex items-center justify-between gap-3 shrink-0 z-30">
+        <header className="h-12 px-4 bg-[var(--k-rail)] border-b border-[var(--k-border)] flex items-center justify-between gap-3 shrink-0 z-30">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold shrink-0">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <span>{device.name}</span>
+            <div className="flex items-center gap-2 px-2 py-1 rounded-md bg-[var(--k-surface)] border border-[var(--k-border)] text-xs font-medium text-[var(--k-text)] shrink-0">
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  status === 'connected'
+                    ? 'bg-emerald-400'
+                    : status === 'error'
+                      ? 'bg-red-400'
+                      : 'bg-amber-400 animate-pulse'
+                }`}
+              />
+              <span className="truncate max-w-[180px]">{device.name}</span>
             </div>
-            <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-zinc-300 hidden sm:inline">
-              Background Mode • 0 Video Bandwidth
+            <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[var(--k-surface-2)] border border-[var(--k-border)] text-[var(--k-text-muted)] hidden sm:inline">
+              Background · 0 video
             </span>
-            <span className="text-[11px] font-mono text-slate-400 tabular-nums w-[48px]">
+            <span className="text-[11px] font-mono text-[var(--k-text-subtle)] tabular-nums w-[48px]">
               {status === 'connected' ? `${latencyMs} ms` : '…'}
             </span>
           </div>
@@ -3738,7 +3746,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   sessionRef.current?.close('switch_to_desktop');
                   onSwitchToDesktop();
                 }}
-                className="px-3 py-1.5 rounded-md k-btn-primary text-xs font-medium inline-flex items-center gap-1.5"
+                className="h-8 px-3 rounded-md k-btn-primary text-xs font-medium inline-flex items-center gap-1.5"
               >
                 <Monitor className="w-3.5 h-3.5" />
                 Open Remote Desktop
@@ -3746,7 +3754,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             )}
             <button
               onClick={handleDisconnect}
-              className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-100 text-xs font-medium transition"
+              className="h-8 px-3 rounded-md k-btn-secondary text-xs font-medium"
             >
               Close
             </button>
@@ -3756,32 +3764,49 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         <div className="absolute top-0 left-1/2 -translate-x-1/2 z-30">
           <button
             onClick={() => setHudCollapsed(false)}
-            className="flex items-center gap-1.5 px-3 py-0.5 rounded-b-xl bg-[#131822]/85 hover:bg-[#131822] backdrop-blur-md border border-t-0 border-[#1F2937] text-slate-300 hover:text-white shadow-lg transition"
+            className="flex items-center gap-1.5 h-5 px-3 rounded-b-md k-hud-bar border-t-0 text-[var(--k-text-muted)] hover:text-white transition"
             title="Show Toolbar (Ctrl+Shift+H)"
             aria-label="Expand toolbar"
           >
-            <ChevronDown className="w-4 h-4" />
+            <ChevronDown className="w-3.5 h-3.5" />
             {(curtain || blockRemoteInput || dictating) && (
               <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
             )}
           </button>
         </div>
       ) : (
-      <div className="absolute top-1.5 left-1/2 -translate-x-1/2 z-40 w-full max-w-[calc(100vw-12px)] flex flex-col items-center pointer-events-none">
-        <div className="pointer-events-auto max-w-full overflow-x-auto flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2 py-1 rounded-2xl bg-[#131822]/90 backdrop-blur-md border border-[#1F2937] shadow-2xl">
-          {/* Device Pill -> Opens Display, Quality & Live Stats Popover */}
+      <div className="absolute top-2 left-1/2 -translate-x-1/2 z-40 w-full max-w-[calc(100vw-16px)] flex flex-col items-center pointer-events-none">
+        <div className="pointer-events-auto max-w-full overflow-x-auto flex items-center gap-0.5 px-1.5 h-9 rounded-lg k-hud-bar">
+          {/* Device Trigger -> Opens Display, Quality & Live Stats Popover */}
           <button
             onClick={() => setHudMenu((m) => (m === 'display' ? 'none' : 'display'))}
-            className={`flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg border text-xs font-semibold shrink-0 whitespace-nowrap transition ${
+            className={`h-7 flex items-center gap-1.5 px-2 rounded-md text-xs font-medium shrink-0 whitespace-nowrap transition ${
               hudMenu === 'display'
-                ? 'bg-emerald-500/25 border-emerald-500/50 text-emerald-200'
-                : 'bg-emerald-500/15 hover:bg-emerald-500/20 border-emerald-500/30 text-emerald-300'
+                ? 'bg-white/[0.11] text-white'
+                : 'text-[#e5e9f0] hover:bg-white/[0.07]'
             }`}
             title="Display, Quality & Connection Stats"
           >
-            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-            <span className="max-w-[78px] sm:max-w-none truncate">{device.name}</span>
-            <ChevronDown className={`w-3.5 h-3.5 shrink-0 transition-transform ${hudMenu === 'display' ? 'rotate-180' : ''}`} />
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                status === 'connected'
+                  ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.65)]'
+                  : status === 'error'
+                    ? 'bg-red-400'
+                    : 'bg-amber-400 animate-pulse'
+              }`}
+            />
+            <span className="max-w-[92px] sm:max-w-[160px] truncate">{device.name}</span>
+            {status === 'connected' && (
+              <span className="hidden md:inline text-[10px] font-mono tabular-nums text-[#7b8597]">
+                {latencyMs}ms
+              </span>
+            )}
+            <ChevronDown
+              className={`w-3 h-3 text-[#7b8597] shrink-0 transition-transform duration-150 ${
+                hudMenu === 'display' ? 'rotate-180 text-white' : ''
+              }`}
+            />
           </button>
 
           {/* Show quick monitor cycle ONLY when remote PC actually has 2+ displays */}
@@ -3791,11 +3816,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 const next = monitorIdx === 999 ? 0 : (monitorIdx + 1) % monitors.length;
                 applyStreamSettings(next, quality);
               }}
-              className="px-2 py-1 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] text-[11px] font-mono text-slate-200 inline-flex items-center gap-1 shrink-0 transition"
+              className="h-7 px-2 rounded-md k-hud-btn text-[11px] font-mono tabular-nums inline-flex items-center gap-1.5 shrink-0"
               title="Switch Remote Display (Ctrl+Alt+1..4)"
             >
-              <Monitor className="w-3.5 h-3.5 text-cyan-400" />
-              <span>
+              <Monitor className="w-3.5 h-3.5 text-[#8f98a8]" />
+              <span className="text-[#dce2ec]">
                 {monitorIdx === 999 ? 'All' : `${monitorIdx + 1}/${monitors.length}`}
               </span>
             </button>
@@ -3805,7 +3830,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           {curtain && (
             <button
               onClick={togglePrivacyCurtain}
-              className="p-1.5 rounded-lg bg-amber-500/20 border border-amber-500/50 text-amber-300 shrink-0 transition"
+              className="h-7 w-7 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 inline-flex items-center justify-center shrink-0 transition"
               title="Remote Screen Blanked — Click to Restore"
               aria-label="Restore remote screen"
             >
@@ -3815,7 +3840,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           {blockRemoteInput && (
             <button
               onClick={toggleBlockRemoteInput}
-              className="p-1.5 rounded-lg bg-amber-500/20 border border-amber-500/50 text-amber-300 shrink-0 transition"
+              className="h-7 w-7 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 inline-flex items-center justify-center shrink-0 transition"
               title="Remote Mouse & Keyboard Blocked — Click to Unlock"
               aria-label="Unlock remote input"
             >
@@ -3825,7 +3850,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           {recording && (
             <button
               onClick={toggleRecording}
-              className="p-1.5 rounded-lg bg-red-500/20 border border-red-500/50 text-red-400 animate-pulse shrink-0 transition"
+              className="h-7 w-7 rounded-md bg-red-500/18 hover:bg-red-500/28 text-red-400 animate-pulse inline-flex items-center justify-center shrink-0 transition"
               title="Recording Active — Click to Stop"
               aria-label="Stop recording"
             >
@@ -3835,7 +3860,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           {laserMode && (
             <button
               onClick={() => setLaserMode(false)}
-              className="p-1.5 rounded-lg bg-red-500/20 border border-red-500/50 text-red-400 shrink-0 transition"
+              className="h-7 w-7 rounded-md bg-red-500/18 hover:bg-red-500/28 text-red-400 inline-flex items-center justify-center shrink-0 transition"
               title="Laser Pointer Active — Click to Exit"
               aria-label="Exit laser pointer"
             >
@@ -3843,13 +3868,13 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             </button>
           )}
 
-          <div className="h-4 w-px bg-[#1F2937] shrink-0 hidden sm:block" />
+          <div className="h-4 w-px bg-white/[0.09] mx-1 shrink-0 hidden sm:block" />
 
           {/* Core Controls */}
           {(isDesktopConsole || isFullscreen) && (
             <button
               onClick={minimizeDesktopWindow}
-              className="hidden sm:inline-flex p-1.5 rounded-lg border shrink-0 bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white transition"
+              className="hidden sm:inline-flex h-7 w-7 items-center justify-center rounded-md k-hud-btn shrink-0"
               title={
                 isDesktopConsole
                   ? 'Minimize to Taskbar (Ctrl+Alt+M) — stays Fullscreen when restored'
@@ -3863,10 +3888,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
           <button
             onClick={toggleFullscreen}
-            className={`hidden sm:inline-flex p-1.5 rounded-lg border shrink-0 transition ${
-              isFullscreen
-                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+            className={`hidden sm:inline-flex h-7 w-7 items-center justify-center rounded-md shrink-0 transition ${
+              isFullscreen ? 'k-hud-btn-active' : 'k-hud-btn'
             }`}
             title={isFullscreen ? 'Exit Fullscreen (F11)' : 'Fullscreen (F11)'}
             aria-label="Toggle fullscreen"
@@ -3876,10 +3899,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
           <button
             onClick={() => applyStreamSettings(monitorIdx, quality, !audioEnabled)}
-            className={`p-1.5 rounded-lg border shrink-0 transition ${
+            className={`h-7 w-7 inline-flex items-center justify-center rounded-md shrink-0 transition ${
               audioEnabled
-                ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
-                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+                ? 'bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/22'
+                : 'k-hud-btn'
             }`}
             title={audioEnabled ? 'Mute Remote Speaker Audio' : 'Play Remote Speaker Audio (playback only)'}
             aria-label="Toggle remote speaker audio"
@@ -3887,13 +3910,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             {audioEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
           </button>
 
-          {/* Controls & Security Dropdown (Privacy, Capture, Monitors, Shortcuts) */}
+          {/* Controls & Security Dropdown (Privacy, Capture, Shortcuts) */}
           <button
             onClick={() => setHudMenu((m) => (m === 'more' ? 'none' : 'more'))}
-            className={`p-1.5 rounded-lg border shrink-0 transition ${
-              hudMenu === 'more'
-                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+            className={`h-7 w-7 inline-flex items-center justify-center rounded-md shrink-0 transition ${
+              hudMenu === 'more' ? 'k-hud-btn-active' : 'k-hud-btn'
             }`}
             title="Privacy, Capture & Controls"
             aria-label="More controls"
@@ -3904,7 +3925,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           {touchZoom > 1.05 && (
             <button
               onClick={() => setTouchZoom(1)}
-              className="px-2 py-1 rounded-lg border border-amber-500/40 bg-amber-500/15 text-amber-300 text-[11px] font-mono shrink-0 inline-flex items-center gap-1 transition"
+              className="h-7 px-2 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-[11px] font-mono tabular-nums shrink-0 inline-flex items-center gap-1 transition"
               title="Reset Pinch Zoom to 1x"
             >
               <RotateCcw className="w-3 h-3" />
@@ -3917,7 +3938,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <>
               <button
                 onClick={() => updateTouchInputMode(touchInputMode === 'mouse' ? 'touch' : 'mouse')}
-                className="px-2 py-1.5 rounded-lg border border-[#1F2937] bg-[#0B0E14] text-cyan-300 hover:text-white text-[11px] font-medium shrink-0 inline-flex items-center gap-1 transition"
+                className="h-7 px-2 rounded-md k-hud-btn text-[11px] font-medium shrink-0 inline-flex items-center gap-1"
                 title={
                   touchInputMode === 'mouse'
                     ? 'Mouse Mode (Trackpad Pointer) — tap to switch to Direct Touch'
@@ -3926,21 +3947,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 aria-label="Toggle mouse or touch pointer mode"
               >
                 {touchInputMode === 'mouse' ? (
-                  <MousePointer2 className="w-3.5 h-3.5" />
+                  <MousePointer2 className="w-3.5 h-3.5 text-[var(--k-accent)]" />
                 ) : (
-                  <Hand className="w-3.5 h-3.5" />
+                  <Hand className="w-3.5 h-3.5 text-[var(--k-accent)]" />
                 )}
-                <span className="hidden sm:inline">
+                <span className="hidden sm:inline text-[#dce2ec]">
                   {touchInputMode === 'mouse' ? 'Mouse' : 'Touch'}
                 </span>
               </button>
 
               <button
                 onClick={toggleMobileKeyboard}
-                className={`p-1.5 rounded-lg border shrink-0 transition ${
+                className={`h-7 w-7 inline-flex items-center justify-center rounded-md shrink-0 transition ${
                   keyboardOpen
-                    ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                    : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+                    ? 'bg-[var(--k-accent-soft)] text-[var(--k-accent)]'
+                    : 'k-hud-btn'
                 }`}
                 title="On-Screen Keyboard"
                 aria-label="Toggle on-screen keyboard"
@@ -3967,12 +3988,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   setShowSoftwareCursor(true);
                 }
               }}
-              className={`p-1.5 rounded-lg border shrink-0 transition ${
+              className={`h-7 w-7 inline-flex items-center justify-center rounded-md shrink-0 transition ${
                 foldMode
-                  ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                  ? 'bg-emerald-500/18 text-emerald-400'
                   : mobilePadOpen
-                    ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                    : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+                    ? 'bg-[var(--k-accent-soft)] text-[var(--k-accent)]'
+                    : 'k-hud-btn'
               }`}
               title={
                 foldMode
@@ -3997,10 +4018,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 setDrawerOpen((v) => !v);
               }
             }}
-            className={`relative p-1.5 rounded-lg border shrink-0 transition ${
+            className={`relative h-7 w-7 inline-flex items-center justify-center rounded-md shrink-0 transition ${
               drawerOpen
-                ? 'bg-[var(--k-accent-soft)] border-[var(--k-accent-border)] text-[var(--k-accent)]'
-                : 'bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white'
+                ? 'bg-[var(--k-accent-soft)] text-[var(--k-accent)]'
+                : 'k-hud-btn'
             }`}
             title={
               unreadChatCount > 0
@@ -4011,7 +4032,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           >
             <PanelRight className="w-3.5 h-3.5" />
             {unreadChatCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-[var(--k-accent)] text-white text-[9px] font-mono font-semibold flex items-center justify-center">
+              <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-1 rounded-full bg-[var(--k-accent)] text-white text-[9px] font-mono font-semibold flex items-center justify-center">
                 {unreadChatCount > 9 ? '9+' : unreadChatCount}
               </span>
             )}
@@ -4022,16 +4043,18 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               setHudMenu('none');
               setHudCollapsed(true);
             }}
-            className="p-1.5 rounded-lg border shrink-0 bg-[#0B0E14] border-[#1F2937] text-slate-300 hover:text-white transition"
+            className="h-7 w-7 inline-flex items-center justify-center rounded-md k-hud-btn shrink-0"
             title="Hide Toolbar (Ctrl+Shift+H)"
             aria-label="Hide toolbar"
           >
             <ChevronUp className="w-3.5 h-3.5" />
           </button>
 
+          <div className="h-4 w-px bg-white/[0.09] mx-1 shrink-0" />
+
           <button
             onClick={handleDisconnect}
-            className="p-1.5 sm:px-2.5 sm:py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold shrink-0 inline-flex items-center gap-1 transition"
+            className="h-7 px-2 sm:px-2.5 rounded-md bg-red-500/12 hover:bg-red-500/22 border border-red-500/25 text-red-400 hover:text-red-300 text-xs font-medium shrink-0 inline-flex items-center gap-1.5 transition"
             title={lockOnDisconnect ? 'Disconnect & Lock Remote PC' : 'Disconnect'}
             aria-label="Disconnect"
           >
@@ -4042,26 +4065,26 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
         {/* Popover 1: Display, Quality & Connection Stats */}
         {hudMenu === 'display' && (
-          <div className="pointer-events-auto mt-2 w-72 max-w-[calc(100vw-16px)] max-h-[calc(100dvh-64px)] overflow-y-auto p-3.5 rounded-2xl bg-[#131822]/98 backdrop-blur-md border border-[#1F2937] shadow-2xl space-y-3 text-xs">
-            {/* Live Stats Grid */}
-            <div className="grid grid-cols-4 gap-1.5 p-2 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-center font-mono tabular-nums">
+          <div className="pointer-events-auto mt-1.5 w-72 max-w-[calc(100vw-16px)] max-h-[calc(100dvh-64px)] overflow-y-auto p-3 rounded-lg k-hud-popover space-y-3 text-xs">
+            {/* Live Stats Strip */}
+            <div className="grid grid-cols-4 divide-x divide-[var(--k-border-subtle)] py-1.5 rounded-md bg-[var(--k-bg)] border border-[var(--k-border)] text-center font-mono tabular-nums">
               <div>
-                <div className="text-[10px] text-slate-500">FPS</div>
-                <div className="text-slate-100 font-semibold">{fps}</div>
+                <div className="text-[9px] uppercase tracking-wider text-[var(--k-text-subtle)]">FPS</div>
+                <div className="text-[var(--k-text)] font-semibold text-[11px]">{fps}</div>
               </div>
               <div>
-                <div className="text-[10px] text-slate-500">Ping</div>
-                <div className="text-slate-100 font-semibold">{latencyMs}ms</div>
+                <div className="text-[9px] uppercase tracking-wider text-[var(--k-text-subtle)]">Ping</div>
+                <div className="text-[var(--k-text)] font-semibold text-[11px]">{latencyMs}ms</div>
               </div>
               <div>
-                <div className="text-[10px] text-slate-500">Rate</div>
-                <div className="text-slate-100 font-semibold">
+                <div className="text-[9px] uppercase tracking-wider text-[var(--k-text-subtle)]">Rate</div>
+                <div className="text-[var(--k-text)] font-semibold text-[11px]">
                   {bitrateKbps >= 1000 ? `${(bitrateKbps / 1000).toFixed(1)}M` : `${bitrateKbps}k`}
                 </div>
               </div>
               <div>
-                <div className="text-[10px] text-slate-500">Mode</div>
-                <div className="text-emerald-400 font-semibold">
+                <div className="text-[9px] uppercase tracking-wider text-[var(--k-text-subtle)]">Codec</div>
+                <div className="text-emerald-400 font-semibold text-[11px]">
                   {isLosslessFrame
                     ? '4:4:4'
                     : activeCodecLabel === 'H264 HW'
@@ -4076,16 +4099,16 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             {/* Display Selection & Multi-Monitor */}
             {monitors.length > 0 && (
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[11px] text-slate-400">
-                  <span>Display</span>
-                  <span className="font-mono text-[10px] text-slate-500">
+                <div className="flex items-center justify-between text-[11px] text-[var(--k-text-muted)]">
+                  <span className="font-medium">Display</span>
+                  <span className="font-mono text-[10px] text-[var(--k-text-subtle)] tabular-nums">
                     {frameSize.w}×{frameSize.h}
                   </span>
                 </div>
                 <select
                   value={monitorIdx}
                   onChange={(e) => applyStreamSettings(Number(e.target.value), quality)}
-                  className="w-full bg-[#0B0E14] border border-[#1F2937] rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none"
+                  className="w-full k-input rounded-md px-2.5 py-1.5 text-xs"
                 >
                   {monitors.map((m, i) => (
                     <option key={m.id} value={i}>
@@ -4105,9 +4128,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                         setHudMenu('none');
                         void handleSpreadMonitors();
                       }}
-                      className="py-1.5 px-2 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] text-[11px] text-slate-200 inline-flex items-center justify-center gap-1.5"
+                      className="py-1.5 px-2 rounded-md k-btn-secondary text-[11px] font-medium inline-flex items-center justify-center gap-1.5"
                     >
-                      <Columns2 className="w-3.5 h-3.5 text-cyan-400" />
+                      <Columns2 className="w-3.5 h-3.5 text-[var(--k-accent)]" />
                       Spread All
                     </button>
                   )}
@@ -4130,9 +4153,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                         );
                       }
                     }}
-                    className={`${monitors.length > 1 ? '' : 'col-span-2'} py-1.5 px-2 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] text-[11px] text-slate-200 inline-flex items-center justify-center gap-1.5`}
+                    className={`${monitors.length > 1 ? '' : 'col-span-2'} py-1.5 px-2 rounded-md k-btn-secondary text-[11px] font-medium inline-flex items-center justify-center gap-1.5`}
                   >
-                    <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
+                    <ExternalLink className="w-3.5 h-3.5 text-[var(--k-text-muted)]" />
                     Pop Out Window
                   </button>
                 </div>
@@ -4141,11 +4164,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
             {/* Stream Quality & Fit / 1:1 */}
             <div className="space-y-1.5">
-              <span className="text-[11px] text-slate-400 block">Quality &amp; Scaling</span>
+              <span className="text-[11px] font-medium text-[var(--k-text-muted)] block">Quality &amp; Scaling</span>
               <select
                 value={quality}
                 onChange={(e) => applyStreamSettings(monitorIdx, e.target.value as QualityKey)}
-                className="w-full bg-[#0B0E14] border border-[#1F2937] rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none"
+                className="w-full k-input rounded-md px-2.5 py-1.5 text-xs"
               >
                 {Object.entries(QUALITY_PRESETS).map(([k, v]) => (
                   <option key={k} value={k}>
@@ -4153,14 +4176,16 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   </option>
                 ))}
               </select>
-              <div className="grid grid-cols-4 p-0.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-[11px]">
+              <div className="grid grid-cols-4 p-0.5 rounded-md bg-[var(--k-bg)] border border-[var(--k-border)] text-[11px]">
                 <button
                   onClick={() => {
                     setPixelMode('fit');
                     applyStreamSettings(monitorIdx, quality, audioEnabled, matchLocalRes, 'fit');
                   }}
-                  className={`py-1 rounded-md font-medium transition ${
-                    pixelMode === 'fit' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  className={`py-1 rounded font-medium transition ${
+                    pixelMode === 'fit'
+                      ? 'bg-[var(--k-surface-2)] text-white'
+                      : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
                   }`}
                   title="Edge-to-edge fit keeping original aspect ratio"
                 >
@@ -4171,8 +4196,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                     setPixelMode('fill');
                     applyStreamSettings(monitorIdx, quality, audioEnabled, matchLocalRes, 'fill');
                   }}
-                  className={`py-1 rounded-md font-medium transition ${
-                    pixelMode === 'fill' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  className={`py-1 rounded font-medium transition ${
+                    pixelMode === 'fill'
+                      ? 'bg-[var(--k-surface-2)] text-white'
+                      : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
                   }`}
                   title="Fill 100% of window width & height with zero black bars"
                 >
@@ -4183,8 +4210,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                     setPixelMode('pan');
                     applyStreamSettings(monitorIdx, quality, audioEnabled, false, 'pan');
                   }}
-                  className={`py-1 rounded-md font-medium transition ${
-                    pixelMode === 'pan' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  className={`py-1 rounded font-medium transition ${
+                    pixelMode === 'pan'
+                      ? 'bg-[var(--k-surface-2)] text-white'
+                      : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
                   }`}
                   title="Full 1:1 native pixels — move mouse to pan smoothly across larger screens"
                 >
@@ -4195,8 +4224,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                     setPixelMode('scroll');
                     applyStreamSettings(monitorIdx, quality, audioEnabled, false, 'scroll');
                   }}
-                  className={`py-1 rounded-md font-medium transition ${
-                    pixelMode === 'scroll' ? 'bg-zinc-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  className={`py-1 rounded font-medium transition ${
+                    pixelMode === 'scroll'
+                      ? 'bg-[var(--k-surface-2)] text-white'
+                      : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
                   }`}
                   title="Full 1:1 native pixels with manual scrollbars"
                 >
@@ -4206,20 +4237,22 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               {(pixelMode === 'fit' || pixelMode === 'fill') && (
                 <button
                   type="button"
+                  role="switch"
+                  aria-checked={matchLocalRes}
                   onClick={() => applyStreamSettings(monitorIdx, quality, audioEnabled, !matchLocalRes)}
-                  className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-300 transition"
+                  className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between text-[11px]"
                   title="Downscale larger remote screens to your window resolution to save bandwidth"
                 >
                   <span>Match My Window Size</span>
-                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${matchLocalRes ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-500'}`}>
-                    {matchLocalRes ? 'ON' : 'OFF'}
+                  <span className="k-switch k-switch-sm" data-checked={matchLocalRes ? 'true' : 'false'}>
+                    <span className="k-switch-thumb" />
                   </span>
                 </button>
               )}
               {grantedCaps.input_control && !viewOnly && monitorIdx !== 999 && (
-                <div className="space-y-1 pt-1">
-                  <span className="text-[11px] text-slate-400 block">Remote Resolution</span>
-                  <div className="grid grid-cols-2 gap-1 text-[10px] font-mono">
+                <div className="space-y-1.5 pt-2 border-t border-[var(--k-border-subtle)]">
+                  <span className="text-[11px] font-medium text-[var(--k-text-muted)] block">Remote Resolution</span>
+                  <div className="grid grid-cols-2 gap-1 text-[11px] font-mono tabular-nums">
                     {[
                       { label: 'Fix 1080p', w: 0, h: 0 },
                       { label: '1920×1080', w: 1920, h: 1080 },
@@ -4246,7 +4279,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                               : `Setting remote display to ${preset.label}…`
                           );
                         }}
-                        className="py-1 px-1.5 rounded-md bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] text-slate-300 hover:text-white transition"
+                        className="py-1 px-2 rounded-md k-btn-secondary text-[var(--k-text-muted)] hover:text-white"
                         title={
                           preset.w === 0
                             ? 'Activate virtual monitor / upgrade headless 640×480 fallback to 1920×1080'
@@ -4263,35 +4296,37 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
             {/* Mobile Pointer Mode, Speed & Foldable Laptop Split (mobile/tablet/Fold ONLY) */}
             {isTouchDevice && (
-              <div className="space-y-1.5 pt-2 border-t border-[#1F2937]">
-                <div className="flex items-center justify-between text-[11px] text-slate-400">
-                  <span>Pointer &amp; Foldable Mode</span>
-                  <span className="font-mono text-[10px] text-slate-500">{pointerSpeed.toFixed(2)}×</span>
+              <div className="space-y-1.5 pt-2 border-t border-[var(--k-border)]">
+                <div className="flex items-center justify-between text-[11px] text-[var(--k-text-muted)]">
+                  <span className="font-medium">Pointer &amp; Foldable Mode</span>
+                  <span className="font-mono text-[10px] text-[var(--k-text-subtle)] tabular-nums">
+                    {pointerSpeed.toFixed(2)}×
+                  </span>
                 </div>
-                <div className="grid grid-cols-2 p-0.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-[11px]">
+                <div className="grid grid-cols-2 p-0.5 rounded-md bg-[var(--k-bg)] border border-[var(--k-border)] text-[11px]">
                   <button
                     type="button"
                     onClick={() => updateTouchInputMode('mouse')}
-                    className={`py-1 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
+                    className={`py-1 rounded font-medium inline-flex items-center justify-center gap-1 transition ${
                       touchInputMode === 'mouse'
-                        ? 'bg-cyan-500/20 text-cyan-300'
-                        : 'text-slate-400 hover:text-slate-200'
+                        ? 'bg-[var(--k-surface-2)] text-white'
+                        : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
                     }`}
                   >
                     <MousePointer2 className="w-3 h-3" />
-                    Mouse Mode
+                    Mouse
                   </button>
                   <button
                     type="button"
                     onClick={() => updateTouchInputMode('touch')}
-                    className={`py-1 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
+                    className={`py-1 rounded font-medium inline-flex items-center justify-center gap-1 transition ${
                       touchInputMode === 'touch'
-                        ? 'bg-cyan-500/20 text-cyan-300'
-                        : 'text-slate-400 hover:text-slate-200'
+                        ? 'bg-[var(--k-surface-2)] text-white'
+                        : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
                     }`}
                   >
                     <Hand className="w-3 h-3" />
-                    Touch Mode
+                    Touch
                   </button>
                 </div>
                 <input
@@ -4302,34 +4337,38 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   value={pointerSpeed}
                   onChange={(e) => updatePointerSpeed(Number(e.target.value))}
                   aria-label="Touch pointer speed"
-                  className="w-full accent-cyan-400 h-1.5"
+                  className="w-full accent-[var(--k-accent)] h-1.5"
                 />
                 <button
                   type="button"
+                  role="switch"
+                  aria-checked={foldMode}
                   onClick={toggleFoldMode}
-                  className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-200 transition"
+                  className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between text-[11px]"
                   title="Splits top half for remote screen and bottom half for a full laptop trackpad (ideal for Galaxy Z Fold / Pixel Fold)"
                 >
                   <span className="inline-flex items-center gap-1.5">
-                    <Laptop className={`w-3.5 h-3.5 ${foldMode ? 'text-emerald-400' : 'text-slate-400'}`} />
-                    Fold / Laptop Split Mode
+                    <Laptop className={`w-3.5 h-3.5 ${foldMode ? 'text-emerald-400' : 'text-[var(--k-text-muted)]'}`} />
+                    Fold / Laptop Split
                   </span>
-                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${foldMode ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-500'}`}>
-                    {foldMode ? 'ON' : 'OFF'}
+                  <span className="k-switch k-switch-sm" data-checked={foldMode ? 'true' : 'false'}>
+                    <span className="k-switch-thumb" />
                   </span>
                 </button>
                 <button
                   type="button"
+                  role="switch"
+                  aria-checked={showScrollWheel}
                   onClick={toggleScrollWheel}
-                  className="w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] flex items-center justify-between text-[11px] text-slate-200 transition"
+                  className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between text-[11px]"
                   title="Translucent right-edge mouse scroll wheel with up/down arrows"
                 >
                   <span className="inline-flex items-center gap-1.5">
-                    <ScrollText className={`w-3.5 h-3.5 ${showScrollWheel ? 'text-cyan-400' : 'text-slate-400'}`} />
+                    <ScrollText className={`w-3.5 h-3.5 ${showScrollWheel ? 'text-[var(--k-accent)]' : 'text-[var(--k-text-muted)]'}`} />
                     Right-Edge Scroll Wheel
                   </span>
-                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${showScrollWheel ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-500'}`}>
-                    {showScrollWheel ? 'ON' : 'OFF'}
+                  <span className="k-switch k-switch-sm" data-checked={showScrollWheel ? 'true' : 'false'}>
+                    <span className="k-switch-thumb" />
                   </span>
                 </button>
               </div>
@@ -4337,12 +4376,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
             {/* Quick Switch Computer (1-click jump to another online PC without returning to Dashboard) */}
             {otherOnlineDevices.length > 0 && onSwitchDevice && (
-              <div className="space-y-1.5 pt-2 border-t border-[#1F2937]">
-                <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                  <ArrowLeftRight className="w-3 h-3 text-cyan-400" />
+              <div className="space-y-1.5 pt-2 border-t border-[var(--k-border)]">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--k-text-muted)]">
+                  <ArrowLeftRight className="w-3 h-3 text-[var(--k-text-subtle)]" />
                   <span>Switch Computer</span>
                 </div>
-                <div className="space-y-1 max-h-28 overflow-y-auto">
+                <div className="space-y-0.5 max-h-28 overflow-y-auto">
                   {otherOnlineDevices.map((d) => {
                     const selfHost = isLocalComputer(d);
                     return (
@@ -4363,18 +4402,26 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                           sessionRef.current?.close('switch_device');
                           onSwitchDevice(d);
                         }}
-                        className={`w-full px-2 py-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] flex items-center justify-between text-[11px] transition ${
+                        className={`w-full px-2 py-1.5 rounded-md flex items-center justify-between text-[11px] transition ${
                           selfHost
-                            ? 'text-slate-500 opacity-60 cursor-not-allowed'
-                            : 'hover:bg-zinc-900 text-slate-200'
+                            ? 'text-[var(--k-text-subtle)] opacity-60 cursor-not-allowed'
+                            : 'k-hud-row'
                         }`}
                       >
                         <span className="inline-flex items-center gap-1.5 truncate">
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                           <span className="truncate">{d.name}</span>
                         </span>
-                        <span className="text-[10px] text-slate-500 capitalize shrink-0">
-                          {selfHost ? 'This PC' : d.os}
+                        <span className="text-[10px] text-[var(--k-text-subtle)] shrink-0">
+                          {selfHost
+                            ? 'This PC'
+                            : d.os === 'macos'
+                              ? 'macOS'
+                              : d.os === 'windows'
+                                ? 'Windows'
+                                : d.os === 'linux'
+                                  ? 'Linux'
+                                  : d.os}
                         </span>
                       </button>
                     );
@@ -4387,47 +4434,59 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
         {/* Popover 2: Privacy, Capture & Session Controls */}
         {hudMenu === 'more' && (
-          <div className="pointer-events-auto mt-2 w-64 max-w-[calc(100vw-16px)] max-h-[calc(100dvh-64px)] overflow-y-auto p-2 rounded-2xl bg-[#131822]/98 backdrop-blur-md border border-[#1F2937] shadow-2xl space-y-1 text-xs">
+          <div className="pointer-events-auto mt-1.5 w-64 max-w-[calc(100vw-16px)] max-h-[calc(100dvh-64px)] overflow-y-auto p-1.5 rounded-lg k-hud-popover space-y-0.5 text-xs">
+            <div className="px-2 pt-1 pb-0.5 text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--k-text-subtle)]">
+              Privacy &amp; Security
+            </div>
             {grantedCaps.privacy_curtain && (
               <>
                 <button
+                  type="button"
+                  role="switch"
+                  aria-checked={curtain}
                   onClick={togglePrivacyCurtain}
-                  className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+                  className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between"
                 >
                   <span className="inline-flex items-center gap-2">
-                    <MonitorOff className={`w-3.5 h-3.5 ${curtain ? 'text-amber-400' : 'text-slate-400'}`} />
+                    <MonitorOff className={`w-3.5 h-3.5 ${curtain ? 'text-amber-400' : 'text-[var(--k-text-muted)]'}`} />
                     Blank Remote Screen
                   </span>
-                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${curtain ? 'bg-amber-500/20 text-amber-300' : 'text-slate-500'}`}>
-                    {curtain ? 'ON' : 'OFF'}
+                  <span className="k-switch k-switch-sm" data-checked={curtain ? 'true' : 'false'}>
+                    <span className="k-switch-thumb" />
                   </span>
                 </button>
 
                 <button
+                  type="button"
+                  role="switch"
+                  aria-checked={blockRemoteInput}
                   onClick={toggleBlockRemoteInput}
-                  className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+                  className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between"
                 >
                   <span className="inline-flex items-center gap-2">
-                    <MouseOff className={`w-3.5 h-3.5 ${blockRemoteInput ? 'text-amber-400' : 'text-slate-400'}`} />
+                    <MouseOff className={`w-3.5 h-3.5 ${blockRemoteInput ? 'text-amber-400' : 'text-[var(--k-text-muted)]'}`} />
                     Block Remote Input
                   </span>
-                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${blockRemoteInput ? 'bg-amber-500/20 text-amber-300' : 'text-slate-500'}`}>
-                    {blockRemoteInput ? 'ON' : 'OFF'}
+                  <span className="k-switch k-switch-sm" data-checked={blockRemoteInput ? 'true' : 'false'}>
+                    <span className="k-switch-thumb" />
                   </span>
                 </button>
               </>
             )}
 
             <button
+              type="button"
+              role="switch"
+              aria-checked={lockOnDisconnect}
               onClick={() => setLockOnDisconnect((v) => !v)}
-              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+              className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between"
             >
               <span className="inline-flex items-center gap-2">
-                <Lock className={`w-3.5 h-3.5 ${lockOnDisconnect ? 'text-emerald-400' : 'text-slate-400'}`} />
+                <Lock className={`w-3.5 h-3.5 ${lockOnDisconnect ? 'text-emerald-400' : 'text-[var(--k-text-muted)]'}`} />
                 Lock on Disconnect
               </span>
-              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${lockOnDisconnect ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-500'}`}>
-                {lockOnDisconnect ? 'ON' : 'OFF'}
+              <span className="k-switch k-switch-sm" data-checked={lockOnDisconnect ? 'true' : 'false'}>
+                <span className="k-switch-thumb" />
               </span>
             </button>
 
@@ -4435,103 +4494,121 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               type="button"
               disabled={savingPrivacyDefault}
               onClick={() => void savePrivacyAsDeviceDefault()}
-              className="w-full px-2.5 py-1.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/25 flex items-center justify-center gap-1.5 text-[11px] font-medium text-amber-200 transition disabled:opacity-50"
+              className="w-full mt-0.5 px-2 py-1.5 rounded-md bg-amber-500/10 hover:bg-amber-500/18 border border-amber-500/20 flex items-center justify-center gap-1.5 text-[11px] font-medium text-amber-300 transition disabled:opacity-50"
               title="Automatically apply these Privacy settings every time you connect to this PC"
             >
               <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
-              {savingPrivacyDefault ? 'Saving…' : 'Always Use These Privacy Settings'}
+              {savingPrivacyDefault ? 'Saving…' : 'Save as Host Privacy Default'}
             </button>
 
-            <div className="h-px bg-[#1F2937] my-1" />
+            <div className="h-px bg-[var(--k-border)] my-1.5" />
+
+            <div className="px-2 pb-0.5 text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--k-text-subtle)]">
+              Input &amp; Capture
+            </div>
 
             <button
               type="button"
+              role="switch"
+              aria-checked={dictating}
               onClick={() => {
                 setHudMenu('none');
                 toggleVoiceDictation();
               }}
-              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+              className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between"
               title="Uses local microphone for browser speech-to-text typing onto remote PC"
             >
               <span className="inline-flex items-center gap-2">
                 {dictating ? (
                   <Mic className="w-3.5 h-3.5 text-red-400 animate-pulse" />
                 ) : (
-                  <MicOff className="w-3.5 h-3.5 text-slate-400" />
+                  <MicOff className="w-3.5 h-3.5 text-[var(--k-text-muted)]" />
                 )}
-                Voice Dictation (Type)
+                Voice Dictation
               </span>
-              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${dictating ? 'bg-red-500/20 text-red-300' : 'text-slate-500'}`}>
-                {dictating ? 'ON' : 'OFF'}
+              <span className="k-switch k-switch-sm" data-checked={dictating ? 'true' : 'false'}>
+                <span className="k-switch-thumb" />
               </span>
             </button>
 
             <button
               type="button"
+              role="switch"
+              aria-checked={grabSystemKeys}
               onClick={toggleGrabSystemKeys}
-              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+              className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between"
               title="Send Alt+Tab, Win, Win+E, Win+D straight to remote PC in Fullscreen"
             >
               <span className="inline-flex items-center gap-2">
-                <Command className={`w-3.5 h-3.5 ${grabSystemKeys ? 'text-cyan-400' : 'text-slate-400'}`} />
-                Grab Alt+Tab / Win Keys
+                <Command className={`w-3.5 h-3.5 ${grabSystemKeys ? 'text-[var(--k-accent)]' : 'text-[var(--k-text-muted)]'}`} />
+                Grab Alt+Tab / Win
               </span>
-              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${grabSystemKeys ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-500'}`}>
-                {grabSystemKeys ? 'ON' : 'OFF'}
+              <span className="k-switch k-switch-sm" data-checked={grabSystemKeys ? 'true' : 'false'}>
+                <span className="k-switch-thumb" />
               </span>
             </button>
 
             <button
-              onClick={() => {
-                setHudMenu('none');
-                handleTakeScreenshot();
-              }}
-              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center gap-2 text-slate-200 transition"
-            >
-              <Camera className="w-3.5 h-3.5 text-slate-400" />
-              Save Screenshot (PNG)
-            </button>
-
-            <button
+              type="button"
+              role="switch"
+              aria-checked={laserMode}
               onClick={() => {
                 setHudMenu('none');
                 setLaserMode((v) => !v);
               }}
-              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+              className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between"
             >
               <span className="inline-flex items-center gap-2">
-                <Crosshair className={`w-3.5 h-3.5 ${laserMode ? 'text-red-400' : 'text-slate-400'}`} />
+                <Crosshair className={`w-3.5 h-3.5 ${laserMode ? 'text-red-400' : 'text-[var(--k-text-muted)]'}`} />
                 Laser Pointer
               </span>
-              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${laserMode ? 'bg-red-500/20 text-red-300' : 'text-slate-500'}`}>
-                {laserMode ? 'ON' : 'OFF'}
+              <span className="k-switch k-switch-sm" data-checked={laserMode ? 'true' : 'false'}>
+                <span className="k-switch-thumb" />
               </span>
             </button>
 
             <button
+              type="button"
+              role="switch"
+              aria-checked={recording}
               onClick={() => {
                 setHudMenu('none');
                 toggleRecording();
               }}
-              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center justify-between text-slate-200 transition"
+              className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between"
             >
               <span className="inline-flex items-center gap-2">
-                <Video className={`w-3.5 h-3.5 ${recording ? 'text-red-400' : 'text-slate-400'}`} />
+                <Video className={`w-3.5 h-3.5 ${recording ? 'text-red-400' : 'text-[var(--k-text-muted)]'}`} />
                 Record Session
               </span>
-              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${recording ? 'bg-red-500/20 text-red-300' : 'text-slate-500'}`}>
-                {recording ? 'REC' : 'OFF'}
+              <span className="k-switch k-switch-sm" data-checked={recording ? 'true' : 'false'}>
+                <span className="k-switch-thumb" />
               </span>
             </button>
 
+            <div className="h-px bg-[var(--k-border)] my-1.5" />
+
             <button
+              type="button"
+              onClick={() => {
+                setHudMenu('none');
+                handleTakeScreenshot();
+              }}
+              className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center gap-2"
+            >
+              <Camera className="w-3.5 h-3.5 text-[var(--k-text-muted)]" />
+              Save Screenshot (PNG)
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
                 setHudMenu('none');
                 setShowShortcuts(true);
               }}
-              className="w-full px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 flex items-center gap-2 text-slate-200 transition"
+              className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center gap-2"
             >
-              <Keyboard className="w-3.5 h-3.5 text-slate-400" />
+              <Keyboard className="w-3.5 h-3.5 text-[var(--k-text-muted)]" />
               Keyboard Shortcuts
             </button>
           </div>
@@ -4544,7 +4621,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         !dismissPermBanner &&
         device.os === 'macos' &&
         (device.telemetry?.input_ready === false || device.telemetry?.screen_ready === false) && (
-          <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-amber-950/95 border border-amber-500/50 text-amber-100 text-xs shadow-xl max-w-xl">
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 px-3.5 py-2 rounded-lg bg-[#241b0f]/95 border border-amber-500/40 text-amber-100 text-xs shadow-xl max-w-xl">
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
             <span className="leading-snug">
               {device.telemetry?.input_ready === false && device.telemetry?.screen_ready === false
@@ -4563,13 +4640,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </div>
         )}
       {!backgroundOnly && actionFeedback && (
-        <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none px-3.5 py-1.5 rounded-xl bg-[#131822]/95 border border-emerald-500/30 text-emerald-300 text-xs shadow-xl">
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-30 pointer-events-none px-3 py-1.5 rounded-lg k-hud-popover border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-1.5">
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
           {actionFeedback}
         </div>
       )}
       {!backgroundOnly && pendingRemoteClip && (
-        <div className="absolute top-28 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#131822]/98 border border-cyan-500/40 text-xs text-slate-100 shadow-xl">
-          <Clipboard className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+        <div className="absolute top-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 px-3 py-2 rounded-lg k-hud-popover text-xs text-[var(--k-text)]">
+          <Clipboard className="w-3.5 h-3.5 text-[var(--k-accent)] shrink-0" />
           <span>
             {pendingRemoteClip.kind === 'image'
               ? 'Remote image ready to copy'
@@ -4578,14 +4656,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           <button
             type="button"
             onClick={() => void flushPendingRemoteClipboard()}
-            className="px-2.5 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-[#0B0E14] font-semibold text-[11px] transition"
+            className="px-2.5 py-1 rounded-md k-btn-primary font-medium text-[11px]"
           >
             Copy Now
           </button>
           <button
             type="button"
             onClick={() => setPendingRemoteClip(null)}
-            className="text-slate-400 hover:text-white"
+            className="text-[var(--k-text-muted)] hover:text-white"
             aria-label="Dismiss clipboard prompt"
           >
             <X className="w-3.5 h-3.5" />
@@ -4593,15 +4671,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         </div>
       )}
       {!backgroundOnly && remoteOfferedFiles && (
-        <div className="absolute bottom-5 right-5 z-30 flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#131822]/98 border border-cyan-500/40 text-xs text-slate-100 shadow-2xl max-w-md">
-          <Download className="w-4 h-4 text-cyan-400 shrink-0" />
+        <div className="absolute bottom-5 right-5 z-30 flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg k-hud-popover text-xs text-[var(--k-text)] max-w-md">
+          <Download className="w-4 h-4 text-[var(--k-accent)] shrink-0" />
           <div className="min-w-0">
             <div className="font-medium truncate">
               {remoteOfferedFiles.files.length === 1
                 ? remoteOfferedFiles.files[0].name
                 : `${remoteOfferedFiles.files.length} copied files`}
             </div>
-            <div className="text-[10px] text-slate-400">
+            <div className="text-[10px] text-[var(--k-text-muted)] font-mono tabular-nums">
               Copied on {device.name} · {formatBytes(remoteOfferedFiles.totalBytes)}
             </div>
           </div>
@@ -4613,7 +4691,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 setRemoteOfferedFiles(null);
                 startNativeClipboardBatchDownload(offer.batchId, offer.files, offer.totalBytes);
               }}
-              className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#0B0E14] font-semibold text-[11px] shrink-0 transition"
+              className="px-2.5 py-1 rounded-md k-btn-primary font-medium text-[11px] shrink-0"
             >
               Copy
             </button>
@@ -4621,14 +4699,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           <button
             type="button"
             onClick={() => triggerOfferedFilesDownload(remoteOfferedFiles)}
-            className="px-2.5 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-[#0B0E14] font-semibold text-[11px] shrink-0 transition"
+            className="px-2.5 py-1 rounded-md k-btn-secondary font-medium text-[11px] shrink-0"
           >
             Download
           </button>
           <button
             type="button"
             onClick={() => setRemoteOfferedFiles(null)}
-            className="text-slate-400 hover:text-white shrink-0"
+            className="text-[var(--k-text-muted)] hover:text-white shrink-0"
             aria-label="Dismiss remote files"
           >
             <X className="w-3.5 h-3.5" />
@@ -4636,12 +4714,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         </div>
       )}
       {!backgroundOnly && dictating && (
-        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#131822]/95 border border-red-500/40 text-xs text-zinc-100 shadow-xl max-w-md">
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-lg k-hud-popover border-red-500/35 text-xs text-[var(--k-text)] max-w-md">
           <Mic className="w-3.5 h-3.5 text-red-400 animate-pulse shrink-0" />
           <span className="truncate">{dictationPreview || 'Listening — speak to type on remote PC…'}</span>
           <button
             onClick={toggleVoiceDictation}
-            className="text-zinc-400 hover:text-white shrink-0"
+            className="text-[var(--k-text-muted)] hover:text-white shrink-0"
             aria-label="Stop dictation"
           >
             <X className="w-3.5 h-3.5" />
@@ -4649,7 +4727,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         </div>
       )}
 
-      {/* Main Content Area: Remote Desktop Canvas + Collapsible Glass Drawer (or Full-Width Backstage) */}
+      {/* Main Content Area: Remote Desktop Canvas + Collapsible Side Drawer (or Full-Width Backstage) */}
       <div className="flex-1 flex min-h-0 relative">
         {!backgroundOnly && (
         <div
@@ -4686,49 +4764,49 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             }
             void handleCanvasDropFiles(droppedFiles, skippedDirs, dropPt);
           }}
-          className={`flex-1 flex bg-[#06080D] relative p-0 ${
+          className={`flex-1 flex bg-[#090b0f] relative p-0 ${
             displayDims.overflows
               ? 'items-start justify-start overflow-auto'
               : 'items-center justify-center overflow-hidden'
           }`}
         >
           {canvasFileDragActive && (
-            <div className="pointer-events-none absolute inset-4 z-30 rounded-2xl border-2 border-dashed border-cyan-400 bg-[#0B0E14]/85 backdrop-blur-sm flex flex-col items-center justify-center gap-2 text-center shadow-2xl">
-              <Upload className="w-8 h-8 text-cyan-400" />
+            <div className="pointer-events-none absolute inset-4 z-30 rounded-lg border-2 border-dashed border-[var(--k-accent)] bg-[#0c0e13]/88 flex flex-col items-center justify-center gap-2 text-center shadow-2xl">
+              <Upload className="w-7 h-7 text-[var(--k-accent)]" />
               <div className="text-sm font-semibold text-white">
                 {grantedCaps.clipboard && grantedCaps.input_control && !viewOnly
-                  ? `Drop files right into ${device.name}'s open folder or window`
+                  ? `Drop files into ${device.name}'s open folder or window`
                   : `Drop files to send to ${device.name}'s Desktop`}
               </div>
-              <div className="text-xs text-slate-400">
-                Encrypted end-to-end (BLAKE3 verified)
+              <div className="text-xs text-[var(--k-text-muted)]">
+                End-to-end encrypted (BLAKE3 verified)
               </div>
             </div>
           )}
           {status === 'connecting' && !hasConnectedOnceRef.current && (
             <div className="text-center space-y-3 z-20">
-              <div className="w-10 h-10 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin mx-auto" />
+              <div className="w-8 h-8 border-2 border-[var(--k-accent)] border-t-transparent rounded-full animate-spin mx-auto" />
               <div className="text-sm font-medium text-white">
-                Negotiating X25519 + Ed25519 E2EE Handshake...
+                Negotiating E2EE Handshake…
               </div>
-              <div className="text-xs text-slate-400">
-                Verifying host public key fingerprint (Relay-Blind)
+              <div className="text-xs text-[var(--k-text-muted)]">
+                Verifying host key fingerprint (X25519 + Ed25519)
               </div>
             </div>
           )}
 
           {(status === 'reconnecting' || (status === 'connecting' && hasConnectedOnceRef.current)) && (
-            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#06080D]/75 backdrop-blur-[2px] p-4">
-              <div className="max-w-md w-full p-6 rounded-2xl bg-[#131822]/95 border border-cyan-500/30 text-center space-y-3 shadow-2xl">
-                <div className="w-8 h-8 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin mx-auto" />
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#090b0f]/80 p-4">
+              <div className="max-w-md w-full p-6 rounded-lg k-modal text-center space-y-3">
+                <div className="w-7 h-7 border-2 border-[var(--k-accent)] border-t-transparent rounded-full animate-spin mx-auto" />
                 <div className="text-sm font-semibold text-white">
                   {status === 'connecting'
                     ? `Reconnecting to ${device.name}…`
                     : `Waiting for ${device.name} to come back online…`}
                 </div>
-                <div className="text-xs text-slate-400 space-y-1">
+                <div className="text-xs text-[var(--k-text-muted)] space-y-1">
                   <div>{errorMsg || 'Connection interrupted'}</div>
-                  <div className="font-mono text-[var(--k-accent)]">
+                  <div className="font-mono text-[var(--k-accent)] tabular-nums">
                     {status === 'connecting'
                       ? `Attempt ${Math.max(1, reconnectAttempt)}/60 — connecting…`
                       : `Retrying in ${reconnectInSec}s · Attempt ${reconnectAttempt}/60`}
@@ -4753,7 +4831,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           )}
 
           {status === 'error' && (
-            <div className="max-w-md p-6 rounded-xl k-modal text-center space-y-3 z-20">
+            <div className="max-w-md p-6 rounded-lg k-modal text-center space-y-3 z-20">
               <div className="text-red-400 text-sm font-semibold">{errorMsg || 'Connection closed'}</div>
               <div className="flex items-center justify-center gap-2 pt-1">
                 <button
@@ -4827,7 +4905,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                         ? 'border-amber-400 bg-amber-400/25'
                         : cursorRipple.kind === 'drag'
                           ? 'border-emerald-400 bg-emerald-400/25'
-                          : 'border-cyan-400 bg-cyan-400/25'
+                          : 'border-[var(--k-accent)] bg-[var(--k-accent-soft)]'
                     }`}
                   />
                 )}
@@ -4869,37 +4947,37 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           status === 'connected' &&
           showScrollWheel && <RightEdgeScrollWheel onScroll={sendVirtualScroll} />}
 
-        {/* Right-Edge Collapsible Glass Drawer OR Full-Width Background Backstage Workspace */}
+        {/* Right-Edge Collapsible Drawer OR Full-Width Background Backstage Workspace */}
         {(drawerOpen || backgroundOnly) && (
           <aside
             className={
               backgroundOnly
-                ? 'flex-1 w-full max-w-5xl mx-auto bg-[#0D1119] border-x border-[#1F2937] flex flex-col z-20 select-text'
-                : 'w-80 max-w-[90vw] bg-[#131822] border-l border-[#1F2937] flex flex-col pt-2 z-20'
+                ? 'flex-1 w-full max-w-5xl mx-auto bg-[var(--k-bg)] border-x border-[var(--k-border)] flex flex-col z-20 select-text'
+                : 'w-80 max-w-[90vw] bg-[var(--k-surface)] border-l border-[var(--k-border)] flex flex-col z-20'
             }
           >
             {backgroundOnly && status === 'connecting' && (
-              <div className="px-4 py-2 bg-cyan-500/10 border-b border-cyan-500/20 text-xs text-cyan-200 flex items-center gap-2">
-                <div className="w-3 h-3 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
+              <div className="px-4 py-2 bg-[var(--k-accent-soft)] border-b border-[var(--k-accent-border)] text-xs text-[var(--k-text)] flex items-center gap-2">
+                <div className="w-3 h-3 border-2 border-[var(--k-accent)] border-t-transparent rounded-full animate-spin" />
                 Establishing encrypted background channel (no screen capture)…
               </div>
             )}
             {backgroundOnly && status === 'reconnecting' && (
-              <div className="px-4 py-2 bg-cyan-500/10 border-b border-cyan-500/20 text-xs text-cyan-200 flex items-center justify-between gap-2">
+              <div className="px-4 py-2 bg-[var(--k-accent-soft)] border-b border-[var(--k-accent-border)] text-xs text-[var(--k-text)] flex items-center justify-between gap-2">
                 <span className="flex items-center gap-2">
-                  <div className="w-3 h-3 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
+                  <div className="w-3 h-3 border-2 border-[var(--k-accent)] border-t-transparent rounded-full animate-spin" />
                   {errorMsg || 'Host disconnected'} — retrying in {reconnectInSec}s ({reconnectAttempt}/60)
                 </span>
                 <button
                   onClick={triggerReconnectNow}
-                  className="px-2.5 py-1 rounded bg-cyan-400 text-[#0B0E14] text-[11px] font-semibold"
+                  className="px-2.5 py-1 rounded-md k-btn-primary text-[11px] font-medium"
                 >
                   Reconnect Now
                 </button>
               </div>
             )}
             {backgroundOnly && status === 'error' && (
-              <div className="px-4 py-2 bg-red-500/10 border-b border-red-500/20 text-xs text-red-300 flex items-center justify-between gap-2">
+              <div className="px-4 py-2 bg-red-500/10 border-b border-red-500/25 text-xs text-red-300 flex items-center justify-between gap-2">
                 <span>{errorMsg || 'Background session closed'}</span>
                 <div className="flex items-center gap-1.5">
                   <button
@@ -4908,20 +4986,20 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                       setReconnectAttempt(0);
                       triggerReconnectNow();
                     }}
-                    className="px-2.5 py-1 rounded bg-cyan-400 text-[#0B0E14] text-[11px] font-semibold"
+                    className="px-2.5 py-1 rounded-md k-btn-primary text-[11px] font-medium"
                   >
                     Retry
                   </button>
                   <button
                     onClick={handleDisconnect}
-                    className="px-2.5 py-1 rounded bg-red-600 text-white text-[11px] font-medium"
+                    className="px-2.5 py-1 rounded-md k-btn-secondary text-[11px] font-medium"
                   >
                     Back to Devices
                   </button>
                 </div>
               </div>
             )}
-            <div className="grid grid-cols-5 gap-1 p-2 border-b border-zinc-800">
+            <div className="grid grid-cols-5 gap-1 p-2 border-b border-[var(--k-border)] bg-[var(--k-rail)]/60">
               {(
                 [
                   { id: 'info', label: 'Info', icon: Cpu },
@@ -4934,13 +5012,13 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 <button
                   key={id}
                   onClick={() => setDrawerTab(id)}
-                  className={`relative flex flex-col items-center gap-1 py-1.5 rounded-lg text-[10px] font-medium transition ${
+                  className={`relative flex flex-col items-center gap-1 py-1.5 rounded-md text-[10px] font-medium transition ${
                     drawerTab === id
-                      ? 'bg-zinc-800 text-zinc-100 border border-zinc-700'
-                      : 'text-zinc-400 hover:text-white'
+                      ? 'bg-[var(--k-surface-2)] text-[var(--k-text)] border border-[var(--k-border-strong)]'
+                      : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)] hover:bg-white/[0.04] border border-transparent'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
+                  <Icon className={`w-3.5 h-3.5 ${drawerTab === id ? 'text-[var(--k-accent)]' : ''}`} />
                   {label}
                   {id === 'chat' && unreadChatCount > 0 && drawerTab !== 'chat' && (
                     <span className="absolute top-1 right-1.5 min-w-[14px] h-[14px] px-1 rounded-full bg-[var(--k-accent)] text-white text-[9px] font-mono flex items-center justify-center">
@@ -4974,7 +5052,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               )}
               {drawerTab === 'files' && (
                 <div className="space-y-3">
-                  <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                  <div className="text-[10px] uppercase tracking-[0.08em] text-[var(--k-text-subtle)] font-medium">
                     Encrypted File Transfer
                   </div>
                   <label
@@ -4999,21 +5077,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                       }
                       void handleFileUpload(droppedFiles);
                     }}
-                    className={`block p-4 rounded-xl border border-dashed bg-[#0B0E14] text-center transition ${
+                    className={`block p-4 rounded-lg border border-dashed bg-[var(--k-bg)] text-center transition ${
                       !grantedCaps.file_transfer
-                        ? 'opacity-50 cursor-not-allowed border-[#334155]'
+                        ? 'opacity-50 cursor-not-allowed border-[var(--k-border)]'
                         : dragActive
-                          ? 'cursor-pointer border-cyan-400 bg-cyan-500/10'
-                          : 'cursor-pointer border-[#334155] hover:border-cyan-400/60'
+                          ? 'cursor-pointer border-[var(--k-accent)] bg-[var(--k-accent-soft)]'
+                          : 'cursor-pointer border-[var(--k-border-strong)] hover:border-[var(--k-accent-border)]'
                     }`}
                   >
-                    <Upload className="w-5 h-5 text-cyan-400 mx-auto mb-1" />
-                    <span className="text-xs text-slate-300 block">
+                    <Upload className="w-4 h-4 text-[var(--k-accent)] mx-auto mb-1.5" />
+                    <span className="text-xs text-[var(--k-text)] font-medium block">
                       {grantedCaps.file_transfer
-                        ? 'Drop or click for E2EE upload'
+                        ? 'Drop or click to upload'
                         : 'File transfer disabled on this host'}
                     </span>
-                    <span className="text-[10px] text-slate-500">BLAKE3 verified chunked transfer</span>
+                    <span className="text-[10px] text-[var(--k-text-subtle)]">BLAKE3 verified E2EE transfer</span>
                     <input
                       type="file"
                       multiple
@@ -5027,7 +5105,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   </label>
 
                   {fileStatus && (
-                    <div className="p-2 rounded-lg bg-cyan-500/10 border border-cyan-500/20 text-[11px] text-cyan-200 break-words">
+                    <div className="p-2 rounded-md bg-[var(--k-surface-2)] border border-[var(--k-border-strong)] text-[11px] text-[var(--k-text)] break-words">
                       {fileStatus}
                     </div>
                   )}
@@ -5047,7 +5125,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                           path: parent,
                         });
                       }}
-                      className="p-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-slate-300 hover:text-white"
+                      className="p-1.5 rounded-md k-btn-secondary"
                       title="Parent Directory"
                     >
                       <ArrowUp className="w-3.5 h-3.5" />
@@ -5064,7 +5142,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                           });
                         }
                       }}
-                      className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-[#0B0E14] border border-[#1F2937] font-mono text-[11px] text-slate-200"
+                      className="flex-1 min-w-0 px-2 py-1 rounded-md k-input font-mono text-[11px]"
                     />
                     <button
                       onClick={() =>
@@ -5074,7 +5152,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                           path: currentPath,
                         })
                       }
-                      className="p-1.5 rounded-lg bg-[#0B0E14] border border-[#1F2937] text-slate-300 hover:text-white"
+                      className="p-1.5 rounded-md k-btn-secondary"
+                      title="Refresh Folder"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                     </button>
@@ -5084,7 +5163,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                     {files.map((f) => (
                       <div
                         key={f.path}
-                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800/70 border border-[#1F2937]/60 text-xs"
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-[var(--k-bg)] hover:bg-[var(--k-surface-2)] border border-[var(--k-border-subtle)] text-xs transition-colors"
                       >
                         <button
                           onClick={() => {
@@ -5096,12 +5175,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                               });
                             }
                           }}
-                          className="flex items-center gap-1.5 truncate text-left text-slate-200"
+                          className="flex items-center gap-1.5 truncate text-left text-[var(--k-text)]"
                         >
                           {f.is_dir ? (
-                            <Folder className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                            <Folder className="w-3.5 h-3.5 text-[var(--k-accent)] shrink-0" />
                           ) : (
-                            <File className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <File className="w-3.5 h-3.5 text-[var(--k-text-muted)] shrink-0" />
                           )}
                           <span className="truncate">{f.name}</span>
                         </button>
@@ -5116,7 +5195,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                                 path: f.path,
                               });
                             }}
-                            className="p-1 rounded text-cyan-400 hover:bg-cyan-500/15 shrink-0"
+                            className="p-1 rounded text-[var(--k-text-muted)] hover:text-[var(--k-accent)] hover:bg-[var(--k-accent-soft)] shrink-0 transition-colors"
                             title="Download Encrypted"
                           >
                             <Download className="w-3.5 h-3.5" />
@@ -5125,9 +5204,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                       </div>
                     ))}
                     {files.length === 0 && (
-                      <div className="text-xs text-slate-500 text-center py-4">
+                      <div className="text-xs text-[var(--k-text-subtle)] text-center py-4">
                         {grantedCaps.file_transfer
-                          ? 'Empty folder or loading...'
+                          ? 'Empty folder or loading…'
                           : 'File Transfer disabled by host consent toggle'}
                       </div>
                     )}
@@ -5137,160 +5216,162 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
               {/* Keep Terminal container mounted while drawer is open so switching tabs never detaches xterm's DOM tree */}
               <div className={drawerTab === 'terminal' ? 'h-full flex flex-col' : 'hidden'}>
-                <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-2">
-                  Headless E2EE PTY Shell
+                <div className="text-[10px] uppercase tracking-[0.08em] text-[var(--k-text-subtle)] font-medium mb-2">
+                  E2EE PTY Shell
                 </div>
                 {!grantedCaps.shell ? (
-                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200">
+                  <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200">
                     Remote Shell is disabled in Quick One-Time mode for safety.
                   </div>
                 ) : (
                   <div
                     ref={termContainerRef}
-                    className="flex-1 min-h-[360px] rounded-xl overflow-hidden border border-[#1F2937] bg-[#0B0E14] p-1"
+                    className="flex-1 min-h-[360px] rounded-lg overflow-hidden border border-[var(--k-border)] bg-[var(--k-bg)] p-1"
                   />
                 )}
               </div>
 
               {drawerTab === 'tools' && (
                 <div className="space-y-4">
-                  <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
-                    Quick Tools
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      onClick={() =>
-                        sessionRef.current?.sendPayload(ChannelId.Control, {
-                          kind: 'special_action',
-                          action: 'ctrl_alt_del',
-                        })
-                      }
-                      className="p-2.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-[#1F2937] text-xs text-slate-200 flex flex-col items-center gap-1.5"
-                    >
-                      <Command className="w-4 h-4 text-cyan-400" />
-                      Ctrl+Alt+Del
-                    </button>
-                    <button
-                      onClick={() =>
-                        sessionRef.current?.sendPayload(ChannelId.Control, {
-                          kind: 'special_action',
-                          action: 'lock_screen',
-                        })
-                      }
-                      className="p-2.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-[#1F2937] text-xs text-slate-200 flex flex-col items-center gap-1.5"
-                    >
-                      <Lock className="w-4 h-4 text-cyan-400" />
-                      Lock Screen
-                    </button>
-                    <button
-                      onClick={() =>
-                        sessionRef.current?.sendPayload(ChannelId.Control, {
-                          kind: 'special_action',
-                          action: 'task_manager',
-                        })
-                      }
-                      className="p-2.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-[#1F2937] text-xs text-slate-200 flex flex-col items-center gap-1.5"
-                    >
-                      <Activity className="w-4 h-4 text-cyan-400" />
-                      Task Manager
-                    </button>
-                    <button
-                      onClick={handlePushClipboard}
-                      className="p-2.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-[#1F2937] text-xs text-slate-200 flex flex-col items-center gap-1.5"
-                    >
-                      <Clipboard className="w-4 h-4 text-cyan-400" />
-                      Send Clipboard
-                    </button>
+                  <div className="space-y-2">
+                    <div className="text-[10px] uppercase tracking-[0.08em] text-[var(--k-text-subtle)] font-medium">
+                      Quick Actions
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        onClick={() =>
+                          sessionRef.current?.sendPayload(ChannelId.Control, {
+                            kind: 'special_action',
+                            action: 'ctrl_alt_del',
+                          })
+                        }
+                        className="p-2.5 rounded-md k-btn-secondary text-xs font-medium flex flex-col items-center gap-1.5"
+                      >
+                        <Command className="w-3.5 h-3.5 text-[var(--k-accent)]" />
+                        Ctrl+Alt+Del
+                      </button>
+                      <button
+                        onClick={() =>
+                          sessionRef.current?.sendPayload(ChannelId.Control, {
+                            kind: 'special_action',
+                            action: 'lock_screen',
+                          })
+                        }
+                        className="p-2.5 rounded-md k-btn-secondary text-xs font-medium flex flex-col items-center gap-1.5"
+                      >
+                        <Lock className="w-3.5 h-3.5 text-[var(--k-text-muted)]" />
+                        Lock Screen
+                      </button>
+                      <button
+                        onClick={() =>
+                          sessionRef.current?.sendPayload(ChannelId.Control, {
+                            kind: 'special_action',
+                            action: 'task_manager',
+                          })
+                        }
+                        className="p-2.5 rounded-md k-btn-secondary text-xs font-medium flex flex-col items-center gap-1.5"
+                      >
+                        <Activity className="w-3.5 h-3.5 text-[var(--k-text-muted)]" />
+                        Task Manager
+                      </button>
+                      <button
+                        onClick={handlePushClipboard}
+                        className="p-2.5 rounded-md k-btn-secondary text-xs font-medium flex flex-col items-center gap-1.5"
+                      >
+                        <Clipboard className="w-3.5 h-3.5 text-[var(--k-text-muted)]" />
+                        Send Clipboard
+                      </button>
+                    </div>
                   </div>
 
                   {/* Privacy & Security Toggles */}
-                  <div className="space-y-1.5">
+                  <div className="rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] divide-y divide-[var(--k-border-subtle)] text-xs">
                     {grantedCaps.privacy_curtain && (
                       <>
-                        <div className="flex items-center justify-between p-2.5 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-xs">
-                          <span className="text-slate-200 flex items-center gap-2">
-                            <MonitorOff className="w-3.5 h-3.5 text-slate-400" />
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={curtain}
+                          onClick={togglePrivacyCurtain}
+                          className="w-full flex items-center justify-between px-3 py-2.5 k-hud-row first:rounded-t-lg"
+                        >
+                          <span className="flex items-center gap-2">
+                            <MonitorOff className={`w-3.5 h-3.5 ${curtain ? 'text-amber-400' : 'text-[var(--k-text-muted)]'}`} />
                             Blank Remote Screen
                           </span>
-                          <button
-                            onClick={togglePrivacyCurtain}
-                            className={`px-2.5 py-0.5 rounded-full font-semibold ${
-                              curtain
-                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                                : 'bg-slate-800 text-slate-400'
-                            }`}
-                          >
-                            {curtain ? 'ON' : 'OFF'}
-                          </button>
-                        </div>
+                          <span className="k-switch k-switch-sm" data-checked={curtain ? 'true' : 'false'}>
+                            <span className="k-switch-thumb" />
+                          </span>
+                        </button>
 
-                        <div className="flex items-center justify-between p-2.5 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-xs">
-                          <span className="text-slate-200 flex items-center gap-2">
-                            <MouseOff className="w-3.5 h-3.5 text-slate-400" />
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={blockRemoteInput}
+                          onClick={toggleBlockRemoteInput}
+                          className="w-full flex items-center justify-between px-3 py-2.5 k-hud-row"
+                        >
+                          <span className="flex items-center gap-2">
+                            <MouseOff className={`w-3.5 h-3.5 ${blockRemoteInput ? 'text-amber-400' : 'text-[var(--k-text-muted)]'}`} />
                             Block Remote Input
                           </span>
-                          <button
-                            onClick={toggleBlockRemoteInput}
-                            className={`px-2.5 py-0.5 rounded-full font-semibold ${
-                              blockRemoteInput
-                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                                : 'bg-slate-800 text-slate-400'
-                            }`}
-                          >
-                            {blockRemoteInput ? 'ON' : 'OFF'}
-                          </button>
-                        </div>
+                          <span className="k-switch k-switch-sm" data-checked={blockRemoteInput ? 'true' : 'false'}>
+                            <span className="k-switch-thumb" />
+                          </span>
+                        </button>
                       </>
                     )}
 
-                    <div className="flex items-center justify-between p-2.5 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-xs">
-                      <span className="text-slate-200 flex items-center gap-2">
-                        <Lock className="w-3.5 h-3.5 text-slate-400" />
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={lockOnDisconnect}
+                      onClick={() => setLockOnDisconnect((v) => !v)}
+                      className="w-full flex items-center justify-between px-3 py-2.5 k-hud-row"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Lock className={`w-3.5 h-3.5 ${lockOnDisconnect ? 'text-emerald-400' : 'text-[var(--k-text-muted)]'}`} />
                         Lock on Disconnect
                       </span>
-                      <button
-                        onClick={() => setLockOnDisconnect((v) => !v)}
-                        className={`px-2.5 py-0.5 rounded-full font-semibold ${
-                          lockOnDisconnect
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                            : 'bg-slate-800 text-slate-400'
-                        }`}
-                      >
-                        {lockOnDisconnect ? 'ON' : 'OFF'}
-                      </button>
-                    </div>
+                      <span className="k-switch k-switch-sm" data-checked={lockOnDisconnect ? 'true' : 'false'}>
+                        <span className="k-switch-thumb" />
+                      </span>
+                    </button>
 
-                    <div className="flex items-center justify-between p-2.5 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-xs">
-                      <span className="text-slate-200 flex items-center gap-2">
-                        <Clipboard className="w-3.5 h-3.5 text-slate-400" />
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={clipboardSync}
+                      onClick={() => setClipboardSync((v) => !v)}
+                      className="w-full flex items-center justify-between px-3 py-2.5 k-hud-row last:rounded-b-lg"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Clipboard className={`w-3.5 h-3.5 ${clipboardSync ? 'text-emerald-400' : 'text-[var(--k-text-muted)]'}`} />
                         Two-Way Clipboard
                       </span>
-                      <button
-                        onClick={() => setClipboardSync((v) => !v)}
-                        className={`px-2.5 py-0.5 rounded-full font-semibold ${
-                          clipboardSync
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                            : 'bg-slate-800 text-slate-400'
-                        }`}
-                      >
-                        {clipboardSync ? 'ON' : 'OFF'}
-                      </button>
-                    </div>
+                      <span className="k-switch k-switch-sm" data-checked={clipboardSync ? 'true' : 'false'}>
+                        <span className="k-switch-thumb" />
+                      </span>
+                    </button>
                   </div>
 
-                  <div className="grid grid-cols-2 p-1 rounded-xl bg-[#0B0E14] border border-[#1F2937] text-xs">
+                  <div className="grid grid-cols-2 p-0.5 rounded-md bg-[var(--k-bg)] border border-[var(--k-border)] text-xs">
                     <button
                       onClick={() => setViewOnly(true)}
-                      className={`py-1.5 rounded-lg font-medium ${
-                        viewOnly ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400'
+                      className={`py-1.5 rounded font-medium transition ${
+                        viewOnly
+                          ? 'bg-[var(--k-surface-2)] text-white'
+                          : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
                       }`}
                     >
                       View-Only
                     </button>
                     <button
                       onClick={() => setViewOnly(false)}
-                      className={`py-1.5 rounded-lg font-medium ${
-                        !viewOnly ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400'
+                      className={`py-1.5 rounded font-medium transition ${
+                        !viewOnly
+                          ? 'bg-[var(--k-surface-2)] text-white'
+                          : 'text-[var(--k-text-muted)] hover:text-[var(--k-text)]'
                       }`}
                     >
                       Full Control
@@ -5298,8 +5379,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   </div>
 
                   {/* Paste-Bypass: Type Secret Directly as Keystrokes (Never touches remote clipboard!) */}
-                  <div className="pt-2 border-t border-zinc-800 space-y-2">
-                    <div className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold flex items-center gap-1.5">
+                  <div className="pt-3 border-t border-[var(--k-border)] space-y-2">
+                    <div className="text-[10px] uppercase tracking-[0.08em] text-[var(--k-text-subtle)] font-medium flex items-center gap-1.5">
                       <Keyboard className="w-3.5 h-3.5" />
                       Type Secret (Bypass Paste-Block)
                     </div>
@@ -5321,12 +5402,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                         type="password"
                         value={typeSecretText}
                         onChange={(e) => setTypeSecretText(e.target.value)}
-                        placeholder="Password / command to type..."
-                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white focus:outline-none"
+                        placeholder="Password or command…"
+                        className="flex-1 px-2.5 py-1.5 rounded-md k-input text-xs"
                       />
                       <button
                         type="submit"
-                        className="px-2.5 py-1.5 rounded-lg bg-zinc-100 text-zinc-950 text-xs font-medium shrink-0"
+                        className="px-3 py-1.5 rounded-md k-btn-primary text-xs font-medium shrink-0"
                       >
                         Type
                       </button>
@@ -5334,35 +5415,35 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   </div>
 
                   {/* IT Quick Maintenance Actions */}
-                  <div className="pt-2 border-t border-zinc-800 space-y-2">
-                    <div className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold">
+                  <div className="pt-3 border-t border-[var(--k-border)] space-y-2">
+                    <div className="text-[10px] uppercase tracking-[0.08em] text-[var(--k-text-subtle)] font-medium">
                       IT Support Actions
                     </div>
                     {actionFeedback && (
-                      <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-400">
+                      <div className="p-2 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-400">
                         {actionFeedback}
                       </div>
                     )}
                     <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                       <button
                         onClick={() => handleRunMaintenance('flush_dns')}
-                        className="py-2 px-2 rounded-lg bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-zinc-200 inline-flex items-center justify-center gap-1.5"
+                        className="py-2 px-2 rounded-md k-btn-secondary inline-flex items-center justify-center gap-1.5"
                       >
-                        <Globe className="w-3 h-3 text-zinc-400" />
+                        <Globe className="w-3 h-3 text-[var(--k-text-muted)]" />
                         Flush DNS
                       </button>
                       <button
                         onClick={() => handleRunMaintenance('open_device_manager')}
-                        className="py-2 px-2 rounded-lg bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-zinc-200 inline-flex items-center justify-center gap-1.5"
+                        className="py-2 px-2 rounded-md k-btn-secondary inline-flex items-center justify-center gap-1.5"
                       >
-                        <Cpu className="w-3 h-3 text-zinc-400" />
+                        <Cpu className="w-3 h-3 text-[var(--k-text-muted)]" />
                         Device Mgr
                       </button>
                       <button
                         onClick={() => handleRunMaintenance('open_system_info')}
-                        className="py-2 px-2 rounded-lg bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-zinc-200 inline-flex items-center justify-center gap-1.5"
+                        className="py-2 px-2 rounded-md k-btn-secondary inline-flex items-center justify-center gap-1.5"
                       >
-                        <Info className="w-3 h-3 text-zinc-400" />
+                        <Info className="w-3 h-3 text-[var(--k-text-muted)]" />
                         System Info
                       </button>
                       <button
@@ -5372,7 +5453,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                             `Reboot ${device.name} in 5 seconds?`
                           )
                         }
-                        className="py-2 px-2 rounded-lg bg-red-500/10 hover:bg-red-500/20 border border-red-500/25 text-red-400 inline-flex items-center justify-center gap-1.5"
+                        className="py-2 px-2 rounded-md bg-red-500/10 hover:bg-red-500/20 border border-red-500/25 text-red-400 inline-flex items-center justify-center gap-1.5 transition"
                       >
                         <RotateCcw className="w-3 h-3" />
                         Reboot PC
@@ -5445,31 +5526,35 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           <div
             role="dialog"
             aria-modal="true"
-            className="w-full max-w-sm bg-zinc-950 border border-zinc-800 rounded-xl p-5 space-y-3 text-xs text-zinc-200"
+            className="w-full max-w-sm k-modal rounded-lg p-5 space-y-3 text-xs text-[var(--k-text)]"
           >
-            <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
-              <span className="font-semibold text-sm">Pro Session Controls & Shortcuts</span>
-              <button onClick={() => setShowShortcuts(false)} aria-label="Close shortcuts">
-                <X className="w-4 h-4 text-zinc-400" />
+            <div className="flex items-center justify-between pb-2.5 border-b border-[var(--k-border)]">
+              <span className="font-semibold text-sm">Session Shortcuts</span>
+              <button
+                onClick={() => setShowShortcuts(false)}
+                aria-label="Close shortcuts"
+                className="p-1 rounded-md k-btn-ghost"
+              >
+                <X className="w-4 h-4" />
               </button>
             </div>
             <div className="space-y-2">
               {[
                 ['Ctrl + Shift + H', 'Hide / show top toolbar'],
                 ['F11', 'Toggle fullscreen'],
-                ['Ctrl + Alt + M', 'Minimize Console (stays fullscreen when restored)'],
+                ['Ctrl + Alt + M', 'Minimize Console (stays fullscreen)'],
                 ['Ctrl + Alt + 1..4', 'Switch remote monitor'],
                 ['Ctrl + Shift + L', 'Switch server (Desktop Console)'],
                 ['Spread Monitors', 'Open each remote display on its own monitor'],
-                ['Mic Icon', 'Dictate speech directly onto remote PC'],
-                ['Blank / Input Icons', 'Black out screen & lock local mouse/keyboard'],
+                ['Voice Dictation', 'Dictate speech directly onto remote PC'],
+                ['Privacy Controls', 'Blank screen & lock local input'],
                 ['Two-Way Clipboard', 'Copy & paste seamlessly in both directions'],
               ].map(([k, d]) => (
                 <div key={k} className="flex items-center justify-between gap-3">
-                  <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-100 shrink-0">
+                  <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--k-bg)] border border-[var(--k-border-strong)] text-[var(--k-text)] shrink-0">
                     {k}
-                  </span>
-                  <span className="text-zinc-400 text-right">{d}</span>
+                  </kbd>
+                  <span className="text-[var(--k-text-muted)] text-right">{d}</span>
                 </div>
               ))}
             </div>

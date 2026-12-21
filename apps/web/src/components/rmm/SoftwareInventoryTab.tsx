@@ -116,18 +116,18 @@ export const SoftwareInventoryTab: React.FC<SoftwareInventoryTabProps> = ({
           className="flex items-center gap-2 flex-1 min-w-[240px]"
         >
           <div className="relative flex-1 max-w-md">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-3.5 h-3.5 text-[var(--k-text-subtle)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search installed software across all PCs (e.g. Chrome, 7-Zip, Git)..."
-              className="w-full pl-8 pr-3 py-1.5 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+              placeholder="Search installed software across all PCs (e.g. Chrome, 7-Zip, Git)…"
+              className="w-full pl-8 pr-3 py-1.5 rounded-md text-xs k-input"
             />
           </div>
           <button
             type="submit"
             disabled={loading}
-            className="px-3 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+            className="px-3 py-1.5 rounded-md text-xs font-medium k-btn-secondary"
           >
             Search
           </button>
@@ -136,30 +136,30 @@ export const SoftwareInventoryTab: React.FC<SoftwareInventoryTabProps> = ({
         <div className="flex items-center gap-1.5">
           <button
             onClick={() => handleExport('csv')}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium k-btn-secondary"
           >
             <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
             Export CSV
           </button>
           <button
             onClick={() => handleExport('json')}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium k-btn-secondary"
           >
-            <Download className="w-3.5 h-3.5 text-orange-400" />
+            <Download className="w-3.5 h-3.5 text-[var(--k-accent)]" />
             Export JSON
           </button>
         </div>
       </div>
 
       {canOperate && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-slate-300">Remote Package Install:</span>
+        <div className="rounded-lg k-panel p-3 flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-[var(--k-text-muted)]">Remote Package Install:</span>
           <select
             value={selectedDeviceId}
             onChange={(e) => setSelectedDeviceId(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+            className="px-2.5 py-1.5 rounded-md text-xs k-input"
           >
-            <option value="">Select online host...</option>
+            <option value="">Select online host…</option>
             {permanentDevices
               .filter((d) => d.online)
               .map((d) => (
@@ -172,12 +172,12 @@ export const SoftwareInventoryTab: React.FC<SoftwareInventoryTabProps> = ({
             value={installPkg}
             onChange={(e) => setInstallPkg(e.target.value)}
             placeholder="Package ID (winget: 7zip.7zip · brew: ripgrep · apt: htop)"
-            className="flex-1 min-w-[220px] px-3 py-1.5 rounded-lg text-xs font-mono bg-slate-950 border border-slate-800 text-slate-100"
+            className="flex-1 min-w-[220px] px-3 py-1.5 rounded-md text-xs font-mono k-input"
           />
           <button
             disabled={!selectedDeviceId || !installPkg.trim() || actionBusy !== null}
             onClick={() => handleSoftwareAction(selectedDeviceId, 'install', installPkg)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium k-btn-primary disabled:opacity-40"
           >
             <Plus className="w-3.5 h-3.5" />
             Install
@@ -193,13 +193,13 @@ export const SoftwareInventoryTab: React.FC<SoftwareInventoryTabProps> = ({
           return (
             <div
               key={dev.device_id}
-              className="rounded-xl border border-slate-800 bg-slate-900/50 overflow-hidden"
+              className="rounded-lg k-panel overflow-hidden"
             >
-              <div className="px-4 py-2.5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+              <div className="px-4 py-2.5 border-b border-[var(--k-border)] bg-[var(--k-rail)]/40 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Boxes className="w-4 h-4 text-orange-400" />
-                  <span className="text-sm font-medium text-slate-100">{dev.name}</span>
-                  <span className="text-[11px] text-slate-400">
+                  <Boxes className="w-4 h-4 text-[var(--k-accent)]" />
+                  <span className="text-[13px] font-semibold text-[var(--k-text)]">{dev.name}</span>
+                  <span className="text-[11px] text-[var(--k-text-muted)] font-mono tabular-nums">
                     {entry
                       ? `${query.trim() ? `${items.length} matching / ` : ''}${entry.item_count} apps · ${entry.package_manager}`
                       : 'Not scanned yet'}
@@ -208,7 +208,7 @@ export const SoftwareInventoryTab: React.FC<SoftwareInventoryTabProps> = ({
                 <button
                   disabled={!dev.online || isScanning}
                   onClick={() => handleScanDevice(dev.device_id)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium k-btn-secondary disabled:opacity-40"
                 >
                   {isScanning ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -219,21 +219,21 @@ export const SoftwareInventoryTab: React.FC<SoftwareInventoryTabProps> = ({
                 </button>
               </div>
               {items.length > 0 && (
-                <div className="max-h-60 overflow-y-auto divide-y divide-slate-800/60">
+                <div className="max-h-60 overflow-y-auto divide-y divide-[var(--k-border-subtle)]">
                   {items.slice(0, 100).map((app, idx) => (
                     <div
                       key={`${app.name}-${app.version}-${idx}`}
-                      className="px-4 py-2 flex items-center justify-between gap-3 text-xs"
+                      className="px-4 py-2 flex items-center justify-between gap-3 text-xs hover:bg-[var(--k-surface-2)]/40 transition-colors"
                     >
                       <div className="min-w-0">
-                        <div className="text-slate-100 font-medium truncate">{app.name}</div>
-                        <div className="text-[11px] text-slate-500 truncate">
+                        <div className="text-[var(--k-text)] font-medium truncate">{app.name}</div>
+                        <div className="text-[11px] text-[var(--k-text-subtle)] truncate">
                           {app.publisher || app.source}
                           {app.package_id ? ` · ${app.package_id}` : ''}
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
-                        <span className="font-mono text-[11px] text-slate-400">
+                        <span className="font-mono text-[11px] text-[var(--k-text-muted)] tabular-nums">
                           {app.version || '—'}
                         </span>
                         {canOperate && dev.online && app.package_id && (
@@ -242,7 +242,7 @@ export const SoftwareInventoryTab: React.FC<SoftwareInventoryTabProps> = ({
                             onClick={() =>
                               handleSoftwareAction(dev.device_id, 'uninstall', app.package_id)
                             }
-                            className="p-1 rounded text-slate-500 hover:text-red-400 hover:bg-slate-800"
+                            className="p-1 rounded text-[var(--k-text-subtle)] hover:text-red-400 hover:bg-red-500/10 transition"
                             title={`Uninstall ${app.package_id}`}
                           >
                             <Trash2 className="w-3.5 h-3.5" />

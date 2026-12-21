@@ -91,6 +91,20 @@ html.light {
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
+select.k-input option {
+  background-color: var(--k-surface);
+  color: var(--k-text);
+}
+
+.k-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.k-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 .k-input::placeholder {
   color: var(--k-text-subtle);
 }
@@ -140,6 +154,72 @@ html.light {
   color: var(--k-text);
 }
 
+/* Scoped obsidian dark surface for Remote Session canvas & overlays (always dark regardless of Dashboard theme) */
+.k-session-dark {
+  --k-bg: #0c0e13;
+  --k-rail: #101319;
+  --k-surface: #141820;
+  --k-surface-2: #1b202b;
+  --k-surface-3: #242b38;
+  --k-border: rgba(255, 255, 255, 0.085);
+  --k-border-strong: rgba(255, 255, 255, 0.145);
+  --k-border-subtle: rgba(255, 255, 255, 0.05);
+  --k-text: #eef1f6;
+  --k-text-muted: #939cad;
+  --k-text-subtle: #646e80;
+  --k-accent: #e85d2a;
+  --k-accent-bg: #e85d2a;
+  --k-accent-fg: #ffffff;
+  --k-accent-hover: #f26d3c;
+  --k-accent-soft: rgba(232, 93, 42, 0.14);
+  --k-accent-border: rgba(232, 93, 42, 0.36);
+  --k-shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --k-shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  color-scheme: dark;
+  color: var(--k-text);
+}
+
+/* Precision floating HUD toolbar & popover primitives */
+.k-hud-bar {
+  background-color: rgba(18, 21, 28, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.62), 0 1px 3px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.k-hud-popover {
+  background-color: #141820;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.72), 0 2px 8px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.055);
+}
+
+.k-hud-btn {
+  color: #9ba4b4;
+  background-color: transparent;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.k-hud-btn:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.08);
+  color: #eef1f6;
+}
+
+.k-hud-btn-active {
+  background-color: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.k-hud-row {
+  color: #d6dce6;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.k-hud-row:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.065);
+  color: #ffffff;
+}
+
 /* Tactile sliding toggle switch */
 .k-switch {
   position: relative;
@@ -159,6 +239,11 @@ html.light {
   border-color: var(--k-accent);
 }
 
+.k-switch-sm {
+  width: 28px;
+  height: 16px;
+}
+
 .k-switch-thumb {
   width: 13px;
   height: 13px;
@@ -169,8 +254,18 @@ html.light {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
 }
 
+.k-switch-sm .k-switch-thumb {
+  width: 11px;
+  height: 11px;
+  transform: translateX(1.5px);
+}
+
 .k-switch[data-checked="true"] .k-switch-thumb {
   transform: translateX(17px);
+}
+
+.k-switch-sm[data-checked="true"] .k-switch-thumb {
+  transform: translateX(13.5px);
 }
 
 /* Crisp custom scrollbars */

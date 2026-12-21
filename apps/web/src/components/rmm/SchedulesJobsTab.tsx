@@ -170,17 +170,17 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs text-slate-400">
-          <CalendarClock className="w-4 h-4 text-orange-400" />
+        <div className="flex items-center gap-2 text-xs text-[var(--k-text-muted)]">
+          <CalendarClock className="w-4 h-4 text-[var(--k-accent)]" />
           <span>
             {schedules.filter((s) => s.enabled).length} active schedule(s) ·{' '}
-            <span className="text-amber-300 font-medium">{queuedCount} queued for offline hosts</span>
+            <span className="text-amber-400 font-medium">{queuedCount} queued for offline hosts</span>
           </span>
         </div>
         <button
           onClick={load}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium k-btn-secondary"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh
@@ -192,9 +192,9 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
           {/* Scheduled Cron Maintenance / Power / WoL */}
           <form
             onSubmit={handleCreateSchedule}
-            className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3"
+            className="rounded-lg k-panel p-4 space-y-3"
           >
-            <div className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
+            <div className="text-[11px] font-medium text-[var(--k-text-subtle)] uppercase tracking-[0.08em]">
               New Maintenance / Power / WoL Schedule (UTC Cron)
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -202,13 +202,13 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
                 value={schedName}
                 onChange={(e) => setSchedName(e.target.value)}
                 placeholder="e.g. Sunday Patch Window"
-                className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="px-3 py-1.5 rounded-md text-xs k-input"
                 required
               />
               <select
                 value={schedAction}
                 onChange={(e) => setSchedAction(e.target.value as ScheduledJobRecord['action'])}
-                className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="px-3 py-1.5 rounded-md text-xs k-input"
               >
                 <option value="patch_scan">Scan Pending Patches</option>
                 <option value="patch_install">Install All Patches</option>
@@ -225,7 +225,7 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
                 value={cronExpr}
                 onChange={(e) => setCronExpr(e.target.value)}
                 placeholder="min hr dom mon dow (e.g. 0 3 * * 0)"
-                className="px-3 py-2 rounded-lg text-xs font-mono bg-slate-950 border border-slate-800 text-slate-100"
+                className="px-3 py-1.5 rounded-md text-xs font-mono k-input"
                 required
               />
               <select
@@ -233,9 +233,9 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
                   if (e.target.value) setCronExpr(e.target.value);
                 }}
                 value=""
-                className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-300"
+                className="px-3 py-1.5 rounded-md text-xs k-input"
               >
-                <option value="">Pick a preset...</option>
+                <option value="">Pick a preset…</option>
                 {CRON_PRESETS.map((p) => (
                   <option key={p.value} value={p.value}>
                     {p.label} ({p.value})
@@ -250,7 +250,7 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
                   setTargetType(e.target.value as 'all' | 'group' | 'device');
                   setTargetValue('');
                 }}
-                className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="px-3 py-1.5 rounded-md text-xs k-input"
               >
                 <option value="all">Target: All Permanent Hosts</option>
                 <option value="group">Target: Device Group</option>
@@ -260,10 +260,10 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
                 <select
                   value={targetValue}
                   onChange={(e) => setTargetValue(e.target.value)}
-                  className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                  className="px-3 py-1.5 rounded-md text-xs k-input"
                   required
                 >
-                  <option value="">Choose group...</option>
+                  <option value="">Choose group…</option>
                   {groups.map((g) => (
                     <option key={g} value={g}>
                       {g}
@@ -274,10 +274,10 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
                 <select
                   value={targetValue}
                   onChange={(e) => setTargetValue(e.target.value)}
-                  className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                  className="px-3 py-1.5 rounded-md text-xs k-input"
                   required
                 >
-                  <option value="">Choose device...</option>
+                  <option value="">Choose device…</option>
                   {permanentDevices.map((d) => (
                     <option key={d.device_id} value={d.device_id}>
                       {d.name}
@@ -288,10 +288,10 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
                 <select
                   value={scriptId}
                   onChange={(e) => setScriptId(e.target.value)}
-                  className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                  className="px-3 py-1.5 rounded-md text-xs k-input"
                   required
                 >
-                  <option value="">Choose saved script...</option>
+                  <option value="">Choose saved script…</option>
                   {scripts.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name}
@@ -306,10 +306,10 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
               <select
                 value={scriptId}
                 onChange={(e) => setScriptId(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="w-full px-3 py-1.5 rounded-md text-xs k-input"
                 required
               >
-                <option value="">Choose saved script...</option>
+                <option value="">Choose saved script…</option>
                 {scripts.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
@@ -318,21 +318,23 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
               </select>
             )}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300">
-                <label className="inline-flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--k-text-muted)]">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={queueIfOffline}
                     onChange={(e) => setQueueIfOffline(e.target.checked)}
+                    className="accent-[var(--k-accent)]"
                   />
                   Queue if offline
                 </label>
                 {schedAction === 'patch_install' && (
-                  <label className="inline-flex items-center gap-1.5">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={rebootIfReq}
                       onChange={(e) => setRebootIfReq(e.target.checked)}
+                      className="accent-[var(--k-accent)]"
                     />
                     Auto-reboot if required
                   </label>
@@ -340,7 +342,7 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
               </div>
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-orange-600 hover:bg-orange-500 text-white"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium k-btn-primary"
               >
                 <Plus className="w-3.5 h-3.5" />
                 Save Schedule
@@ -351,22 +353,22 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
           {/* Offline Job Queue Composer */}
           <form
             onSubmit={handleQueueManual}
-            className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3"
+            className="rounded-lg k-panel p-4 space-y-3"
           >
-            <div className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
+            <div className="text-[11px] font-medium text-[var(--k-text-subtle)] uppercase tracking-[0.08em]">
               Queue Job (&ldquo;Run When Back Online&rdquo;)
             </div>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-[var(--k-text-muted)]">
               Select any offline laptop or online PC. Offline devices run queued tasks automatically the moment they reconnect.
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <select
                 value={queueDeviceId}
                 onChange={(e) => setQueueDeviceId(e.target.value)}
-                className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="px-3 py-1.5 rounded-md text-xs k-input"
                 required
               >
-                <option value="">Select device...</option>
+                <option value="">Select device…</option>
                 {permanentDevices.map((d) => (
                   <option key={d.device_id} value={d.device_id}>
                     {d.name} ({d.online ? 'Online' : 'Offline — will queue'})
@@ -376,7 +378,7 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
               <select
                 value={queueAction}
                 onChange={(e) => setQueueAction(e.target.value)}
-                className="px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="px-3 py-1.5 rounded-md text-xs k-input"
               >
                 <option value="patch_scan">Patch Scan</option>
                 <option value="patch_install">Install All Patches</option>
@@ -391,10 +393,10 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
               <select
                 value={queueScriptId}
                 onChange={(e) => setQueueScriptId(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100"
+                className="w-full px-3 py-1.5 rounded-md text-xs k-input"
                 required
               >
-                <option value="">Select saved script...</option>
+                <option value="">Select saved script…</option>
                 {scripts.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
@@ -405,7 +407,7 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
             <div className="flex justify-end">
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium k-btn-secondary"
               >
                 <Clock className="w-3.5 h-3.5 text-amber-400" />
                 Queue / Dispatch Job
@@ -416,31 +418,31 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
       )}
 
       {/* Active Schedules Table */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/50 divide-y divide-slate-800/80">
-        <div className="px-4 py-2.5 text-xs font-semibold text-slate-300 uppercase tracking-wider">
+      <div className="rounded-lg k-panel divide-y divide-[var(--k-border-subtle)] overflow-hidden">
+        <div className="px-4 py-2.5 bg-[var(--k-rail)]/50 text-[11px] font-medium text-[var(--k-text-subtle)] uppercase tracking-[0.08em]">
           Scheduled Jobs ({schedules.length})
         </div>
         {schedules.length === 0 ? (
-          <div className="p-5 text-center text-xs text-slate-500">
+          <div className="p-5 text-center text-xs text-[var(--k-text-muted)]">
             No recurring maintenance or power schedules yet.
           </div>
         ) : (
           schedules.map((s) => (
-            <div key={s.id} className="p-3 flex flex-wrap items-center justify-between gap-2">
+            <div key={s.id} className="p-3.5 flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium text-slate-100">{s.name}</span>
-                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-orange-300">
+                  <span className="text-[13px] font-medium text-[var(--k-text)]">{s.name}</span>
+                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-[var(--k-accent-soft)] text-[var(--k-accent)]">
                     {s.cron_expr}
                   </span>
-                  <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                  <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] text-[var(--k-text-muted)]">
                     {s.action}
                   </span>
-                  <span className="text-[11px] text-slate-400">
+                  <span className="text-[11px] text-[var(--k-text-muted)]">
                     → {s.target_type === 'all' ? 'All Hosts' : `${s.target_type}: ${s.target_value}`}
                   </span>
                 </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
+                <div className="text-[11px] text-[var(--k-text-subtle)] mt-0.5 tabular-nums">
                   Next: {s.next_run_at ? new Date(s.next_run_at).toLocaleString() : '—'}
                   {s.last_run_at ? ` · Last: ${new Date(s.last_run_at).toLocaleString()}` : ''}
                 </div>
@@ -449,14 +451,14 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
                 <div className="flex items-center gap-1.5">
                   <button
                     onClick={() => handleRunNow(s)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium k-btn-secondary"
                   >
                     <Play className="w-3 h-3 text-emerald-400" />
                     Run Now
                   </button>
                   <button
                     onClick={() => handleDeleteSchedule(s.id)}
-                    className="p-1.5 rounded text-slate-400 hover:text-red-400 hover:bg-slate-800"
+                    className="p-1.5 rounded-md text-[var(--k-text-subtle)] hover:text-red-400 hover:bg-red-500/10 transition"
                     title="Delete schedule"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -469,18 +471,18 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
       </div>
 
       {/* Job Run History & Offline Queue */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/50">
-        <div className="px-4 py-2.5 border-b border-slate-800 text-xs font-semibold text-slate-300 uppercase tracking-wider">
+      <div className="rounded-lg k-panel overflow-hidden">
+        <div className="px-4 py-2.5 border-b border-[var(--k-border)] bg-[var(--k-rail)]/50 text-[11px] font-medium text-[var(--k-text-subtle)] uppercase tracking-[0.08em]">
           Job Queue &amp; Run History ({runs.length})
         </div>
-        <div className="divide-y divide-slate-800/70 max-h-96 overflow-y-auto">
+        <div className="divide-y divide-[var(--k-border-subtle)] max-h-96 overflow-y-auto">
           {runs.length === 0 ? (
-            <div className="p-5 text-center text-xs text-slate-500">No job runs recorded yet.</div>
+            <div className="p-5 text-center text-xs text-[var(--k-text-muted)]">No job runs recorded yet.</div>
           ) : (
             runs.map((r) => {
               const expanded = expandedRunId === r.id;
               return (
-                <div key={r.id} className="p-3">
+                <div key={r.id} className="p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <button
                       type="button"
@@ -489,9 +491,9 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
                     >
                       {r.output ? (
                         expanded ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <ChevronDown className="w-3.5 h-3.5 text-[var(--k-text-subtle)] shrink-0" />
                         ) : (
-                          <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <ChevronRight className="w-3.5 h-3.5 text-[var(--k-text-subtle)] shrink-0" />
                         )
                       ) : (
                         <span className="w-3.5" />
@@ -501,24 +503,24 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
                       ) : r.status === 'failed' ? (
                         <XCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
                       ) : r.status === 'running' ? (
-                        <Loader2 className="w-3.5 h-3.5 text-orange-400 animate-spin shrink-0" />
+                        <Loader2 className="w-3.5 h-3.5 text-[var(--k-accent)] animate-spin shrink-0" />
                       ) : (
                         <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                       )}
-                      <span className="text-xs font-medium text-slate-100 truncate">
+                      <span className="text-xs font-medium text-[var(--k-text)] truncate">
                         {r.job_name}
                       </span>
-                      <span className="text-xs text-slate-400">· {r.device_name}</span>
-                      <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                      <span className="text-xs text-[var(--k-text-muted)]">· {r.device_name}</span>
+                      <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-[var(--k-surface-2)] text-[var(--k-text-muted)] font-medium">
                         {r.status}
                       </span>
                     </button>
-                    <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                    <div className="flex items-center gap-2 text-[11px] text-[var(--k-text-subtle)]">
                       <span>{r.summary}</span>
                       {canOperate && r.status === 'queued' && (
                         <button
                           onClick={() => handleCancelQueued(r.id)}
-                          className="px-2 py-0.5 rounded bg-red-500/15 text-red-300 hover:bg-red-500/25"
+                          className="px-2 py-0.5 rounded bg-red-500/12 text-red-400 hover:bg-red-500/20 transition"
                         >
                           Cancel
                         </button>
@@ -526,7 +528,7 @@ export const SchedulesJobsTab: React.FC<SchedulesJobsTabProps> = ({
                     </div>
                   </div>
                   {expanded && r.output && (
-                    <pre className="mt-2 p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 overflow-x-auto max-h-48 whitespace-pre-wrap">
+                    <pre className="mt-2 p-2.5 rounded-md bg-[var(--k-bg)] border border-[var(--k-border)] text-[11px] font-mono text-[var(--k-text-muted)] overflow-x-auto max-h-48 whitespace-pre-wrap">
                       {r.output}
                     </pre>
                   )}

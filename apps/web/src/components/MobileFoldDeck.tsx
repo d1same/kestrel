@@ -320,8 +320,8 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
 
   return (
     <div
-      className={`bg-[#10151F]/98 border-t ${
-        resizing ? 'border-cyan-400/70' : 'border-[#1F2937]'
+      className={`bg-[var(--k-rail)] border-t ${
+        resizing ? 'border-[var(--k-accent)]' : 'border-[var(--k-border)]'
       } flex flex-col z-30 shrink-0 select-none px-2.5 pb-2.5 pt-0 gap-2`}
       style={
         !keyboardOpen
@@ -374,7 +374,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
       >
         <span
           className={`w-12 h-1 rounded-full transition ${
-            resizing ? 'bg-cyan-400 w-16' : 'bg-slate-600/80'
+            resizing ? 'bg-[var(--k-accent)] w-16' : 'bg-white/20'
           }`}
         />
       </div>
@@ -385,24 +385,24 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
           <button
             type="button"
             onClick={onToggleKeyboard}
-            className={`px-2 sm:px-2.5 py-1.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 shrink-0 transition ${
+            className={`px-2 sm:px-2.5 py-1.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 shrink-0 transition ${
               keyboardOpen
-                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                : 'bg-[#090D14] border-[#1F2937] text-slate-100 active:bg-cyan-500/20'
+                ? 'bg-[var(--k-accent-soft)] border-[var(--k-accent-border)] text-[var(--k-accent)]'
+                : 'k-btn-secondary'
             }`}
             title="Show or hide on-screen keyboard"
           >
-            <Keyboard className="w-3.5 h-3.5 text-cyan-400" />
+            <Keyboard className="w-3.5 h-3.5 text-[var(--k-accent)]" />
             <span>Keys</span>
           </button>
 
           <button
             type="button"
             onClick={() => setFnDrawerOpen((v) => !v)}
-            className={`px-2 sm:px-2.5 py-1.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 shrink-0 transition ${
+            className={`px-2 sm:px-2.5 py-1.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 shrink-0 transition ${
               fnDrawerOpen || activeModCount > 0
-                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
-                : 'bg-[#090D14] border-[#1F2937] text-slate-200'
+                ? 'bg-[var(--k-accent-soft)] border-[var(--k-accent-border)] text-[var(--k-accent)]'
+                : 'k-btn-secondary'
             }`}
             title="Toggle Ctrl / Alt / Win / Esc / Arrow keys drawer"
           >
@@ -411,7 +411,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
               Fn<span className="hidden sm:inline">/Ctrl</span>
             </span>
             {activeModCount > 0 && (
-              <span className="px-1 rounded bg-cyan-400 text-[#0B0E14] text-[9px] font-bold">
+              <span className="px-1 rounded bg-[var(--k-accent)] text-white text-[9px] font-bold">
                 {activeModCount}
               </span>
             )}
@@ -425,7 +425,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
           <button
             type="button"
             onClick={() => onChangeInputMode(touchInputMode === 'mouse' ? 'touch' : 'mouse')}
-            className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-[#090D14] border border-[#1F2937] text-cyan-300 text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+            className="px-2 sm:px-2.5 py-1.5 rounded-md k-btn-secondary text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
             title={
               touchInputMode === 'mouse'
                 ? 'Mouse Pointer Mode (tap to switch to Direct Touch)'
@@ -433,33 +433,33 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
             }
           >
             {touchInputMode === 'mouse' ? (
-              <MousePointer2 className="w-3.5 h-3.5" />
+              <MousePointer2 className="w-3.5 h-3.5 text-[var(--k-accent)]" />
             ) : (
-              <Hand className="w-3.5 h-3.5" />
+              <Hand className="w-3.5 h-3.5 text-[var(--k-accent)]" />
             )}
             <span>{touchInputMode === 'mouse' ? 'Mouse' : 'Touch'}</span>
           </button>
 
           {/* Compact Inline Pointer Speed Stepper */}
           <div
-            className="inline-flex items-center rounded-lg bg-[#090D14] border border-[#1F2937] text-[11px] font-mono text-slate-300 shrink-0"
+            className="inline-flex items-center rounded-md bg-[var(--k-bg)] border border-[var(--k-border)] text-[11px] font-mono text-[var(--k-text)] shrink-0"
             title="Adjust Mouse Pointer Speed"
           >
             <button
               type="button"
               onClick={() => onChangePointerSpeed(pointerSpeed - 0.15)}
-              className="px-1.5 sm:px-2 py-1 hover:text-white active:bg-cyan-500/20 rounded-l-lg"
+              className="px-1.5 sm:px-2 py-1 hover:text-white active:bg-[var(--k-accent-soft)] rounded-l-md"
               aria-label="Decrease pointer speed"
             >
               −
             </button>
-            <span className="px-0.5 sm:px-1 text-[10px] text-slate-400 tabular-nums">
+            <span className="px-0.5 sm:px-1 text-[10px] text-[var(--k-text-muted)] tabular-nums">
               {pointerSpeed.toFixed(1)}×
             </span>
             <button
               type="button"
               onClick={() => onChangePointerSpeed(pointerSpeed + 0.15)}
-              className="px-1.5 sm:px-2 py-1 hover:text-white active:bg-cyan-500/20 rounded-r-lg"
+              className="px-1.5 sm:px-2 py-1 hover:text-white active:bg-[var(--k-accent-soft)] rounded-r-md"
               aria-label="Increase pointer speed"
             >
               +
@@ -470,7 +470,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
             <button
               type="button"
               onClick={onResetZoom}
-              className="px-1.5 sm:px-2 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[11px] font-mono inline-flex items-center gap-1 shrink-0"
+              className="px-1.5 sm:px-2 py-1.5 rounded-md bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[11px] font-mono tabular-nums inline-flex items-center gap-1 shrink-0"
               title="Reset zoom to 1x"
             >
               <RotateCcw className="w-3 h-3" />
@@ -481,11 +481,11 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
           <button
             type="button"
             onClick={onPushClipboard}
-            className="p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg bg-[#090D14] border border-[#1F2937] text-cyan-300 text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+            className="p-1.5 sm:px-2.5 sm:py-1.5 rounded-md k-btn-secondary text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
             title="Paste local clipboard to remote PC"
             aria-label="Paste clipboard"
           >
-            <Clipboard className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+            <Clipboard className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-[var(--k-accent)]" />
             <span className="hidden sm:inline">Paste</span>
           </button>
         </div>
@@ -493,7 +493,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 shrink-0"
+          className="p-1.5 rounded-md k-btn-secondary shrink-0"
           title="Hide Trackpad (Full-Screen Mode)"
           aria-label="Hide trackpad deck"
         >
@@ -517,10 +517,10 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
                 key={m.id}
                 type="button"
                 onClick={() => onToggleStickyMod(m.id)}
-                className={`px-2.5 py-1.5 rounded-lg border font-semibold shrink-0 transition ${
+                className={`px-2.5 py-1.5 rounded-md border font-semibold shrink-0 transition ${
                   stickyMods[m.id]
-                    ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200'
-                    : 'bg-[#090D14] border-[#1F2937] text-slate-200'
+                    ? 'bg-[var(--k-accent-soft)] border-[var(--k-accent-border)] text-[var(--k-accent)]'
+                    : 'k-btn-secondary'
                 }`}
               >
                 {m.label}
@@ -536,7 +536,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
                 key={k.label}
                 type="button"
                 onClick={() => onSendQuickKey(k.code, k.key)}
-                className="px-2.5 py-1.5 rounded-lg bg-[#090D14] border border-[#1F2937] text-slate-200 font-medium shrink-0 active:bg-cyan-500/20"
+                className="px-2.5 py-1.5 rounded-md k-btn-secondary font-medium shrink-0 active:bg-[var(--k-accent-soft)]"
               >
                 {k.label}
               </button>
@@ -544,7 +544,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
             <button
               type="button"
               onClick={onSendCtrlAltDel}
-              className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 font-medium shrink-0 active:bg-amber-500/25"
+              className="px-2.5 py-1.5 rounded-md bg-amber-500/12 border border-amber-500/30 text-amber-300 font-medium shrink-0 active:bg-amber-500/25"
             >
               Ctrl+Alt+Del
             </button>
@@ -553,7 +553,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
             <button
               type="button"
               onClick={() => onSendQuickKey('ArrowLeft', 'ArrowLeft')}
-              className="px-2.5 py-1.5 rounded-lg bg-[#090D14] border border-[#1F2937] text-slate-200 shrink-0 active:bg-cyan-500/20"
+              className="px-2.5 py-1.5 rounded-md k-btn-secondary shrink-0 active:bg-[var(--k-accent-soft)]"
               aria-label="Arrow Left"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -561,7 +561,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
             <button
               type="button"
               onClick={() => onSendQuickKey('ArrowUp', 'ArrowUp')}
-              className="px-2.5 py-1.5 rounded-lg bg-[#090D14] border border-[#1F2937] text-slate-200 shrink-0 active:bg-cyan-500/20"
+              className="px-2.5 py-1.5 rounded-md k-btn-secondary shrink-0 active:bg-[var(--k-accent-soft)]"
               aria-label="Arrow Up"
             >
               <ArrowUp className="w-3.5 h-3.5" />
@@ -569,7 +569,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
             <button
               type="button"
               onClick={() => onSendQuickKey('ArrowDown', 'ArrowDown')}
-              className="px-2.5 py-1.5 rounded-lg bg-[#090D14] border border-[#1F2937] text-slate-200 shrink-0 active:bg-cyan-500/20"
+              className="px-2.5 py-1.5 rounded-md k-btn-secondary shrink-0 active:bg-[var(--k-accent-soft)]"
               aria-label="Arrow Down"
             >
               <ArrowDown className="w-3.5 h-3.5" />
@@ -577,7 +577,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
             <button
               type="button"
               onClick={() => onSendQuickKey('ArrowRight', 'ArrowRight')}
-              className="px-2.5 py-1.5 rounded-lg bg-[#090D14] border border-[#1F2937] text-slate-200 shrink-0 active:bg-cyan-500/20"
+              className="px-2.5 py-1.5 rounded-md k-btn-secondary shrink-0 active:bg-[var(--k-accent-soft)]"
               aria-label="Arrow Right"
             >
               <ArrowRight className="w-3.5 h-3.5" />
@@ -592,7 +592,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
                 key={k.label}
                 type="button"
                 onClick={() => onSendQuickKey(k.code, k.key)}
-                className="px-2.5 py-1.5 rounded-lg bg-[#090D14] border border-[#1F2937] text-slate-300 font-medium shrink-0 active:bg-cyan-500/20"
+                className="px-2.5 py-1.5 rounded-md k-btn-secondary font-medium shrink-0 active:bg-[var(--k-accent-soft)]"
               >
                 {k.label}
               </button>
@@ -609,26 +609,26 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
             onTouchMove={handlePadTouchMove}
             onTouchEnd={handlePadTouchEnd}
             onTouchCancel={handlePadTouchEnd}
-            className={`flex-1 rounded-xl bg-[#090D14] border flex flex-col items-center justify-center text-center px-3 touch-none transition ${
+            className={`flex-1 rounded-lg bg-[var(--k-bg)] border flex flex-col items-center justify-center text-center px-3 touch-none transition ${
               draggingTrackpad || dragLocked
-                ? 'border-emerald-500/60 bg-emerald-500/5'
-                : 'border-[#1F2937]'
+                ? 'border-emerald-500/60 bg-emerald-500/8'
+                : 'border-[var(--k-border)]'
             }`}
           >
-            <span className="text-[11px] font-medium text-slate-400">
+            <span className="text-[11px] font-medium text-[var(--k-text-muted)]">
               {draggingTrackpad || dragLocked
                 ? 'Dragging (Left Button Held)'
-                : 'Trackpad — Slide to move • Tap = Left • 2-Finger = Right / Scroll'}
+                : 'Trackpad — Slide to move · Tap = Left · 2-Finger = Right / Scroll'}
             </span>
-            <span className="text-[10px] text-slate-500/80 mt-0.5">
-              Double-tap &amp; hold to drag • Drag top bar to resize
+            <span className="text-[10px] text-[var(--k-text-subtle)] mt-0.5">
+              Double-tap &amp; hold to drag · Drag top bar to resize
             </span>
           </div>
 
           {/* Wide 52px Thumb-Friendly Scroll Rail (▲ cap + grooved jog wheel + ▼ cap) */}
           <div
-            className={`w-[52px] rounded-xl bg-[#090D14] border flex flex-col items-center justify-between touch-none shrink-0 transition ${
-              scrollRailActive ? 'border-cyan-500/60 bg-cyan-500/5' : 'border-[#1F2937]'
+            className={`w-[52px] rounded-lg bg-[var(--k-bg)] border flex flex-col items-center justify-between touch-none shrink-0 transition ${
+              scrollRailActive ? 'border-[var(--k-accent-border)] bg-[var(--k-accent-soft)]' : 'border-[var(--k-border)]'
             }`}
             aria-label="Trackpad thumb scroll rail"
           >
@@ -649,7 +649,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
               }}
               onMouseUp={stopScrollHold}
               onMouseLeave={stopScrollHold}
-              className="w-full h-9 flex items-center justify-center text-slate-300 hover:text-cyan-300 active:bg-cyan-500/20 rounded-t-xl shrink-0"
+              className="w-full h-9 flex items-center justify-center text-[var(--k-text-muted)] hover:text-white active:bg-[var(--k-accent-soft)] rounded-t-lg shrink-0"
               title="Scroll Up (hold for continuous)"
               aria-label="Scroll up"
             >
@@ -687,14 +687,14 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
                 scrollAccumRef.current = 0;
                 setScrollRailActive(false);
               }}
-              className="w-full flex-1 flex flex-col items-center justify-center gap-1.5 border-y border-[#1F2937]/80 cursor-ns-resize"
+              className="w-full flex-1 flex flex-col items-center justify-center gap-1.5 border-y border-[var(--k-border)] cursor-ns-resize"
               title="Slide thumb up or down to scroll"
             >
-              <span className="w-5 h-[1.5px] rounded-full bg-slate-500/70" />
-              <span className="w-6 h-[1.5px] rounded-full bg-cyan-400/80" />
-              <span className="w-5 h-[1.5px] rounded-full bg-slate-500/70" />
-              <span className="w-6 h-[1.5px] rounded-full bg-cyan-400/80" />
-              <span className="w-5 h-[1.5px] rounded-full bg-slate-500/70" />
+              <span className="w-5 h-[1.5px] rounded-full bg-white/25" />
+              <span className="w-6 h-[1.5px] rounded-full bg-[var(--k-accent)]/85" />
+              <span className="w-5 h-[1.5px] rounded-full bg-white/25" />
+              <span className="w-6 h-[1.5px] rounded-full bg-[var(--k-accent)]/85" />
+              <span className="w-5 h-[1.5px] rounded-full bg-white/25" />
             </div>
 
             <button
@@ -714,7 +714,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
               }}
               onMouseUp={stopScrollHold}
               onMouseLeave={stopScrollHold}
-              className="w-full h-9 flex items-center justify-center text-slate-300 hover:text-cyan-300 active:bg-cyan-500/20 rounded-b-xl shrink-0"
+              className="w-full h-9 flex items-center justify-center text-[var(--k-text-muted)] hover:text-white active:bg-[var(--k-accent-soft)] rounded-b-lg shrink-0"
               title="Scroll Down (hold for continuous)"
               aria-label="Scroll down"
             >
@@ -729,17 +729,17 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
         <button
           type="button"
           onClick={() => onTrackpadClick('left')}
-          className="col-span-2 rounded-xl bg-[#090D14] border border-[#1F2937] text-slate-100 font-medium active:bg-cyan-500/20"
+          className="col-span-2 rounded-lg k-btn-secondary font-medium active:bg-[var(--k-accent-soft)]"
         >
           Left Click
         </button>
         <button
           type="button"
           onClick={onToggleDragLock}
-          className={`rounded-xl border font-medium transition ${
+          className={`rounded-lg border font-medium transition ${
             dragLocked
-              ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
-              : 'bg-[#090D14] border-[#1F2937] text-slate-300 active:bg-emerald-500/20'
+              ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+              : 'k-btn-secondary active:bg-emerald-500/15'
           }`}
           title="Hold Left Mouse Button to drag windows or highlight text"
         >
@@ -748,7 +748,7 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
         <button
           type="button"
           onClick={() => onTrackpadClick('right')}
-          className="rounded-xl bg-[#090D14] border border-[#1F2937] text-slate-100 font-medium active:bg-amber-500/20"
+          className="rounded-lg k-btn-secondary font-medium active:bg-amber-500/15"
         >
           Right
         </button>

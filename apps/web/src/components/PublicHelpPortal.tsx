@@ -36,7 +36,7 @@ export const PublicHelpPortal: React.FC<PublicHelpPortalProps> = ({ token, brand
           'radial-gradient(700px circle at 50% -10%, var(--k-accent-soft), transparent 60%)',
       }}
     >
-      <div className="w-full max-w-md k-modal rounded-xl p-6">
+      <div className="w-full max-w-md k-modal rounded-lg p-6">
         <div className="flex items-center justify-between mb-5 pb-4 border-b border-[var(--k-border)]">
           <div className="flex items-center gap-2.5">
             <img
@@ -167,7 +167,7 @@ export const PublicHelpPortal: React.FC<PublicHelpPortalProps> = ({ token, brand
                 <span>Nothing is installed — closes cleanly when finished.</span>
               </div>
               <div className="flex items-start gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
                 <span>You can pause permissions or hit Disconnect anytime.</span>
               </div>
             </div>

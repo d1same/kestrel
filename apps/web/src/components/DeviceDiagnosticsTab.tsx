@@ -89,13 +89,13 @@ export const DeviceDiagnosticsTab: React.FC<DeviceDiagnosticsTabProps> = ({
   if (!report) {
     return (
       <div className="py-10 text-center space-y-3">
-        <Cpu className="w-6 h-6 text-zinc-400 mx-auto animate-pulse" />
-        <div className="text-xs text-zinc-400">
-          {loading ? 'Collecting hardware inventory, serial & disks...' : 'Hardware report not loaded yet'}
+        <Cpu className="w-6 h-6 text-[var(--k-text-subtle)] mx-auto animate-pulse" />
+        <div className="text-xs text-[var(--k-text-muted)]">
+          {loading ? 'Collecting hardware inventory, serial & disks…' : 'Hardware report not loaded yet'}
         </div>
         <button
           onClick={onRefresh}
-          className="px-3 py-1.5 rounded-lg bg-zinc-100 text-zinc-950 text-xs font-medium"
+          className="px-3 py-1.5 rounded-md k-btn-primary text-xs font-medium"
         >
           Load Diagnostics
         </button>
@@ -110,39 +110,39 @@ export const DeviceDiagnosticsTab: React.FC<DeviceDiagnosticsTabProps> = ({
   );
 
   return (
-    <div className="space-y-3.5 text-xs">
+    <div className="space-y-3 text-xs">
       <div className="flex items-center justify-between gap-1.5">
         <button
           onClick={handleCopyReport}
-          className="flex-1 py-1.5 px-2.5 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-950 font-medium text-[11px] flex items-center justify-center gap-1.5"
+          className="flex-1 py-1.5 px-2.5 rounded-md k-btn-primary font-medium text-[11px] flex items-center justify-center gap-1.5"
         >
-          {copiedReport ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+          {copiedReport ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
           {copiedReport ? 'Copied Report' : 'Copy Support Report'}
         </button>
         <button
           onClick={onRefresh}
           title="Refresh Hardware & Processes"
-          className="p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300"
+          className="p-1.5 rounded-md k-btn-secondary"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
         </button>
       </div>
 
       {actionFeedback && (
-        <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-400">
+        <div className="p-2 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-400">
           {actionFeedback}
         </div>
       )}
 
       {/* Latency Sparkline */}
       {latencyHistory.length > 1 && (
-        <div className="p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 space-y-1">
-          <div className="flex items-center justify-between text-[10px] text-zinc-400 font-mono">
-            <span className="flex items-center gap-1">
+        <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] space-y-1">
+          <div className="flex items-center justify-between text-[10px] text-[var(--k-text-muted)] font-mono tabular-nums">
+            <span className="flex items-center gap-1 uppercase tracking-wider">
               <Activity className="w-3 h-3 text-emerald-400" />
-              LINK LATENCY
+              Link Latency
             </span>
-            <span className="text-zinc-200">{latencyHistory[latencyHistory.length - 1]} ms</span>
+            <span className="text-[var(--k-text)]">{latencyHistory[latencyHistory.length - 1]} ms</span>
           </div>
           <svg viewBox="0 0 100 26" className="w-full h-6 overflow-visible">
             <polyline
@@ -156,19 +156,19 @@ export const DeviceDiagnosticsTab: React.FC<DeviceDiagnosticsTabProps> = ({
       )}
 
       {/* System Identity & Serial Number */}
-      <div className="p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 space-y-1.5">
-        <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">
-          Hardware & Serial
+      <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] space-y-1.5">
+        <div className="text-[10px] uppercase tracking-[0.08em] text-[var(--k-text-subtle)] font-medium">
+          Hardware &amp; Serial
         </div>
         <div className="space-y-1 text-[11px]">
           <div className="flex justify-between gap-2">
-            <span className="text-zinc-500">Model</span>
-            <span className="text-zinc-100 text-right truncate">
+            <span className="text-[var(--k-text-subtle)]">Model</span>
+            <span className="text-[var(--k-text)] text-right truncate">
               {report.hardware.manufacturer} {report.hardware.model}
             </span>
           </div>
           <div className="flex justify-between items-center gap-2">
-            <span className="text-zinc-500">Serial</span>
+            <span className="text-[var(--k-text-subtle)]">Serial</span>
             <button
               onClick={async () => {
                 if (await copyText(report.hardware.serial_number)) {
@@ -184,56 +184,56 @@ export const DeviceDiagnosticsTab: React.FC<DeviceDiagnosticsTabProps> = ({
             </button>
           </div>
           <div className="flex justify-between gap-2">
-            <span className="text-zinc-500">BIOS</span>
-            <span className="font-mono text-zinc-300 truncate">{report.hardware.bios_version}</span>
+            <span className="text-[var(--k-text-subtle)]">BIOS</span>
+            <span className="font-mono text-[var(--k-text-muted)] truncate">{report.hardware.bios_version}</span>
           </div>
           <div className="flex justify-between gap-2">
-            <span className="text-zinc-500">OS</span>
-            <span className="text-zinc-200 text-right truncate">{report.os_version}</span>
+            <span className="text-[var(--k-text-subtle)]">OS</span>
+            <span className="text-[var(--k-text)] text-right truncate">{report.os_version}</span>
           </div>
           <div className="flex justify-between gap-2">
-            <span className="text-zinc-500">Uptime</span>
-            <span className="font-mono text-zinc-300">{formatUptime(report.uptime_secs)}</span>
+            <span className="text-[var(--k-text-subtle)]">Uptime</span>
+            <span className="font-mono text-[var(--k-text-muted)] tabular-nums">{formatUptime(report.uptime_secs)}</span>
           </div>
         </div>
       </div>
 
       {/* CPU, GPU & RAM */}
-      <div className="p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 space-y-2">
-        <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold flex items-center gap-1.5">
+      <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] space-y-2">
+        <div className="text-[10px] uppercase tracking-[0.08em] text-[var(--k-text-subtle)] font-medium flex items-center gap-1.5">
           <Cpu className="w-3 h-3" />
-          Compute & Memory
+          Compute &amp; Memory
         </div>
-        <div className="text-[11px] text-zinc-200 font-medium leading-snug">{report.cpu_brand}</div>
-        <div className="flex justify-between font-mono text-[10px] text-zinc-400">
+        <div className="text-[11px] text-[var(--k-text)] font-medium leading-snug">{report.cpu_brand}</div>
+        <div className="flex justify-between font-mono text-[10px] text-[var(--k-text-muted)] tabular-nums">
           <span>
-            {report.physical_cores}C / {report.logical_cores}T • {report.cpu_freq_mhz} MHz
+            {report.physical_cores}C / {report.logical_cores}T · {report.cpu_freq_mhz} MHz
           </span>
-          <span className="text-zinc-200">{report.cpu_usage_percent.toFixed(0)}%</span>
+          <span className="text-[var(--k-text)]">{report.cpu_usage_percent.toFixed(0)}%</span>
         </div>
 
         <div className="space-y-1">
-          <div className="flex justify-between font-mono text-[10px] text-zinc-400">
+          <div className="flex justify-between font-mono text-[10px] text-[var(--k-text-muted)] tabular-nums">
             <span>RAM</span>
-            <span className="text-zinc-200">
+            <span className="text-[var(--k-text)]">
               {(report.ram_used_mb / 1024).toFixed(1)} / {(report.ram_total_mb / 1024).toFixed(1)} GB ({ramPct}%)
             </span>
           </div>
-          <div className="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-            <div className="h-full bg-emerald-500" style={{ width: `${ramPct}%` }} />
+          <div className="w-full h-1.5 rounded-full bg-[var(--k-surface-3)] overflow-hidden">
+            <div className="h-full bg-emerald-500 rounded-full" style={{ width: `${ramPct}%` }} />
           </div>
         </div>
 
         {report.hardware.gpus.length > 0 && (
-          <div className="pt-1 border-t border-zinc-800/80 space-y-0.5">
-            <div className="text-[10px] text-zinc-500">GPU & HW Codec</div>
+          <div className="pt-1.5 border-t border-[var(--k-border-subtle)] space-y-0.5">
+            <div className="text-[10px] text-[var(--k-text-subtle)]">GPU &amp; HW Codec</div>
             {report.hardware.gpus.map((g, i) => (
-              <div key={i} className="text-[11px] text-zinc-300 truncate" title={g}>
+              <div key={i} className="text-[11px] text-[var(--k-text-muted)] truncate" title={g}>
                 {g}
               </div>
             ))}
             {report.hardware.hw_encoder && (
-              <span className="inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+              <span className="inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-400 border border-emerald-500/20">
                 {report.hardware.hw_encoder}
               </span>
             )}
@@ -243,8 +243,8 @@ export const DeviceDiagnosticsTab: React.FC<DeviceDiagnosticsTabProps> = ({
 
       {/* Storage Drives */}
       {report.disks.length > 0 && (
-        <div className="p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 space-y-2">
-          <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold flex items-center gap-1.5">
+        <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] space-y-2">
+          <div className="text-[10px] uppercase tracking-[0.08em] text-[var(--k-text-subtle)] font-medium flex items-center gap-1.5">
             <HardDrive className="w-3 h-3" />
             Storage ({report.disks.length})
           </div>
@@ -252,17 +252,17 @@ export const DeviceDiagnosticsTab: React.FC<DeviceDiagnosticsTabProps> = ({
             const pct = d.total_gb > 0 ? Math.min(100, Math.round((d.used_gb / d.total_gb) * 100)) : 0;
             return (
               <div key={idx} className="space-y-1">
-                <div className="flex justify-between font-mono text-[10px]">
-                  <span className="text-zinc-200 truncate">
-                    {d.mount_point} <span className="text-zinc-500">({d.file_system})</span>
+                <div className="flex justify-between font-mono text-[10px] tabular-nums">
+                  <span className="text-[var(--k-text)] truncate">
+                    {d.mount_point} <span className="text-[var(--k-text-subtle)]">({d.file_system})</span>
                   </span>
-                  <span className="text-zinc-400 shrink-0">
+                  <span className="text-[var(--k-text-muted)] shrink-0">
                     {d.used_gb}/{d.total_gb} GB
                   </span>
                 </div>
-                <div className="w-full h-1 rounded-full bg-zinc-800 overflow-hidden">
+                <div className="w-full h-1 rounded-full bg-[var(--k-surface-3)] overflow-hidden">
                   <div
-                    className={`h-full ${pct > 88 ? 'bg-red-500' : 'bg-zinc-300'}`}
+                    className={`h-full rounded-full ${pct > 88 ? 'bg-red-500' : 'bg-[var(--k-text-muted)]'}`}
                     style={{ width: `${pct}%` }}
                   />
                 </div>
@@ -274,8 +274,8 @@ export const DeviceDiagnosticsTab: React.FC<DeviceDiagnosticsTabProps> = ({
 
       {/* Network Interfaces */}
       {report.networks.some((n) => n.ips.length > 0) && (
-        <div className="p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 space-y-1.5">
-          <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold flex items-center gap-1.5">
+        <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] space-y-1.5">
+          <div className="text-[10px] uppercase tracking-[0.08em] text-[var(--k-text-subtle)] font-medium flex items-center gap-1.5">
             <Network className="w-3 h-3" />
             Network Interfaces
           </div>
@@ -284,11 +284,11 @@ export const DeviceDiagnosticsTab: React.FC<DeviceDiagnosticsTabProps> = ({
               .filter((n) => n.ips.length > 0)
               .map((n, idx) => (
                 <div key={idx} className="text-[10px] font-mono">
-                  <div className="flex justify-between text-zinc-300">
+                  <div className="flex justify-between text-[var(--k-text)]">
                     <span className="truncate">{n.name}</span>
-                    <span className="text-zinc-500">{n.mac}</span>
+                    <span className="text-[var(--k-text-subtle)]">{n.mac}</span>
                   </div>
-                  <div className="text-zinc-400 truncate">{n.ips.join(', ')}</div>
+                  <div className="text-[var(--k-text-muted)] truncate">{n.ips.join(', ')}</div>
                 </div>
               ))}
           </div>
@@ -296,33 +296,33 @@ export const DeviceDiagnosticsTab: React.FC<DeviceDiagnosticsTabProps> = ({
       )}
 
       {/* Live Task Manager with End Task */}
-      <div className="p-2.5 rounded-lg bg-zinc-950 border border-zinc-800 space-y-2">
+      <div className="p-2.5 rounded-lg bg-[var(--k-bg)] border border-[var(--k-border)] space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">
+          <span className="text-[10px] uppercase tracking-[0.08em] text-[var(--k-text-subtle)] font-medium">
             Top Processes
           </span>
           <input
             value={procFilter}
             onChange={(e) => setProcFilter(e.target.value)}
-            placeholder="Filter..."
-            className="w-24 px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-[10px] text-zinc-200 focus:outline-none"
+            placeholder="Filter…"
+            className="w-24 px-1.5 py-0.5 rounded k-input text-[10px]"
           />
         </div>
-        <div className="space-y-1 max-h-48 overflow-y-auto font-mono text-[10px]">
+        <div className="space-y-1 max-h-48 overflow-y-auto font-mono text-[10px] tabular-nums">
           {visibleProcs.map((p) => (
             <div
               key={p.pid}
-              className="flex items-center justify-between gap-1.5 px-1.5 py-1 rounded bg-zinc-900/70 hover:bg-zinc-900"
+              className="flex items-center justify-between gap-1.5 px-1.5 py-1 rounded bg-[var(--k-surface)] hover:bg-[var(--k-surface-2)] transition-colors"
             >
-              <span className="truncate text-zinc-200" title={`${p.name} (PID ${p.pid})`}>
+              <span className="truncate text-[var(--k-text)]" title={`${p.name} (PID ${p.pid})`}>
                 {p.name}
               </span>
               <div className="flex items-center gap-1.5 shrink-0">
-                <span className="text-zinc-400">{p.memory_mb} MB</span>
+                <span className="text-[var(--k-text-muted)]">{p.memory_mb} MB</span>
                 <button
                   onClick={() => onKillProcess(p.pid, p.name)}
                   title={`End ${p.name} (PID ${p.pid})`}
-                  className="text-zinc-500 hover:text-red-400"
+                  className="text-[var(--k-text-subtle)] hover:text-red-400 transition-colors"
                 >
                   <XCircle className="w-3 h-3" />
                 </button>
