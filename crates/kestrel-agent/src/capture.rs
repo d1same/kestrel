@@ -184,6 +184,10 @@ pub fn prepare_display_for_remote_session() {
         let _ = crate::win_service::reclaim_rdp_session_to_console();
         crate::win_service::wake_windows_display();
         let _ = crate::win_service::sync_thread_to_input_desktop();
+        if crate::headless_display::ensure_usable_display_resolution(false) {
+            invalidate_bounds_cache();
+            release_gdi_scratch();
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -194,6 +198,9 @@ pub fn prepare_display_for_remote_session() {
         ensure_linux_display_env();
         spawn_reaped("xset", &["dpms", "force", "on"]);
         spawn_reaped("xset", &["s", "reset"]);
+        if crate::headless_display::ensure_usable_display_resolution(false) {
+            invalidate_bounds_cache();
+        }
     }
 }
 
@@ -720,7 +727,18 @@ fn capture_monitor_internal(
             *cap_guard = None;
             invalidate_bounds_cache();
         }
-        let (x, y, orig_w, orig_h) = cached_monitor_bounds(monitor_idx);
+        let (mut x, mut y, mut orig_w, mut orig_h) = cached_monitor_bounds(monitor_idx);
+        // If a physical monitor was unplugged mid-session and Windows dropped to 640x480 / 800x600
+        // headless fallback, automatically recover to 1920x1080 (throttled to once per 15s).
+        if orig_w <= 800 && orig_h <= 600 && crate::headless_display::ensure_usable_display_resolution(false) {
+            *cap_guard = None;
+            invalidate_bounds_cache();
+            let refreshed = cached_monitor_bounds(monitor_idx);
+            x = refreshed.0;
+            y = refreshed.1;
+            orig_w = refreshed.2;
+            orig_h = refreshed.3;
+        }
         let mut target_w = ((orig_w as f32) * scale.clamp(0.2, 1.0)).round() as u32;
         let mut target_h = ((orig_h as f32) * scale.clamp(0.2, 1.0)).round() as u32;
         if let Some(mw) = max_width {

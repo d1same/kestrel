@@ -2083,6 +2083,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               setDiagReport(parsed as FullDiagnosticsReport);
               setDiagLoading(false);
             } else if (payload.action === 'action_result') {
+              if (Array.isArray(parsed.monitors) && parsed.monitors.length > 0) {
+                setMonitors(parsed.monitors as MonitorInfo[]);
+              }
               flashFeedback(parsed.message || (parsed.ok ? 'Done' : 'Failed'));
             }
           } catch {
@@ -4212,6 +4215,49 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                     {matchLocalRes ? 'ON' : 'OFF'}
                   </span>
                 </button>
+              )}
+              {grantedCaps.input_control && !viewOnly && monitorIdx !== 999 && (
+                <div className="space-y-1 pt-1">
+                  <span className="text-[11px] text-slate-400 block">Remote Resolution</span>
+                  <div className="grid grid-cols-2 gap-1 text-[10px] font-mono">
+                    {[
+                      { label: 'Fix 1080p', w: 0, h: 0 },
+                      { label: '1920×1080', w: 1920, h: 1080 },
+                      { label: '2560×1440', w: 2560, h: 1440 },
+                      { label: '1600×900', w: 1600, h: 900 },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          sessionRef.current?.sendPayload(ChannelId.Plugin, {
+                            kind: 'plugin_message',
+                            plugin_id: 'system-inspector',
+                            action: 'set_resolution',
+                            payload_json: JSON.stringify({
+                              monitor_id: monitorIdx,
+                              width: preset.w,
+                              height: preset.h,
+                            }),
+                          });
+                          flashFeedback(
+                            preset.w === 0
+                              ? 'Fixing headless display to 1080p…'
+                              : `Setting remote display to ${preset.label}…`
+                          );
+                        }}
+                        className="py-1 px-1.5 rounded-md bg-[#0B0E14] hover:bg-zinc-900 border border-[#1F2937] text-slate-300 hover:text-white transition"
+                        title={
+                          preset.w === 0
+                            ? 'Activate virtual monitor / upgrade headless 640×480 fallback to 1920×1080'
+                            : `Switch remote display to ${preset.label}`
+                        }
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
 

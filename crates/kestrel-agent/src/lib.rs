@@ -3,6 +3,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod diagnostics;
 pub mod files;
+pub mod headless_display;
 pub mod input;
 pub mod macos_permissions;
 pub mod privacy;
@@ -2429,6 +2430,46 @@ fn handle_e2ee_payload(
                     payload_json: serde_json::json!({ "ok": ok, "message": message }).to_string(),
                 };
                 send_encrypted_payload(session_id, ChannelId::Plugin, &resp, &sess.cipher, out_tx);
+            }
+            "set_resolution" if caps.view_screen && caps.input_control => {
+                let parsed = serde_json::from_str::<serde_json::Value>(&payload_json).ok();
+                let monitor_id = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("monitor_id").and_then(|m| m.as_u64()))
+                    .unwrap_or(0) as u32;
+                let width = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("width").and_then(|w| w.as_u64()))
+                    .unwrap_or(0) as u32;
+                let height = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("height").and_then(|h| h.as_u64()))
+                    .unwrap_or(0) as u32;
+                let sid = session_id.to_string();
+                let cipher = Arc::clone(&sess.cipher);
+                let stream_cfg = Arc::clone(&sess.stream_cfg);
+                let input_wake = Arc::clone(&sess.input_wake);
+                let tx = out_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let (ok, message) =
+                        headless_display::set_display_resolution(monitor_id, width, height);
+                    if ok {
+                        stream_cfg.lock().unwrap().force_keyframe = true;
+                        wake_capture(&input_wake);
+                    }
+                    let monitors = capture::list_monitors();
+                    let resp = E2eePayload::PluginMessage {
+                        plugin_id: "system-inspector".into(),
+                        action: "action_result".into(),
+                        payload_json: serde_json::json!({
+                            "ok": ok,
+                            "message": message,
+                            "monitors": monitors,
+                        })
+                        .to_string(),
+                    };
+                    send_encrypted_payload(&sid, ChannelId::Plugin, &resp, &cipher, &tx);
+                });
             }
             "maintenance" if caps.shell => {
                 let cmd = serde_json::from_str::<serde_json::Value>(&payload_json)
