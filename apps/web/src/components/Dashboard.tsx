@@ -792,13 +792,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
   };
 
-  const handleUpdateAllAgents = async () => {
+  const handleUpdateAllAgents = async (force = false) => {
     setUpdatingAllAgents(true);
     try {
-      const res = await api.updateAllAgents();
+      const res = await api.updateAllAgents(force);
       showToast(
         res.triggered > 0
-          ? `Triggered self-update on ${res.triggered} outdated agent(s) (${res.skipped_up_to_date} already current)`
+          ? `Update check dispatched to ${res.triggered} online agent(s) — machines with newer builds will restart cleanly`
           : `All ${res.skipped_up_to_date} online agents are already on v${serverVersion}`
       );
     } catch (e) {
@@ -1232,7 +1232,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
         )}
 
-        <main className="p-4 md:p-6 flex-1 max-w-[1440px] w-full mx-auto">
+        <main className="px-4 py-4 md:px-6 md:py-5 xl:px-8 flex-1 w-full">
           {nav === 'devices' && (
             <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1311,6 +1311,29 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       <span>List</span>
                     </button>
                   </div>
+
+                  {role === 'admin' && devices.some((d) => d.online && d.access_mode === 'permanent') && (
+                    <button
+                      type="button"
+                      onClick={() => void handleUpdateAllAgents(outdatedOnlineDevices.length === 0)}
+                      disabled={updatingAllAgents}
+                      className={`px-2.5 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50 ${
+                        outdatedOnlineDevices.length > 0
+                          ? 'bg-amber-500/15 border border-amber-500/35 text-amber-300 hover:bg-amber-500/25'
+                          : 'k-btn-secondary'
+                      }`}
+                      title="Push latest Kestrel Host Agent update to all online machines (verifies SHA-256 on each host)"
+                    >
+                      <ArrowUpCircle className={`w-3.5 h-3.5 ${updatingAllAgents ? 'animate-spin' : ''}`} />
+                      <span className="hidden sm:inline">
+                        {updatingAllAgents
+                          ? 'Updating…'
+                          : outdatedOnlineDevices.length > 0
+                            ? `Update Agents (${outdatedOnlineDevices.length})`
+                            : 'Update Agents'}
+                      </span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -1535,6 +1558,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       <tr>
                         <th className="px-4 py-2.5 font-medium">Computer</th>
                         <th className="px-4 py-2.5 font-medium">Status &amp; Build</th>
+                        <th className="px-4 py-2.5 font-medium hidden lg:table-cell">System &amp; Path</th>
                         <th className="px-4 py-2.5 font-medium">Resources</th>
                         <th className="px-4 py-2.5 font-medium text-right">Actions</th>
                       </tr>
@@ -1620,13 +1644,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
                             <td className="px-4 py-3 whitespace-nowrap">
                               <div
-                                className="font-mono text-[11px] text-[var(--k-text-muted)] tabular-nums"
+                                className="font-mono text-[11px] text-[var(--k-text-muted)] tabular-nums flex items-center gap-1.5"
                                 title={d.telemetry?.agent_build ? `Agent v${d.telemetry.agent_build}` : undefined}
                               >
-                                {d.online ? (d.latency_ms != null ? `${d.latency_ms} ms` : 'Online') : 'Offline'}
-                                {d.telemetry?.agent_build
-                                  ? ` · v${d.telemetry.agent_build.split('-')[0]}`
-                                  : ''}
+                                <span>
+                                  {d.online ? (d.latency_ms != null ? `${d.latency_ms} ms` : 'Online') : 'Offline'}
+                                  {d.telemetry?.agent_build
+                                    ? ` · v${d.telemetry.agent_build.replace(/\s*\(svc\)$/, '')}`
+                                    : ''}
+                                </span>
+                                {d.rollout_channel && d.rollout_channel !== 'stable' && (
+                                  <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/25">
+                                    {d.rollout_channel}
+                                  </span>
+                                )}
                               </div>
                               {patchInfo && (patchInfo.pending_count > 0 || patchInfo.reboot_required) && (
                                 <button
@@ -1648,11 +1679,28 @@ export const Dashboard: React.FC<DashboardProps> = ({
                               )}
                             </td>
 
-                            <td className="px-4 py-3 w-48">
+                            <td className="px-4 py-3 hidden lg:table-cell">
+                              <div className="text-[11px] text-[var(--k-text)] truncate max-w-[260px]" title={d.os_version}>
+                                {d.os_version || (d.os === 'macos' ? 'macOS' : d.os)}
+                              </div>
+                              <div className="text-[10px] font-mono text-[var(--k-text-subtle)] flex items-center gap-2 mt-0.5">
+                                <span>{d.connection_path}</span>
+                                {d.online && d.telemetry?.uptime_secs ? (
+                                  <span>
+                                    · up{' '}
+                                    {d.telemetry.uptime_secs >= 86400
+                                      ? `${Math.floor(d.telemetry.uptime_secs / 86400)}d`
+                                      : `${Math.max(1, Math.floor(d.telemetry.uptime_secs / 3600))}h`}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </td>
+
+                            <td className="px-4 py-3 w-64">
                               {d.online ? (
                                 <div className="space-y-1.5 font-mono text-[10px] tabular-nums">
                                   <div className="flex items-center gap-2">
-                                    <span className="text-[var(--k-text-subtle)] w-7">CPU</span>
+                                    <span className="text-[var(--k-text-subtle)] w-8">CPU</span>
                                     <div className="flex-1 h-1 rounded-full bg-[var(--k-surface-3)] overflow-hidden">
                                       <div
                                         className={`h-full rounded-full ${
@@ -1665,12 +1713,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                         style={{ width: `${Math.min(100, Math.max(2, cpu))}%` }}
                                       />
                                     </div>
-                                    <span className="text-[var(--k-text-muted)] w-8 text-right">
+                                    <span className="text-[var(--k-text-muted)] w-9 text-right">
                                       {cpu.toFixed(0)}%
                                     </span>
                                   </div>
                                   <div className="flex items-center gap-2">
-                                    <span className="text-[var(--k-text-subtle)] w-7">RAM</span>
+                                    <span className="text-[var(--k-text-subtle)] w-8">RAM</span>
                                     <div className="flex-1 h-1 rounded-full bg-[var(--k-surface-3)] overflow-hidden">
                                       <div
                                         className={`h-full rounded-full ${
@@ -1683,10 +1731,32 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                         style={{ width: `${Math.min(100, Math.max(2, ramPct))}%` }}
                                       />
                                     </div>
-                                    <span className="text-[var(--k-text-muted)] w-8 text-right">
+                                    <span className="text-[var(--k-text-muted)] w-9 text-right">
                                       {ramPct}%
                                     </span>
                                   </div>
+                                  {d.telemetry?.disk_percent != null && (
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-[var(--k-text-subtle)] w-8">DISK</span>
+                                      <div className="flex-1 h-1 rounded-full bg-[var(--k-surface-3)] overflow-hidden">
+                                        <div
+                                          className={`h-full rounded-full ${
+                                            d.telemetry.disk_percent >= 90
+                                              ? 'bg-red-500'
+                                              : d.telemetry.disk_percent >= 78
+                                              ? 'bg-amber-400'
+                                              : 'bg-[var(--k-text-muted)]/75'
+                                          }`}
+                                          style={{
+                                            width: `${Math.min(100, Math.max(2, d.telemetry.disk_percent))}%`,
+                                          }}
+                                        />
+                                      </div>
+                                      <span className="text-[var(--k-text-muted)] w-9 text-right">
+                                        {Math.round(d.telemetry.disk_percent)}%
+                                      </span>
+                                    </div>
+                                  )}
                                 </div>
                               ) : (
                                 <span className="text-[11px] text-[var(--k-text-subtle)]">—</span>
@@ -1756,6 +1826,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                           <Wrench className="w-3.5 h-3.5" />
                                         </button>
                                         <button
+                                          onClick={() => void handleUpdateSingleAgent(d)}
+                                          aria-label={`Update Kestrel Agent on ${d.name}`}
+                                          title={`Push Kestrel Agent Update to ${d.name}`}
+                                          className={`p-1.5 rounded-md ${
+                                            isDeviceOutdated(d)
+                                              ? 'text-amber-400 hover:bg-amber-500/15'
+                                              : 'text-[var(--k-text-subtle)] hover:text-cyan-400 hover:bg-cyan-500/10'
+                                          }`}
+                                        >
+                                          <ArrowUpCircle className="w-3.5 h-3.5" />
+                                        </button>
+                                        <button
                                           onClick={() => void handleRebootDevice(d)}
                                           aria-label={`Reboot ${d.name}`}
                                           title="Force Reboot Computer"
@@ -1812,7 +1894,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 </div>
               ) : (
                 /* Zero-Void Hardware Instrument Card Grid */
-                <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-3.5">
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4">
                   {filteredDevices.map((d) => {
                     const cpu = d.telemetry?.cpu_percent ?? 0;
                     const ramPct =
@@ -2241,7 +2323,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           )}
 
           {nav === 'quick_support' && (
-            <div className="space-y-4 max-w-4xl">
+            <div className="space-y-4 w-full">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h1 className="text-[17px] font-semibold tracking-tight">Quick Support</h1>
@@ -2416,7 +2498,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           )}
 
           {nav === 'plugins' && (
-            <div className="space-y-6 max-w-3xl">
+            <div className="space-y-6 w-full">
               <div>
                 <h1 className="text-[17px] font-semibold tracking-tight">Permissions</h1>
                 <p className="text-xs text-[var(--k-text-muted)] mt-0.5">

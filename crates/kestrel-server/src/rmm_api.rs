@@ -8,7 +8,7 @@ use crate::webhooks::{
 use crate::rmm_extended_api::{can_access_device, require_admin, require_operator};
 use crate::{extract_client_ip, resolve_auth_req};
 use axum::{
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -160,10 +160,17 @@ pub async fn api_update_device_agent(
     .into_response()
 }
 
+#[derive(Deserialize, Default)]
+pub struct UpdateAllQuery {
+    #[serde(default)]
+    pub force: bool,
+}
+
 pub async fn api_update_all_agents(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    Query(query): Query<UpdateAllQuery>,
 ) -> Response {
     let Some(auth) = resolve_auth_req(&state, &headers, addr, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -172,6 +179,7 @@ pub async fn api_update_all_agents(
         return resp;
     }
     let server_ver = env!("CARGO_PKG_VERSION");
+    let meta_map = state.load_all_device_meta();
     let mut triggered = Vec::new();
     let mut skipped_up_to_date = 0usize;
 
@@ -180,8 +188,16 @@ pub async fn api_update_all_agents(
         if a.access_mode != AccessMode::Permanent {
             continue;
         }
+        if meta_map
+            .get(&a.device_id)
+            .map(|m| m.rollout_channel.eq_ignore_ascii_case("pinned"))
+            .unwrap_or(false)
+        {
+            skipped_up_to_date += 1;
+            continue;
+        }
         let build = a.telemetry.as_ref().and_then(|t| t.agent_build.as_deref());
-        if !is_agent_outdated(build, server_ver) {
+        if !query.force && !is_agent_outdated(build, server_ver) {
             skipped_up_to_date += 1;
             continue;
         }

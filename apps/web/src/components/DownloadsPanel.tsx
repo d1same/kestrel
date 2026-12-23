@@ -241,7 +241,7 @@ export const DownloadsPanel: React.FC<DownloadsPanelProps> = ({
   const advancedArtifacts = artifacts.filter((a) => ADVANCED_IDS.has(a.id));
 
   return (
-    <div className="space-y-6 max-w-5xl">
+    <div className="space-y-6 w-full">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[17px] font-semibold tracking-tight">Installers</h1>

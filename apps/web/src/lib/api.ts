@@ -238,9 +238,9 @@ export const api = {
       `/api/devices/${encodeURIComponent(deviceId)}/update`,
       { method: 'POST' }
     ),
-  updateAllAgents: () =>
+  updateAllAgents: (force = false) =>
     req<{ ok: boolean; triggered: number; skipped_up_to_date: number; devices: string[] }>(
-      '/api/devices/update-all',
+      `/api/devices/update-all${force ? '?force=true' : ''}`,
       { method: 'POST' }
     ),
   bulkDeviceAction: (

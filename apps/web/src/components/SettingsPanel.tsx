@@ -216,13 +216,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   };
 
   return (
-    <div className="space-y-6 max-w-3xl">
+    <div className="space-y-6 w-full">
       <div>
         <h1 className="text-[17px] font-semibold tracking-tight">Settings</h1>
         <p className="text-xs text-[var(--k-text-muted)] mt-0.5">
-          Server endpoints, authentication, active sessions, and webhook alerts.
+          Server endpoints, authentication, active sessions, API tokens, and webhook alerts.
         </p>
       </div>
+
+      <div className="grid grid-cols-1 2xl:grid-cols-2 gap-6 items-start">
 
       {/* Section 1: Server & Enrollment */}
       <section className="space-y-2">
@@ -660,6 +662,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           <SecurityPlatformSection isAdmin />
         </>
       )}
+      </div>
     </div>
   );
 };

@@ -2,7 +2,7 @@
 ; Installs ONLY the Kestrel Console desktop app on the PC/laptop you connect FROM.
 
 #define MyAppName "Kestrel Console"
-#define MyAppVersion "0.4.0"
+#define MyAppVersion "0.5.0"
 #define MyAppPublisher "Kestrel Open Source"
 #define MyAppURL "https://github.com/d1same/kestrel"
 
