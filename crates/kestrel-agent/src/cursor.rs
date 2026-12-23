@@ -3,12 +3,17 @@
 //! and falls back to cached RGBA PNG bitmaps for custom application cursors.
 
 use kestrel_crypto::SessionCipher;
-use kestrel_proto::{Capabilities, ChannelId, E2eePayload};
+use kestrel_proto::Capabilities;
+#[cfg(windows)]
+use kestrel_proto::{ChannelId, E2eePayload};
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
-use crate::{send_encrypted_payload, AgentOutbound};
+use crate::AgentOutbound;
+#[cfg(windows)]
+use crate::send_encrypted_payload;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorSnapshot {

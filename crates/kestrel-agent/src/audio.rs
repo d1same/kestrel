@@ -16,7 +16,9 @@ use kestrel_proto::{Capabilities, ChannelId};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
-use tracing::{debug, info};
+use tracing::debug;
+#[cfg(windows)]
+use tracing::info;
 
 use crate::AgentOutbound;
 
@@ -634,8 +636,9 @@ pub fn spawn_audio_streamer(
                 if stdout.read_exact(&mut pcm_buf).is_err() {
                     break;
                 }
-                for (i, pair) in pcm_buf.chunks_exact(2).enumerate() {
-                    samples[i] = i16::from_le_bytes([pair[0], pair[1]]);
+                let (pairs, _) = pcm_buf.as_chunks::<2>();
+                for (dst, pair) in samples.iter_mut().zip(pairs.iter()) {
+                    *dst = i16::from_le_bytes(*pair);
                 }
                 encode_stereo_ima_adpcm(&samples, &mut adpcm_out);
                 if !send_audio_frame(
@@ -658,7 +661,7 @@ pub fn spawn_audio_streamer(
                     let _ = c.kill();
                     let _ = c.wait();
                 }
-            }
+            };
         });
     }
 }

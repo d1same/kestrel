@@ -1972,40 +1972,6 @@ mod macos_input {
             }
         }
 
-        fn move_rel(&mut self, dx: i32, dy: i32) {
-            if dx == 0 && dy == 0 {
-                return;
-            }
-            let dx = dx.clamp(-2000, 2000) as f64;
-            let dy = dy.clamp(-2000, 2000) as f64;
-            self.last_x += dx;
-            self.last_y += dy;
-            let pt = CGPoint {
-                x: self.last_x,
-                y: self.last_y,
-            };
-            let (ev_type, btn) = if self.pressed_buttons & 1 != 0 {
-                (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
-            } else if self.pressed_buttons & 2 != 0 {
-                (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
-            } else if self.pressed_buttons & 4 != 0 {
-                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
-            } else {
-                (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
-            };
-            let src = self.ensure_source();
-            unsafe {
-                let ev = CGEventCreateMouseEvent(src, ev_type, pt, btn);
-                if !ev.is_null() {
-                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx.round() as i64);
-                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy.round() as i64);
-                    CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
-                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                    CFRelease(ev.cast());
-                }
-            }
-        }
-
         fn scroll(&mut self, dx: i32, dy: i32) {
             let v = -dy.clamp(-10, 10);
             let h = -dx.clamp(-10, 10);
@@ -2023,40 +1989,6 @@ mod macos_input {
                     0,
                 );
                 if !ev.is_null() {
-                    CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
-                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                    CFRelease(ev.cast());
-                }
-            }
-        }
-
-        fn move_rel(&mut self, dx: i32, dy: i32) {
-            if dx == 0 && dy == 0 {
-                return;
-            }
-            let dx = dx.clamp(-2000, 2000) as f64;
-            let dy = dy.clamp(-2000, 2000) as f64;
-            self.last_x += dx;
-            self.last_y += dy;
-            let pt = CGPoint {
-                x: self.last_x,
-                y: self.last_y,
-            };
-            let (ev_type, btn) = if self.pressed_buttons & 1 != 0 {
-                (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
-            } else if self.pressed_buttons & 2 != 0 {
-                (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
-            } else if self.pressed_buttons & 4 != 0 {
-                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
-            } else {
-                (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
-            };
-            let src = self.ensure_source();
-            unsafe {
-                let ev = CGEventCreateMouseEvent(src, ev_type, pt, btn);
-                if !ev.is_null() {
-                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx.round() as i64);
-                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy.round() as i64);
                     CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
                     CGEventPost(K_CG_HID_EVENT_TAP, ev);
                     CFRelease(ev.cast());
