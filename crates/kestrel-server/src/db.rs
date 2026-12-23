@@ -5,6 +5,52 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Mutex;
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ApiTokenRecord {
+    pub id: String,
+    pub name: String,
+    pub role: kestrel_proto::UserRole,
+    pub allowed_groups: Vec<String>,
+    pub scopes: Vec<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ApprovalRequestRecord {
+    pub id: String,
+    pub requester: String,
+    pub action: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub payload_json: String,
+    pub reason: String,
+    pub status: String,
+    pub created_at: String,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<String>,
+    pub result_json: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PasskeyRecord {
+    pub credential_id: String,
+    pub username: String,
+    pub label: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AuditChainReport {
+    pub valid: bool,
+    pub total_entries: usize,
+    pub chained_entries: usize,
+    pub first_broken_id: Option<i64>,
+    pub head_hash: Option<String>,
+}
+
 pub struct Database {
     pub(crate) conn: Mutex<Connection>,
 }
@@ -249,6 +295,44 @@ impl Database {
                 item_count INTEGER NOT NULL DEFAULT 0,
                 report_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                token_hash TEXT UNIQUE NOT NULL,
+                role TEXT NOT NULL,
+                allowed_groups_json TEXT NOT NULL DEFAULT '[]',
+                scopes_json TEXT NOT NULL DEFAULT '[]',
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                last_used_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS approval_requests (
+                id TEXT PRIMARY KEY,
+                requester TEXT NOT NULL,
+                action TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                device_name TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                reason TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                decided_by TEXT,
+                decided_at TEXT,
+                result_json TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests(status, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS passkeys (
+                credential_id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                label TEXT NOT NULL,
+                public_key_b64 TEXT NOT NULL,
+                sign_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
             ",
         )?;
         // Idempotent RBAC columns on users (existing admin accounts default cleanly to 'admin')
@@ -257,6 +341,9 @@ impl Database {
             "ALTER TABLE users ADD COLUMN allowed_groups_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
+        // Idempotent tamper-evident hash chain columns on audit_logs
+        let _ = conn.execute("ALTER TABLE audit_logs ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE audit_logs ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''", []);
         let db = Self {
             conn: Mutex::new(conn),
         };
@@ -670,6 +757,34 @@ impl Database {
         Ok(true)
     }
 
+    fn compute_audit_hash(
+        prev_hash: &str,
+        timestamp: &str,
+        actor: &str,
+        event_type: &str,
+        device_id: Option<&str>,
+        remote_ip: Option<&str>,
+        details: &str,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"kestrel-audit-v1|");
+        h.update(prev_hash.as_bytes());
+        h.update(b"|");
+        h.update(timestamp.as_bytes());
+        h.update(b"|");
+        h.update(actor.as_bytes());
+        h.update(b"|");
+        h.update(event_type.as_bytes());
+        h.update(b"|");
+        h.update(device_id.unwrap_or("").as_bytes());
+        h.update(b"|");
+        h.update(remote_ip.unwrap_or("").as_bytes());
+        h.update(b"|");
+        h.update(details.as_bytes());
+        hex::encode(h.finalize())
+    }
+
     pub fn append_audit(
         &self,
         actor: &str,
@@ -679,26 +794,51 @@ impl Database {
         details: &str,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let ts = Utc::now().to_rfc3339();
+        let prev_hash: String = conn
+            .query_row(
+                "SELECT entry_hash FROM audit_logs ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "GENESIS".into());
+        let entry_hash =
+            Self::compute_audit_hash(&prev_hash, &ts, actor, event_type, device_id, remote_ip, details);
         conn.execute(
-            "INSERT INTO audit_logs (timestamp, actor, event_type, device_id, remote_ip, details)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO audit_logs (timestamp, actor, event_type, device_id, remote_ip, details, prev_hash, entry_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
-                Utc::now().to_rfc3339(),
+                ts,
                 actor,
                 event_type,
                 device_id,
                 remote_ip,
                 details,
+                prev_hash,
+                entry_hash,
             ],
         )?;
-        // Cap audit log retention at 10,000 most recent rows (pruned every 100 inserts) so 24/7
-        // production servers never grow SQLite unbounded.
+        // High-capacity configurable retention (default 100,000 rows instead of silently wiping at 10k)
         use std::sync::atomic::{AtomicU64, Ordering};
         static AUDIT_WRITES: AtomicU64 = AtomicU64::new(0);
-        if AUDIT_WRITES.fetch_add(1, Ordering::Relaxed).is_multiple_of(100) {
+        if AUDIT_WRITES.fetch_add(1, Ordering::Relaxed).is_multiple_of(500) {
+            let retention: i64 = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'audit_retention_limit'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(100_000)
+                .clamp(10_000, 5_000_000);
             let _ = conn.execute(
-                "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 10000)",
-                [],
+                "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT ?1)",
+                params![retention],
             );
         }
         Ok(())
@@ -707,10 +847,12 @@ impl Database {
     pub fn list_audit_logs(&self, limit: usize) -> Result<Vec<AuditLogEntry>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp, actor, event_type, device_id, remote_ip, details
+            "SELECT id, timestamp, actor, event_type, device_id, remote_ip, details, prev_hash, entry_hash
              FROM audit_logs ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
+            let ph: String = r.get::<_, String>(7).unwrap_or_default();
+            let eh: String = r.get::<_, String>(8).unwrap_or_default();
             Ok(AuditLogEntry {
                 id: r.get(0)?,
                 timestamp: r.get(1)?,
@@ -719,6 +861,8 @@ impl Database {
                 device_id: r.get(4)?,
                 remote_ip: r.get(5)?,
                 details: r.get(6)?,
+                prev_hash: if ph.is_empty() { None } else { Some(ph) },
+                entry_hash: if eh.is_empty() { None } else { Some(eh) },
             })
         })?;
         let mut out = Vec::new();
@@ -726,6 +870,336 @@ impl Database {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Walk all hash-chained audit rows in ascending order and verify cryptographic integrity.
+    pub fn verify_audit_chain(&self) -> Result<AuditChainReport> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp, actor, event_type, device_id, remote_ip, details, prev_hash, entry_hash
+             FROM audit_logs ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7).unwrap_or_default(),
+                r.get::<_, String>(8).unwrap_or_default(),
+            ))
+        })?;
+
+        let mut total = 0usize;
+        let mut chained = 0usize;
+        let mut expected_prev: Option<String> = None;
+        let mut first_broken: Option<i64> = None;
+        let mut head: Option<String> = None;
+
+        for row in rows {
+            let (id, ts, actor, ev, dev_id, ip, details, prev_h, entry_h) = row?;
+            total += 1;
+            if entry_h.is_empty() {
+                // Legacy pre-chain row
+                continue;
+            }
+            chained += 1;
+            if let Some(ref exp_prev) = expected_prev {
+                if &prev_h != exp_prev && first_broken.is_none() {
+                    first_broken = Some(id);
+                }
+            }
+            let recomputed = Self::compute_audit_hash(
+                &prev_h,
+                &ts,
+                &actor,
+                &ev,
+                dev_id.as_deref(),
+                ip.as_deref(),
+                &details,
+            );
+            if recomputed != entry_h && first_broken.is_none() {
+                first_broken = Some(id);
+            }
+            expected_prev = Some(entry_h.clone());
+            head = Some(entry_h);
+        }
+
+        Ok(AuditChainReport {
+            valid: first_broken.is_none(),
+            total_entries: total,
+            chained_entries: chained,
+            first_broken_id: first_broken,
+            head_hash: head,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_api_token(
+        &self,
+        id: &str,
+        name: &str,
+        token_hash: &str,
+        role: kestrel_proto::UserRole,
+        allowed_groups: &[String],
+        scopes: &[String],
+        created_by: &str,
+        expires_at: Option<&str>,
+    ) -> Result<ApiTokenRecord> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO api_tokens (id, name, token_hash, role, allowed_groups_json, scopes_json, created_by, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                name,
+                token_hash,
+                role.as_str(),
+                serde_json::to_string(allowed_groups).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(scopes).unwrap_or_else(|_| "[]".into()),
+                created_by,
+                now,
+                expires_at,
+            ],
+        )?;
+        Ok(ApiTokenRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            role,
+            allowed_groups: allowed_groups.to_vec(),
+            scopes: scopes.to_vec(),
+            created_by: created_by.to_string(),
+            created_at: now,
+            expires_at: expires_at.map(|s| s.to_string()),
+            last_used_at: None,
+        })
+    }
+
+    pub fn list_api_tokens(&self) -> Result<Vec<ApiTokenRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, role, allowed_groups_json, scopes_json, created_by, created_at, expires_at, last_used_at
+             FROM api_tokens ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let role_s: String = r.get(2)?;
+            let groups_s: String = r.get(3)?;
+            let scopes_s: String = r.get(4)?;
+            Ok(ApiTokenRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                role: kestrel_proto::UserRole::parse(&role_s).unwrap_or(kestrel_proto::UserRole::Viewer),
+                allowed_groups: serde_json::from_str(&groups_s).unwrap_or_default(),
+                scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
+                created_by: r.get(5)?,
+                created_at: r.get(6)?,
+                expires_at: r.get(7)?,
+                last_used_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn lookup_api_token(&self, token_hash: &str) -> Result<Option<ApiTokenRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let rec = conn
+            .query_row(
+                "SELECT id, name, role, allowed_groups_json, scopes_json, created_by, created_at, expires_at, last_used_at
+                 FROM api_tokens WHERE token_hash = ?1",
+                params![token_hash],
+                |r| {
+                    let role_s: String = r.get(2)?;
+                    let groups_s: String = r.get(3)?;
+                    let scopes_s: String = r.get(4)?;
+                    Ok(ApiTokenRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        role: kestrel_proto::UserRole::parse(&role_s)
+                            .unwrap_or(kestrel_proto::UserRole::Viewer),
+                        allowed_groups: serde_json::from_str(&groups_s).unwrap_or_default(),
+                        scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
+                        created_by: r.get(5)?,
+                        created_at: r.get(6)?,
+                        expires_at: r.get(7)?,
+                        last_used_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(ref r) = rec {
+            if let Some(ref exp) = r.expires_at {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
+                    if dt.with_timezone(&Utc) <= Utc::now() {
+                        return Ok(None);
+                    }
+                }
+            }
+            let _ = conn.execute(
+                "UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2",
+                params![Utc::now().to_rfc3339(), r.id],
+            );
+        }
+        Ok(rec)
+    }
+
+    pub fn revoke_api_token(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM api_tokens WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn create_approval_request(&self, rec: &ApprovalRequestRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO approval_requests (id, requester, action, device_id, device_name, payload_json, reason, status, created_at, decided_by, decided_at, result_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                rec.id,
+                rec.requester,
+                rec.action,
+                rec.device_id,
+                rec.device_name,
+                rec.payload_json,
+                rec.reason,
+                rec.status,
+                rec.created_at,
+                rec.decided_by,
+                rec.decided_at,
+                rec.result_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_approval_requests(&self, limit: usize) -> Result<Vec<ApprovalRequestRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, requester, action, device_id, device_name, payload_json, reason, status, created_at, decided_by, decided_at, result_json
+             FROM approval_requests ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(ApprovalRequestRecord {
+                id: r.get(0)?,
+                requester: r.get(1)?,
+                action: r.get(2)?,
+                device_id: r.get(3)?,
+                device_name: r.get(4)?,
+                payload_json: r.get(5)?,
+                reason: r.get(6)?,
+                status: r.get(7)?,
+                created_at: r.get(8)?,
+                decided_by: r.get(9)?,
+                decided_at: r.get(10)?,
+                result_json: r.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_approval_request(&self, id: &str) -> Result<Option<ApprovalRequestRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, requester, action, device_id, device_name, payload_json, reason, status, created_at, decided_by, decided_at, result_json
+             FROM approval_requests WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(ApprovalRequestRecord {
+                    id: r.get(0)?,
+                    requester: r.get(1)?,
+                    action: r.get(2)?,
+                    device_id: r.get(3)?,
+                    device_name: r.get(4)?,
+                    payload_json: r.get(5)?,
+                    reason: r.get(6)?,
+                    status: r.get(7)?,
+                    created_at: r.get(8)?,
+                    decided_by: r.get(9)?,
+                    decided_at: r.get(10)?,
+                    result_json: r.get(11)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn update_approval_decision(
+        &self,
+        id: &str,
+        status: &str,
+        decided_by: &str,
+        result_json: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE approval_requests SET status = ?1, decided_by = ?2, decided_at = ?3, result_json = ?4
+             WHERE id = ?5",
+            params![status, decided_by, Utc::now().to_rfc3339(), result_json, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn save_passkey(
+        &self,
+        credential_id: &str,
+        username: &str,
+        label: &str,
+        public_key_b64: &str,
+    ) -> Result<PasskeyRecord> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO passkeys (credential_id, username, label, public_key_b64, sign_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            params![credential_id, username, label, public_key_b64, now],
+        )?;
+        Ok(PasskeyRecord {
+            credential_id: credential_id.to_string(),
+            username: username.to_string(),
+            label: label.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_passkeys_for_user(&self, username: &str) -> Result<Vec<PasskeyRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT credential_id, username, label, created_at FROM passkeys WHERE username = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![username], |r| {
+            Ok(PasskeyRecord {
+                credential_id: r.get(0)?,
+                username: r.get(1)?,
+                label: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_passkey(&self, username: &str, credential_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM passkeys WHERE username = ?1 AND credential_id = ?2",
+            params![username, credential_id],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn save_auth_session(&self, s: &StoredAuthSession) -> Result<()> {

@@ -4,7 +4,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { blake3 } from '@noble/hashes/blake3';
 import { gcm } from '@noble/ciphers/aes';
 import { bytesToHex } from '@noble/hashes/utils';
-import { Capabilities, capabilitiesBitmask } from './types';
+import { type Capabilities, capabilitiesBitmask } from './types.ts';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -95,10 +95,11 @@ export class ClientEphemeralKeyPair {
     const salt = encoder.encode(`kestrel-session-v1:${sessionId}`);
     const c2hKey = hkdf(sha256, shared, salt, encoder.encode('kestrel-c2h-aes256gcm'), 32);
     const h2cKey = hkdf(sha256, shared, salt, encoder.encode('kestrel-h2c-aes256gcm'), 32);
+    const pairingKey = hkdf(sha256, shared, salt, encoder.encode('kestrel-pairing-v3-key'), 32);
     // Wipe ephemeral secret from RAM immediately after derivation.
     this.secret.fill(0);
     shared.fill(0);
-    return new BrowserSessionCipher(sessionId, c2hKey, h2cKey);
+    return new BrowserSessionCipher(sessionId, c2hKey, h2cKey, pairingKey);
   }
 }
 
@@ -107,27 +108,36 @@ export class ClientEphemeralKeyPair {
  * Nonce: [direction_byte, 0, 0, 0, seq_be_u64 (8 bytes)].
  * AAD:   UTF8(session_id) || [channel_id].
  *
- * Uses native hardware-accelerated WebCrypto AES-256-GCM (AES-NI / ARMv8 Crypto)
- * whenever running in a secure context (HTTPS / localhost), with automatic fallback
- * to pure-JS `@noble/ciphers` on plain LAN HTTP.
+ * Uses a 64-packet sliding replay window (matching Rust) plus native WebCrypto AES-256-GCM
+ * (AES-NI / ARMv8 Crypto) on HTTPS/localhost with fallback to `@noble/ciphers` on plain LAN HTTP.
  */
 export class BrowserSessionCipher {
+  private readonly sessionId: string;
   private readonly sessionIdBytes: Uint8Array;
   private readonly sendKey: Uint8Array;
   private readonly recvKey: Uint8Array;
+  private readonly pairingKey: Uint8Array;
   private readonly aadCache = new Map<number, Uint8Array<ArrayBuffer>>();
   private readonly sendNonce = new Uint8Array(new ArrayBuffer(12));
   private readonly sendNonceView: DataView;
   private subtleRecvKey: CryptoKey | null = null;
   private sendSeq = 0n;
   private lastRecvSeq = 0n;
+  private recvWindowBits = 0n;
   private decryptChain: Promise<void> = Promise.resolve();
   private destroyed = false;
 
-  constructor(sessionId: string, c2hKey: Uint8Array, h2cKey: Uint8Array) {
+  constructor(
+    sessionId: string,
+    c2hKey: Uint8Array,
+    h2cKey: Uint8Array,
+    pairingKey: Uint8Array = new Uint8Array(32)
+  ) {
+    this.sessionId = sessionId;
     this.sessionIdBytes = encoder.encode(sessionId);
     this.sendKey = c2hKey; // Client -> Host (dir 0x01)
     this.recvKey = h2cKey; // Host -> Client (dir 0x02)
+    this.pairingKey = pairingKey;
     this.sendNonce[0] = 0x01;
     this.sendNonceView = new DataView(this.sendNonce.buffer);
 
@@ -145,6 +155,41 @@ export class BrowserSessionCipher {
         .catch(() => {
           keyCopy.fill(0);
         });
+    }
+  }
+
+  /** Relay-blind E2EE Quick Support pairing proof bound to the X25519 session secret. */
+  pairingProofV3(deviceId: string, code: string): string {
+    const msg = encoder.encode(`kestrel-pair-v3|${this.sessionId}|${deviceId}|${code}`);
+    return bytesToHex(blake3(msg, { key: this.pairingKey }));
+  }
+
+  private checkReplayWindow(seq: bigint): void {
+    if (seq <= 0n) {
+      throw new Error(`E2EE replay detected: invalid seq=${seq}`);
+    }
+    if (seq <= this.lastRecvSeq) {
+      const delta = this.lastRecvSeq - seq;
+      if (delta >= 64n || ((this.recvWindowBits >> delta) & 1n) !== 0n) {
+        throw new Error(`E2EE replay detected: seq=${seq} <= last=${this.lastRecvSeq}`);
+      }
+    }
+  }
+
+  private markReplayWindow(seq: bigint): void {
+    if (seq > this.lastRecvSeq) {
+      const shift = seq - this.lastRecvSeq;
+      if (shift >= 64n) {
+        this.recvWindowBits = 1n;
+      } else {
+        this.recvWindowBits = ((this.recvWindowBits << shift) | 1n) & 0xffffffffffffffffn;
+      }
+      this.lastRecvSeq = seq;
+    } else {
+      const delta = this.lastRecvSeq - seq;
+      if (delta < 64n) {
+        this.recvWindowBits |= 1n << delta;
+      }
     }
   }
 
@@ -168,14 +213,19 @@ export class BrowserSessionCipher {
     return aad;
   }
 
-  encryptJson(channel: number, obj: unknown): { seq: number; ciphertext_b64: string } {
+  encryptBytes(channel: number, plaintext: Uint8Array): { seq: number; ciphertext: Uint8Array } {
     this.sendSeq += 1n;
     const seq = this.sendSeq;
     this.sendNonceView.setBigUint64(4, seq, false);
     const aad = this.buildAad(channel);
+    const ct = gcm(this.sendKey, this.sendNonce, aad).encrypt(plaintext);
+    return { seq: Number(seq), ciphertext: ct };
+  }
+
+  encryptJson(channel: number, obj: unknown): { seq: number; ciphertext_b64: string } {
     const pt = encoder.encode(JSON.stringify(obj));
-    const ct = gcm(this.sendKey, this.sendNonce, aad).encrypt(pt);
-    return { seq: Number(seq), ciphertext_b64: toBase64(ct) };
+    const { seq, ciphertext } = this.encryptBytes(channel, pt);
+    return { seq, ciphertext_b64: toBase64(ciphertext) };
   }
 
   decryptBytes(channel: number, seqNum: number, ciphertext: Uint8Array): Uint8Array<ArrayBuffer> {
@@ -183,13 +233,11 @@ export class BrowserSessionCipher {
       throw new Error('Session cipher destroyed');
     }
     const seq = BigInt(seqNum);
-    if (seq <= 0n || seq <= this.lastRecvSeq) {
-      throw new Error(`E2EE replay detected: seq=${seqNum} <= last=${this.lastRecvSeq}`);
-    }
+    this.checkReplayWindow(seq);
     const nonce = this.buildNonce(0x02, seq);
     const aad = this.buildAad(channel);
     const pt = gcm(this.recvKey, nonce, aad).decrypt(ciphertext);
-    this.lastRecvSeq = seq;
+    this.markReplayWindow(seq);
     const copy = new Uint8Array(new ArrayBuffer(pt.length));
     copy.set(pt);
     return copy;
@@ -197,9 +245,7 @@ export class BrowserSessionCipher {
 
   /**
    * Hardware-accelerated async AES-256-GCM decryption serialized on a strict FIFO promise queue.
-   * Guarantees frames complete in exact WebSocket arrival order (preventing P-frames/deltas from
-   * overtaking keyframes) and advances `lastRecvSeq` ONLY AFTER AES-GCM tag verification succeeds
-   * (so a tampered/forged high sequence number can never poison the session).
+   * Advances the 64-packet sliding replay window ONLY AFTER AES-GCM tag verification succeeds.
    */
   decryptBytesAsync(
     channel: number,
@@ -211,9 +257,7 @@ export class BrowserSessionCipher {
         throw new Error('Session cipher destroyed');
       }
       const seq = BigInt(seqNum);
-      if (seq <= 0n || seq <= this.lastRecvSeq) {
-        throw new Error(`E2EE replay detected: seq=${seqNum} <= last=${this.lastRecvSeq}`);
-      }
+      this.checkReplayWindow(seq);
       const subtleKey = this.subtleRecvKey;
       if (subtleKey && typeof globalThis !== 'undefined' && globalThis.crypto?.subtle) {
         const nonce = this.buildNonce(0x02, seq);
@@ -226,7 +270,7 @@ export class BrowserSessionCipher {
         if (this.destroyed) {
           throw new Error('Session cipher destroyed');
         }
-        this.lastRecvSeq = seq;
+        this.markReplayWindow(seq);
         return new Uint8Array(plainBuf);
       }
       return this.decryptBytes(channel, seqNum, ciphertext);
@@ -256,5 +300,6 @@ export class BrowserSessionCipher {
     this.subtleRecvKey = null;
     this.sendKey.fill(0);
     this.recvKey.fill(0);
+    this.pairingKey.fill(0);
   }
 }

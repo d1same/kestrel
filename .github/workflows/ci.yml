@@ -192,14 +192,20 @@ jobs:
             target/release/kestrel-quicksupport.exe
 
   bundle-macos:
-    name: Bundle macOS Installer & Agent
+    name: Bundle macOS Universal Installer & Agent (Apple Silicon + Intel)
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - run: |
-          cargo build --release -p kestrel-agent -p kestrel-desktop
+          cargo build --release --target aarch64-apple-darwin -p kestrel-agent -p kestrel-desktop
+          cargo build --release --target x86_64-apple-darwin -p kestrel-agent -p kestrel-desktop
+          mkdir -p target/release dist-installers
+          lipo -create target/aarch64-apple-darwin/release/kestrel-agent target/x86_64-apple-darwin/release/kestrel-agent -output target/release/kestrel-agent
+          lipo -create target/aarch64-apple-darwin/release/kestrel-desktop target/x86_64-apple-darwin/release/kestrel-desktop -output target/release/kestrel-desktop
           otool -l target/release/kestrel-agent | grep -q "__cgpreloginapp"
           chmod +x packaging/macos/build-dmg.sh
           ./packaging/macos/build-dmg.sh dist-installers
@@ -213,6 +219,27 @@ jobs:
             dist-installers/Kestrel-Console-macOS.dmg
             dist-installers/kestrel-agent-macos
             dist-installers/kestrel-desktop-macos
+
+  bundle-linux-arm64:
+    name: Bundle Linux ARM64 Agent (Raspberry Pi / ARM Servers)
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libpipewire-0.3-dev libclang-dev libgbm-dev libdrm-dev libxdo-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo build --release -p kestrel-agent
+          mkdir -p dist-installers
+          cp target/release/kestrel-agent dist-installers/kestrel-agent-linux-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-linux-arm64
+          retention-days: 7
+          path: |
+            dist-installers/kestrel-agent-linux-arm64
 
   bundle-linux:
     name: Bundle Linux .deb & Agent
@@ -275,7 +302,7 @@ jobs:
 
   docker-unraid:
     name: Publish Unraid Docker Image (GHCR)
-    needs: [rust-check, web-build, bundle-windows, bundle-macos, bundle-linux, bundle-android]
+    needs: [rust-check, web-build, bundle-windows, bundle-macos, bundle-linux, bundle-linux-arm64, bundle-android]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: read
@@ -308,6 +335,7 @@ jobs:
           test -f bundled-bins/kestrel-quicksupport.exe
           test -f bundled-bins/kestrel-agent-macos
           test -f bundled-bins/kestrel-agent-linux
+          test -f bundled-bins/kestrel-agent-linux-arm64
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -317,14 +345,21 @@ jobs:
         with:
           platforms: arm64
       - uses: docker/setup-buildx-action@v3
+      - name: Compute Canary vs Stable Docker Tags
+        id: tags
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+            echo "list=ghcr.io/${GITHUB_REPOSITORY}:latest,ghcr.io/${GITHUB_REPOSITORY}:${VER},ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          else
+            echo "list=ghcr.io/${GITHUB_REPOSITORY}:edge,ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:${{ github.sha }}
+          tags: ${{ steps.tags.outputs.list }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

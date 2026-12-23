@@ -1,6 +1,9 @@
 import {
   AlertEventRecord,
   AlertRuleRecord,
+  ApiTokenRecord,
+  ApprovalRequestRecord,
+  AuditChainReport,
   AuditLogEntry,
   AuthSessionView,
   AuthStatus,
@@ -15,6 +18,7 @@ import {
   FleetPolicies,
   FleetSoftwareCacheEntry,
   JobRunRecord,
+  OidcConfig,
   PatchInstallResult,
   PatchScanReport,
   SavedScriptRecord,
@@ -202,6 +206,7 @@ export const api = {
       auto_curtain?: boolean;
       auto_block_input?: boolean;
       auto_lock_on_disconnect?: boolean;
+      rollout_channel?: 'stable' | 'canary' | 'pinned' | string;
     }
   ) =>
     req<{
@@ -510,5 +515,58 @@ export const api = {
     req<BrandingConfig>('/api/settings/branding', {
       method: 'PUT',
       body: JSON.stringify(cfg),
+    }),
+
+  // Tamper-Evident Audit Chain, Scoped API Tokens, Human Approvals (MCP) & Enterprise OIDC
+  verifyAuditChain: () => req<AuditChainReport>('/api/audit/verify'),
+  listApiTokens: () => req<ApiTokenRecord[]>('/api/tokens'),
+  createApiToken: (payload: {
+    name: string;
+    role: UserRole;
+    allowed_groups?: string[];
+    scopes?: string[];
+    expires_in_days?: number;
+  }) =>
+    req<{ token: string; record: ApiTokenRecord }>('/api/tokens', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  revokeApiToken: (id: string) =>
+    req<{ ok: boolean }>(`/api/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listApprovals: () => req<ApprovalRequestRecord[]>('/api/approvals'),
+  decideApproval: (id: string, approve: boolean) =>
+    req<{ status: string; result?: unknown }>(`/api/approvals/${encodeURIComponent(id)}/decide`, {
+      method: 'POST',
+      body: JSON.stringify({ approve }),
+    }),
+  getOidcConfig: () => req<OidcConfig>('/api/settings/oidc'),
+  putOidcConfig: (cfg: OidcConfig) =>
+    req<OidcConfig>('/api/settings/oidc', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  listPasskeys: () =>
+    req<Array<{ credential_id: string; username: string; label: string; created_at: string }>>(
+      '/api/auth/passkeys'
+    ),
+  registerPasskeyBegin: () =>
+    req<{ challenge: string; rp_id: string; username: string }>('/api/auth/passkeys/register/begin', {
+      method: 'POST',
+    }),
+  registerPasskeyFinish: (payload: {
+    credential_id: string;
+    label: string;
+    public_key_b64: string;
+  }) =>
+    req<{ credential_id: string; username: string; label: string; created_at: string }>(
+      '/api/auth/passkeys/register/finish',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  deletePasskey: (credentialId: string) =>
+    req<{ ok: boolean }>(`/api/auth/passkeys/${encodeURIComponent(credentialId)}`, {
+      method: 'DELETE',
     }),
 };

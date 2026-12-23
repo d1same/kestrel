@@ -193,9 +193,12 @@ impl EphemeralKeyPair {
 
         let mut c2h_key = [0u8; 32];
         let mut h2c_key = [0u8; 32];
+        let mut pairing_key = [0u8; 32];
         hk.expand(b"kestrel-c2h-aes256gcm", &mut c2h_key)
             .map_err(|_| CryptoError::EncryptFailed)?;
         hk.expand(b"kestrel-h2c-aes256gcm", &mut h2c_key)
+            .map_err(|_| CryptoError::EncryptFailed)?;
+        hk.expand(b"kestrel-pairing-v3-key", &mut pairing_key)
             .map_err(|_| CryptoError::EncryptFailed)?;
 
         shared_bytes.zeroize();
@@ -218,28 +221,52 @@ impl EphemeralKeyPair {
             session_id: session_id.to_string(),
             send_cipher,
             recv_cipher,
+            pairing_key,
             send_dir,
             recv_dir,
             send_seq: 0,
             last_recv_seq: 0,
+            recv_window_bits: 0,
         })
     }
 }
 
-/// Authenticated, replay-protected E2EE session cipher.
+/// Authenticated, replay-protected E2EE session cipher with a 64-packet sliding replay window
+/// (100% wire-compatible with TCP WebSockets while unlocking out-of-order P2P/WebRTC/QUIC frames).
 /// Nonce format (12 bytes): [direction_byte, 0, 0, 0, seq_be_u64 (8 bytes)].
 /// AAD format: `session_id_bytes || [channel_id]`.
 pub struct SessionCipher {
     session_id: String,
     send_cipher: Aes256Gcm,
     recv_cipher: Aes256Gcm,
+    pairing_key: [u8; 32],
     send_dir: u8,
     recv_dir: u8,
     send_seq: u64,
     last_recv_seq: u64,
+    recv_window_bits: u64,
+}
+
+impl Drop for SessionCipher {
+    fn drop(&mut self) {
+        self.pairing_key.zeroize();
+    }
 }
 
 impl SessionCipher {
+    /// Compute a relay-blind E2EE Quick Support pairing proof bound to the X25519 session secret.
+    /// Because the relay never sees `pairing_key`, offline brute-force of the 6-digit code is impossible.
+    pub fn pairing_proof_v3(&self, device_id: &str, code: &str) -> String {
+        let mut hasher = blake3::Hasher::new_keyed(&self.pairing_key);
+        hasher.update(b"kestrel-pair-v3|");
+        hasher.update(self.session_id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(device_id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(code.as_bytes());
+        hasher.finalize().to_hex().to_string()
+    }
+
     fn build_nonce(dir: u8, seq: u64) -> [u8; 12] {
         let mut nonce = [0u8; 12];
         nonce[0] = dir;
@@ -281,13 +308,44 @@ impl SessionCipher {
         Ok((seq, B64.encode(ct)))
     }
 
-    pub fn decrypt(&mut self, channel: u8, seq: u64, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        if seq == 0 || seq <= self.last_recv_seq {
+    fn check_replay_window(&self, seq: u64) -> Result<(), CryptoError> {
+        if seq == 0 {
             return Err(CryptoError::ReplayDetected {
                 got: seq,
                 last: self.last_recv_seq,
             });
         }
+        if seq <= self.last_recv_seq {
+            let delta = self.last_recv_seq - seq;
+            if delta >= 64 || ((self.recv_window_bits >> delta) & 1) != 0 {
+                return Err(CryptoError::ReplayDetected {
+                    got: seq,
+                    last: self.last_recv_seq,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_replay_window(&mut self, seq: u64) {
+        if seq > self.last_recv_seq {
+            let shift = seq - self.last_recv_seq;
+            if shift >= 64 {
+                self.recv_window_bits = 1;
+            } else {
+                self.recv_window_bits = (self.recv_window_bits << shift) | 1;
+            }
+            self.last_recv_seq = seq;
+        } else {
+            let delta = self.last_recv_seq - seq;
+            if delta < 64 {
+                self.recv_window_bits |= 1u64 << delta;
+            }
+        }
+    }
+
+    pub fn decrypt(&mut self, channel: u8, seq: u64, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.check_replay_window(seq)?;
         let nonce_bytes = Self::build_nonce(self.recv_dir, seq);
         let aad = self.build_aad(channel);
 
@@ -302,7 +360,7 @@ impl SessionCipher {
             )
             .map_err(|_| CryptoError::DecryptFailed)?;
 
-        self.last_recv_seq = seq;
+        self.mark_replay_window(seq);
         Ok(pt)
     }
 
@@ -411,5 +469,38 @@ mod tests {
         assert!(constant_time_str_eq("ksl_abc123", "ksl_abc123"));
         assert!(!constant_time_str_eq("ksl_abc123", "ksl_abc124"));
         assert!(!constant_time_str_eq("short", "longer_string"));
+    }
+
+    #[test]
+    fn sliding_replay_window_and_v3_pairing_proof() {
+        let client_eph = EphemeralKeyPair::generate();
+        let client_pub = client_eph.public_b64();
+        let host_eph = EphemeralKeyPair::generate();
+        let host_pub = host_eph.public_b64();
+
+        let mut host = host_eph.derive_session(&client_pub, "sess_win", true).unwrap();
+        let mut client = client_eph.derive_session(&host_pub, "sess_win", false).unwrap();
+
+        // Both peers derive identical relay-blind v3 pairing proof
+        assert_eq!(
+            host.pairing_proof_v3("ksl_0123456789abcdef", "849217"),
+            client.pairing_proof_v3("ksl_0123456789abcdef", "849217")
+        );
+        assert_ne!(
+            host.pairing_proof_v3("ksl_0123456789abcdef", "849217"),
+            client.pairing_proof_v3("ksl_0123456789abcdef", "849218")
+        );
+
+        // Out-of-order delivery within 64 packets succeeds, duplicate still fails
+        let (s1, c1) = client.encrypt(ChannelId::Video as u8, b"p1").unwrap();
+        let (s2, c2) = client.encrypt(ChannelId::Video as u8, b"p2").unwrap();
+        let (s3, c3) = client.encrypt(ChannelId::Video as u8, b"p3").unwrap();
+
+        assert_eq!(host.decrypt(ChannelId::Video as u8, s3, &c3).unwrap(), b"p3");
+        assert_eq!(host.decrypt(ChannelId::Video as u8, s1, &c1).unwrap(), b"p1");
+        assert_eq!(host.decrypt(ChannelId::Video as u8, s2, &c2).unwrap(), b"p2");
+        assert!(host.decrypt(ChannelId::Video as u8, s1, &c1).is_err());
+        assert!(host.decrypt(ChannelId::Video as u8, s2, &c2).is_err());
+        assert!(host.decrypt(ChannelId::Video as u8, s3, &c3).is_err());
     }
 }

@@ -1,6 +1,7 @@
 mod auth;
 mod db;
 mod db_rmm;
+mod platform_api;
 mod relay;
 mod rmm_api;
 mod rmm_engine;
@@ -120,6 +121,12 @@ struct DeviceMetaReq {
     auto_block_input: bool,
     #[serde(default)]
     auto_lock_on_disconnect: bool,
+    #[serde(default = "default_rollout_channel_meta")]
+    rollout_channel: String,
+}
+
+fn default_rollout_channel_meta() -> String {
+    "stable".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +199,7 @@ const MANAGED_BINS: &[&str] = &[
     "kestrel-agent.exe",
     "kestrel-agent-macos",
     "kestrel-agent-linux",
+    "kestrel-agent-linux-arm64",
 ];
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
@@ -363,17 +371,34 @@ fn resolve_auth_with_peer(
         }
     }
     let tok = extract_bearer(headers).or_else(|| query_token.map(|s| s.to_string()))?;
-    let sess = state.auth.validate_token(&tok)?;
-    let (role, allowed_groups) = state.db.get_user_access(&sess.username).ok().flatten()?;
-    Some(ResolvedAuth {
-        username: sess.username,
-        role,
-        allowed_groups,
-        ephemeral: sess.ephemeral,
-        token: Some(tok),
-        revoked_rx: Some(sess.revoked_tx.subscribe()),
-        expires_at: Some(sess.expires_at),
-    })
+    if let Some(sess) = state.auth.validate_token(&tok) {
+        let (role, allowed_groups) = state.db.get_user_access(&sess.username).ok().flatten()?;
+        return Some(ResolvedAuth {
+            username: sess.username,
+            role,
+            allowed_groups,
+            ephemeral: sess.ephemeral,
+            token: Some(tok),
+            revoked_rx: Some(sess.revoked_tx.subscribe()),
+            expires_at: Some(sess.expires_at),
+        });
+    }
+    // Scoped API token authentication (`ksl_tok_...`) for CI, Terraform, and `kestrel-mcp`
+    if tok.starts_with("ksl_tok_") {
+        let hash = AuthManager::hash_token(&tok);
+        if let Ok(Some(rec)) = state.db.lookup_api_token(&hash) {
+            return Some(ResolvedAuth {
+                username: format!("token:{}", rec.name),
+                role: rec.role,
+                allowed_groups: rec.allowed_groups,
+                ephemeral: true,
+                token: Some(tok),
+                revoked_rx: None,
+                expires_at: None,
+            });
+        }
+    }
+    None
 }
 
 pub(crate) fn resolve_auth_req(
@@ -1254,6 +1279,11 @@ async fn api_update_device_meta(
                 .into_response();
         }
     }
+    let clean_channel = match req.rollout_channel.trim().to_ascii_lowercase().as_str() {
+        "canary" => "canary".to_string(),
+        "pinned" => "pinned".to_string(),
+        _ => "stable".to_string(),
+    };
     let payload = DeviceMetaReq {
         notes: req.notes.chars().take(500).collect(),
         tags: clean_tags,
@@ -1262,6 +1292,7 @@ async fn api_update_device_meta(
         auto_curtain: req.auto_curtain,
         auto_block_input: req.auto_block_input,
         auto_lock_on_disconnect: req.auto_lock_on_disconnect,
+        rollout_channel: clean_channel,
     };
     let Ok(json) = serde_json::to_string(&payload) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -1871,10 +1902,17 @@ async fn api_list_downloads(
         ),
         (
             "agent-linux-bin",
-            "Kestrel Host Agent (Linux Binary)",
+            "Kestrel Host Agent (Linux x86_64 Binary)",
             "Linux x86_64",
             "kestrel-agent-linux",
             "Standalone PipeWire/X11 + VAAPI/NVENC host daemon installed by the Linux .sh setup script.",
+        ),
+        (
+            "agent-linux-arm64-bin",
+            "Kestrel Host Agent (Linux ARM64 / Raspberry Pi)",
+            "Linux ARM64",
+            "kestrel-agent-linux-arm64",
+            "Native ARM64 host daemon for Raspberry Pi, Orange Pi, Ampere, and ARM64 Linux servers.",
         ),
     ];
 
@@ -2635,6 +2673,38 @@ async fn main() -> anyhow::Result<()> {
             post(api_upload_binary).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/api/audit-logs", get(api_audit_logs))
+        .route("/api/audit/verify", get(platform_api::api_audit_verify))
+        .route(
+            "/api/tokens",
+            get(platform_api::api_list_tokens).post(platform_api::api_create_token),
+        )
+        .route("/api/tokens/{id}", delete(platform_api::api_revoke_token))
+        .route(
+            "/api/approvals",
+            get(platform_api::api_list_approvals).post(platform_api::api_create_approval),
+        )
+        .route("/api/approvals/{id}", get(platform_api::api_get_approval))
+        .route(
+            "/api/approvals/{id}/decide",
+            post(platform_api::api_decide_approval),
+        )
+        .route(
+            "/api/settings/oidc",
+            get(platform_api::api_get_oidc_config).put(platform_api::api_put_oidc_config),
+        )
+        .route("/api/auth/passkeys", get(platform_api::api_list_passkeys))
+        .route(
+            "/api/auth/passkeys/register/begin",
+            post(platform_api::api_register_passkey_begin),
+        )
+        .route(
+            "/api/auth/passkeys/register/finish",
+            post(platform_api::api_register_passkey_finish),
+        )
+        .route(
+            "/api/auth/passkeys/{credential_id}",
+            delete(platform_api::api_delete_passkey),
+        )
         .route("/ws/agent", get(ws_agent_upgrade))
         .route("/ws/client", get(ws_client_upgrade))
         .layer(middleware::from_fn_with_state(

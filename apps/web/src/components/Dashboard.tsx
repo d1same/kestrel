@@ -43,6 +43,9 @@ import {
   LayoutGrid,
   List,
   ChevronRight,
+  Command,
+  Bot,
+  X,
 } from 'lucide-react';
 import { api, ApiError, setAuthToken } from '../lib/api';
 import {
@@ -55,6 +58,8 @@ import {
 } from '../lib/devicePrefs';
 import { buildAgentWsUrl, buildPublicBaseUrl, copyText } from '../lib/clipboard';
 import {
+  ApprovalRequestRecord,
+  AuditChainReport,
   AuditLogEntry,
   BrandingConfig,
   Capabilities,
@@ -65,6 +70,7 @@ import {
   UserRole,
 } from '../lib/types';
 import { SupportLinkModal } from './SupportLinkModal';
+import { CommandPalette } from './CommandPalette';
 import type { RmmBackgroundStatus } from './RmmPanel';
 
 const RemoteSessionView = lazy(() =>
@@ -179,13 +185,143 @@ export const Dashboard: React.FC<DashboardProps> = ({
     });
   };
 
-  const [activeSession, setActiveSession] = useState<{
+  type SessionEntry = {
+    key: string;
     device: DeviceSummary;
     initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat';
     initialMonitor?: number;
     pairingCode?: string;
     backgroundOnly?: boolean;
-  } | null>(null);
+  };
+  const [openSessions, setOpenSessions] = useState<SessionEntry[]>([]);
+  const [activeSessionKey, setActiveSessionKey] = useState<string | null>(null);
+  const activeSession = useMemo(
+    () => openSessions.find((s) => s.key === activeSessionKey) ?? null,
+    [openSessions, activeSessionKey]
+  );
+
+  const setActiveSession = useCallback(
+    (
+      next:
+        | Omit<SessionEntry, 'key'>
+        | null
+        | ((prev: SessionEntry | null) => Omit<SessionEntry, 'key'> | SessionEntry | null)
+    ) => {
+      if (typeof next === 'function') {
+        setOpenSessions((prevList) => {
+          const cur = prevList.find((s) => s.key === activeSessionKey) ?? null;
+          const res = next(cur);
+          if (!res) {
+            if (cur) setActiveSessionKey(null);
+            return cur ? prevList.filter((s) => s.key !== cur.key) : prevList;
+          }
+          const key = `${res.device.device_id}-${res.backgroundOnly ? 'bg' : 'desktop'}`;
+          const entry: SessionEntry = { ...res, key };
+          setActiveSessionKey(key);
+          const idx = prevList.findIndex((s) => s.key === key || (cur && s.key === cur.key));
+          if (idx >= 0) {
+            const copy = [...prevList];
+            copy[idx] = entry;
+            return copy;
+          }
+          return [...prevList, entry];
+        });
+        return;
+      }
+      if (!next) {
+        setActiveSessionKey(null);
+        return;
+      }
+      const key = `${next.device.device_id}-${next.backgroundOnly ? 'bg' : 'desktop'}`;
+      const entry: SessionEntry = { ...next, key };
+      setOpenSessions((prev) => {
+        const exists = prev.findIndex((s) => s.key === key);
+        if (exists >= 0) {
+          const copy = [...prev];
+          copy[exists] = entry;
+          return copy;
+        }
+        return [...prev, entry];
+      });
+      setActiveSessionKey(key);
+    },
+    [activeSessionKey]
+  );
+
+  const closeSessionTab = useCallback((key: string) => {
+    setOpenSessions((prev) => {
+      const next = prev.filter((s) => s.key !== key);
+      setActiveSessionKey((curKey) => {
+        if (curKey !== key) return curKey;
+        return next.length > 0 ? next[next.length - 1].key : null;
+      });
+      return next;
+    });
+  }, []);
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [approvals, setApprovals] = useState<ApprovalRequestRecord[]>([]);
+  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
+  const [auditChain, setAuditChain] = useState<AuditChainReport | null>(null);
+  const [verifyingChain, setVerifyingChain] = useState(false);
+
+  // Global Ctrl+K / Cmd+K Command Palette & periodic pending MCP approvals fetch
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  useEffect(() => {
+    if (role !== 'admin') return;
+    const loadApprovals = () => {
+      api.listApprovals().then(setApprovals).catch(() => {});
+    };
+    loadApprovals();
+    const t = window.setInterval(loadApprovals, 15_000);
+    return () => clearInterval(t);
+  }, [role]);
+
+  const pendingApprovals = useMemo(
+    () => approvals.filter((a) => a.status === 'pending'),
+    [approvals]
+  );
+
+  const handleDecideApproval = async (id: string, approve: boolean) => {
+    setDecidingApprovalId(id);
+    try {
+      const res = await api.decideApproval(id, approve);
+      showToast(approve ? `Approval executed (${res.status})` : 'Approval request rejected');
+      const next = await api.listApprovals();
+      setApprovals(next);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Approval action failed');
+    } finally {
+      setDecidingApprovalId(null);
+    }
+  };
+
+  const handleVerifyAuditChain = async () => {
+    setVerifyingChain(true);
+    try {
+      const rep = await api.verifyAuditChain();
+      setAuditChain(rep);
+      showToast(
+        rep.valid
+          ? `Audit chain verified ✓ (${rep.chained_entries}/${rep.total_entries} entries intact)`
+          : `Tampering detected at audit entry #${rep.first_broken_id}!`
+      );
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Chain verification failed');
+    } finally {
+      setVerifyingChain(false);
+    }
+  };
 
   const [editingMeta, setEditingMeta] = useState<{
     device: DeviceSummary;
@@ -196,6 +332,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     autoCurtain: boolean;
     autoBlockInput: boolean;
     autoLockOnDisconnect: boolean;
+    rolloutChannel: string;
     markAsThisPc: boolean;
   } | null>(null);
   const [manualLocalDeviceId, setManualLocalDeviceIdState] = useState<string | null>(() =>
@@ -1176,6 +1313,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </div>
 
                   <button
+                    type="button"
+                    onClick={() => setPaletteOpen(true)}
+                    className="px-2.5 py-1.5 rounded-md k-btn-secondary text-xs inline-flex items-center gap-1.5"
+                    title="Open Command Palette (Ctrl+K)"
+                  >
+                    <Command className="w-3.5 h-3.5 text-orange-400" />
+                    <span className="hidden sm:inline">Quick Jump</span>
+                    <kbd className="text-[10px] font-mono opacity-65">⌘K</kbd>
+                  </button>
+
+                  <button
                     onClick={() => refreshDevices(true)}
                     aria-label="Refresh devices"
                     title="Refresh devices"
@@ -1185,6 +1333,53 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* Human-in-the-Loop MCP Approval Queue Banner */}
+              {role === 'admin' && pendingApprovals.length > 0 && (
+                <div className="px-4 py-3 rounded-lg bg-cyan-500/10 border border-cyan-500/30 space-y-2 text-xs">
+                  <div className="flex items-center gap-2 text-cyan-300 font-semibold">
+                    <Bot className="w-4 h-4 shrink-0" />
+                    <span>
+                      {pendingApprovals.length} Pending AI / MCP Approval Request
+                      {pendingApprovals.length === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {pendingApprovals.slice(0, 4).map((apr) => (
+                      <div
+                        key={apr.id}
+                        className="flex flex-wrap items-center justify-between gap-2 bg-black/25 rounded-md px-3 py-2 border border-white/5"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-mono text-cyan-200 uppercase text-[10px] mr-2">
+                            {apr.action}
+                          </span>
+                          <strong className="text-[var(--k-text)]">{apr.device_name}</strong>
+                          <span className="text-[var(--k-text-muted)] ml-2">
+                            by {apr.requester} — {apr.reason || 'No reason provided'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            disabled={decidingApprovalId === apr.id}
+                            onClick={() => void handleDecideApproval(apr.id, true)}
+                            className="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-black font-semibold text-[11px] disabled:opacity-50"
+                          >
+                            Approve &amp; Run
+                          </button>
+                          <button
+                            disabled={decidingApprovalId === apr.id}
+                            onClick={() => void handleDecideApproval(apr.id, false)}
+                            className="px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 font-medium text-[11px] disabled:opacity-50"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Outdated Fleet Agents Banner (1-Click Update All) */}
               {outdatedOnlineDevices.length > 0 && (
@@ -1591,6 +1786,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                       autoCurtain: Boolean(d.auto_curtain),
                                       autoBlockInput: Boolean(d.auto_block_input),
                                       autoLockOnDisconnect: Boolean(d.auto_lock_on_disconnect),
+                                      rolloutChannel: d.rollout_channel || 'stable',
                                       markAsThisPc: manualLocalDeviceId === d.device_id,
                                     })
                                   }
@@ -1742,6 +1938,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                     autoCurtain: Boolean(d.auto_curtain),
                                     autoBlockInput: Boolean(d.auto_block_input),
                                     autoLockOnDisconnect: Boolean(d.auto_lock_on_disconnect),
+                                    rolloutChannel: d.rollout_channel || 'stable',
                                     markAsThisPc: manualLocalDeviceId === d.device_id,
                                   })
                                 }
@@ -2155,6 +2352,26 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     <RefreshCw className="w-3.5 h-3.5" />
                   </button>
                   <button
+                    onClick={() => void handleVerifyAuditChain()}
+                    disabled={verifyingChain}
+                    className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap inline-flex items-center gap-1.5 ${
+                      auditChain
+                        ? auditChain.valid
+                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                        : 'k-btn-secondary'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    {verifyingChain
+                      ? 'Verifying…'
+                      : auditChain
+                        ? auditChain.valid
+                          ? `Chain Verified (${auditChain.chained_entries})`
+                          : `Broken at #${auditChain.first_broken_id}`
+                        : 'Verify Hash Chain'}
+                  </button>
+                  <button
                     onClick={exportAuditCsv}
                     className="px-3 py-1.5 rounded-md k-btn-secondary text-xs font-medium whitespace-nowrap"
                   >
@@ -2506,6 +2723,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 />
                 <span className="font-medium text-[var(--k-text)]">Lock remote PC on disconnect</span>
               </label>
+              <div className="pt-1.5 border-t border-[var(--k-border-subtle)] flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-[var(--k-text)]">Update Rollout Ring</span>
+                <select
+                  value={editingMeta.rolloutChannel}
+                  onChange={(e) =>
+                    setEditingMeta({ ...editingMeta, rolloutChannel: e.target.value })
+                  }
+                  className="px-2.5 py-1 rounded-md k-input text-xs"
+                >
+                  <option value="stable">Stable (Production)</option>
+                  <option value="canary">Canary (Early Access)</option>
+                  <option value="pinned">Pinned (Manual Only)</option>
+                </select>
+              </div>
               <label className="flex items-start gap-2.5 text-xs cursor-pointer pt-1.5 border-t border-[var(--k-border-subtle)]">
                 <input
                   type="checkbox"
@@ -2554,6 +2785,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       auto_curtain: editingMeta.autoCurtain,
                       auto_block_input: editingMeta.autoBlockInput,
                       auto_lock_on_disconnect: editingMeta.autoLockOnDisconnect,
+                      rollout_channel: editingMeta.rolloutChannel,
                     });
                     setEditingMeta(null);
                     await refreshDevices(true);
@@ -2713,74 +2945,158 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       )}
 
-      {activeSession && (
-        <Suspense
-          fallback={
-            <div className="fixed inset-0 z-50 bg-[#090b0f] text-[#939cad] flex items-center justify-center gap-2.5 text-xs">
-              <span className="w-2 h-2 rounded-full bg-[var(--k-accent)] animate-pulse" />
-              Opening encrypted remote session…
-            </div>
-          }
-        >
-          <RemoteSessionView
-            key={`${activeSession.device.device_id}-${activeSession.backgroundOnly ? 'bg' : 'desktop'}`}
-            device={activeSession.device}
-            username={username}
-            allDevices={devices}
-            initialTab={activeSession.initialTab}
-            initialMonitor={activeSession.initialMonitor}
-            pairingCode={activeSession.pairingCode}
-            backgroundOnly={activeSession.backgroundOnly}
-            defaultCapabilities={policies?.default_capabilities}
-            onSwitchToDesktop={() =>
-              setActiveSession((prev) => {
-                if (!prev) return null;
-                if (isThisPc(prev.device)) {
-                  showToast(
-                    `Blocked: ${prev.device.name} is this computer — remote desktop is disabled to prevent mirror loops.`
-                  );
-                  return prev;
-                }
-                return { ...prev, backgroundOnly: false };
-              })
-            }
-            onSwitchDevice={(nextDevice) => {
-              if (isThisPc(nextDevice)) {
-                showToast(
-                  `Blocked: ${nextDevice.name} is this computer — cannot switch remote desktop to itself.`
-                );
-                return;
-              }
-              if (nextDevice.pairing_code_active) {
-                setActiveSession(null);
-                setPairingInput('');
-                setPairingPrompt({ device: nextDevice });
-              } else {
-                setActiveSession({ device: nextDevice });
-              }
-            }}
-            onDeviceMetaUpdated={(deviceId, patch) => {
-              setDevices((prev) =>
-                prev.map((d) => (d.device_id === deviceId ? { ...d, ...patch } : d))
-              );
-              setActiveSession((prev) =>
-                prev && prev.device.device_id === deviceId
-                  ? { ...prev, device: { ...prev.device, ...patch } }
-                  : prev
-              );
-            }}
-            onExit={() => {
-              try {
-                sessionStorage.removeItem('kestrel_active_session_v1');
-              } catch {
-                // ignore
-              }
-              setActiveSession(null);
-              refreshDevices(false);
-            }}
-          />
-        </Suspense>
+      {/* Global Ctrl+K Command Palette */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        devices={devices}
+        theme={theme}
+        onConnectDevice={(d, opts) => startConnect(d, opts?.initialTab, Boolean(opts?.backgroundOnly))}
+        onWakeDevice={(d) => void handleWol(d, true)}
+        onRebootDevice={(d) => void handleRebootDevice(d)}
+        onNavigate={(t) => {
+          setActiveSessionKey(null);
+          setNav(t);
+        }}
+        onNewSupportLink={() => {
+          setActiveSessionKey(null);
+          setShowSupportModal(true);
+        }}
+        onToggleTheme={onToggleTheme}
+      />
+
+      {/* Multi-Tab Live Session Bar (switch between Fleet + multiple live remote PCs in 0ms!) */}
+      {openSessions.length > 0 && (
+        <div className="fixed bottom-3 right-3 z-[75] flex items-center gap-1 px-1.5 py-1 rounded-xl bg-[#0b0e14]/92 backdrop-blur-md border border-white/12 shadow-2xl max-w-[calc(100vw-24px)] overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => setActiveSessionKey(null)}
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-medium inline-flex items-center gap-1.5 shrink-0 transition ${
+              activeSessionKey === null
+                ? 'bg-orange-500 text-black'
+                : 'text-slate-300 hover:bg-white/10'
+            }`}
+            title="Switch to Fleet Dashboard while keeping remote sessions alive"
+          >
+            <LayoutGrid className="w-3 h-3" />
+            Fleet
+          </button>
+          {openSessions.map((tab) => {
+            const isCurrent = tab.key === activeSessionKey;
+            return (
+              <div
+                key={tab.key}
+                className={`inline-flex items-center rounded-lg text-[11px] shrink-0 transition ${
+                  isCurrent
+                    ? 'bg-white/15 text-white border border-white/15'
+                    : 'text-slate-300 hover:bg-white/10'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => setActiveSessionKey(tab.key)}
+                  className="pl-2.5 pr-1.5 py-1 inline-flex items-center gap-1.5 max-w-[140px]"
+                  title={`Focus ${tab.device.name}`}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                  <span className="truncate font-medium">{tab.device.name}</span>
+                  {tab.backgroundOnly && (
+                    <span className="text-[9px] font-mono text-cyan-300">BG</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => closeSessionTab(tab.key)}
+                  className="p-1 mr-0.5 rounded hover:bg-rose-500/30 text-slate-400 hover:text-rose-300"
+                  title={`Disconnect ${tab.device.name}`}
+                  aria-label={`Close ${tab.device.name}`}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
       )}
+
+      {openSessions.map((sess) => {
+        const isVisible = sess.key === activeSessionKey;
+        return (
+          <div key={sess.key} className={isVisible ? 'block' : 'hidden'}>
+            <Suspense
+              fallback={
+                <div className="fixed inset-0 z-50 bg-[#090b0f] text-[#939cad] flex items-center justify-center gap-2.5 text-xs">
+                  <span className="w-2 h-2 rounded-full bg-[var(--k-accent)] animate-pulse" />
+                  Opening encrypted remote session…
+                </div>
+              }
+            >
+              <RemoteSessionView
+                device={sess.device}
+                username={username}
+                allDevices={devices}
+                initialTab={sess.initialTab}
+                initialMonitor={sess.initialMonitor}
+                pairingCode={sess.pairingCode}
+                backgroundOnly={sess.backgroundOnly}
+                defaultCapabilities={policies?.default_capabilities}
+                onSwitchToDesktop={() =>
+                  setOpenSessions((prev) =>
+                    prev.map((s) => {
+                      if (s.key !== sess.key) return s;
+                      if (isThisPc(s.device)) {
+                        showToast(
+                          `Blocked: ${s.device.name} is this computer — remote desktop is disabled to prevent mirror loops.`
+                        );
+                        return s;
+                      }
+                      const nextKey = `${s.device.device_id}-desktop`;
+                      setActiveSessionKey(nextKey);
+                      return { ...s, key: nextKey, backgroundOnly: false };
+                    })
+                  )
+                }
+                onSwitchDevice={(nextDevice) => {
+                  if (isThisPc(nextDevice)) {
+                    showToast(
+                      `Blocked: ${nextDevice.name} is this computer — cannot switch remote desktop to itself.`
+                    );
+                    return;
+                  }
+                  if (nextDevice.pairing_code_active) {
+                    setActiveSessionKey(null);
+                    setPairingInput('');
+                    setPairingPrompt({ device: nextDevice });
+                  } else {
+                    setActiveSession({ device: nextDevice });
+                  }
+                }}
+                onDeviceMetaUpdated={(deviceId, patch) => {
+                  setDevices((prev) =>
+                    prev.map((d) => (d.device_id === deviceId ? { ...d, ...patch } : d))
+                  );
+                  setOpenSessions((prev) =>
+                    prev.map((s) =>
+                      s.device.device_id === deviceId
+                        ? { ...s, device: { ...s.device, ...patch } }
+                        : s
+                    )
+                  );
+                }}
+                onExit={() => {
+                  try {
+                    sessionStorage.removeItem('kestrel_active_session_v1');
+                  } catch {
+                    // ignore
+                  }
+                  closeSessionTab(sess.key);
+                  refreshDevices(false);
+                }}
+              />
+            </Suspense>
+          </div>
+        );
+      })}
     </div>
   );
 };

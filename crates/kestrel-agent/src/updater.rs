@@ -58,7 +58,11 @@ pub fn platform_agent_filename() -> &'static str {
     {
         "kestrel-agent-macos"
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(all(not(any(target_os = "windows", target_os = "macos")), target_arch = "aarch64"))]
+    {
+        "kestrel-agent-linux-arm64"
+    }
+    #[cfg(all(not(any(target_os = "windows", target_os = "macos")), not(target_arch = "aarch64")))]
     {
         "kestrel-agent-linux"
     }
@@ -694,19 +698,25 @@ pub async fn check_and_apply_update(
             entry.filename, target_name
         ));
     }
-    // Optional pinned Ed25519 release signature verification when KESTREL_UPDATE_PUBKEY is configured
-    if let Ok(pinned_pub) = std::env::var("KESTREL_UPDATE_PUBKEY") {
-        if !pinned_pub.trim().is_empty() {
-            let sig = entry.signature_b64.as_deref().unwrap_or("");
-            let msg = format!(
-                "kestrel-update-v1|{}|{}|{}",
-                entry.version.as_deref().unwrap_or("0.0.0"),
-                target_name,
-                remote_sha
-            );
-            if verify_ed25519_b64(pinned_pub.trim(), msg.as_bytes(), sig).is_err() {
-                return UpdateOutcome::Skipped("Ed25519 update signature verification failed".into());
-            }
+    // Compile-time pinned Ed25519 release public key (takes precedence & cannot be disabled via env),
+    // falling back to runtime KESTREL_UPDATE_PUBKEY for self-hosted custom build keys.
+    let compiled_pub = option_env!("KESTREL_RELEASE_UPDATE_PUBKEY").unwrap_or("").trim();
+    let runtime_pub = std::env::var("KESTREL_UPDATE_PUBKEY").unwrap_or_default();
+    let effective_pub = if !compiled_pub.is_empty() {
+        compiled_pub
+    } else {
+        runtime_pub.trim()
+    };
+    if !effective_pub.is_empty() {
+        let sig = entry.signature_b64.as_deref().unwrap_or("");
+        let msg = format!(
+            "kestrel-update-v1|{}|{}|{}",
+            entry.version.as_deref().unwrap_or("0.0.0"),
+            target_name,
+            remote_sha
+        );
+        if verify_ed25519_b64(effective_pub, msg.as_bytes(), sig).is_err() {
+            return UpdateOutcome::Skipped("Ed25519 update signature verification failed".into());
         }
     }
     if let Some(sz) = entry.size_bytes {

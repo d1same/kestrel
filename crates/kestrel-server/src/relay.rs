@@ -1,4 +1,7 @@
-use crate::state::{ActiveSession, AppState, ConnectedAgent, OutgoingWs, RmmReply, WS_QUEUE_CAPACITY};
+use crate::state::{
+    ActiveSession, AppState, ConnectedAgent, OutgoingWs, RmmReply, WS_MEDIA_QUEUE_CAPACITY,
+    WS_QUEUE_CAPACITY,
+};
 use crate::webhooks::notify_webhook;
 use axum::extract::ws::{Message, WebSocket};
 use chrono::{DateTime, Duration, Utc};
@@ -160,11 +163,17 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                         if sess.device_id == *my_dev_id && sess.agent_conn_id == conn_id {
                             sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
                             let key = sess.key();
-                            match sess.client_tx.try_send(OutgoingWs::Binary(bytes)) {
+                            // Route binary media through the bounded 6-frame media lane so slow
+                            // links drop stale frames immediately instead of queueing 4-6s of lag!
+                            match sess.client_media_tx.try_send(OutgoingWs::Binary(bytes)) {
                                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                                     Some(key.clone())
                                 }
-                                _ => None,
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                    sess.media_dropped.fetch_add(1, Ordering::Relaxed);
+                                    None
+                                }
+                                Ok(()) => None,
                             }
                         } else {
                             None
@@ -460,7 +469,10 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                     SignalMessage::SessionAccept { ref session_id, .. }
                     | SignalMessage::SessionReject { ref session_id, .. }
                     | SignalMessage::RelayCiphertext { ref session_id, .. }
-                    | SignalMessage::SessionClose { ref session_id, .. } => {
+                    | SignalMessage::SessionClose { ref session_id, .. }
+                    | SignalMessage::RtcOffer { ref session_id, .. }
+                    | SignalMessage::RtcAnswer { ref session_id, .. }
+                    | SignalMessage::RtcIceCandidate { ref session_id, .. } => {
                         let Some(ref my_dev_id) = registered_device_id else {
                             break;
                         };
@@ -472,10 +484,14 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                             if matches!(msg, SignalMessage::RelayCiphertext { .. }) {
                                 sess.frames_relayed.fetch_add(1, Ordering::Relaxed);
                             }
-                            Some(sess.client_tx.clone())
+                            Some((
+                                sess.client_tx.clone(),
+                                sess.client_media_tx.clone(),
+                                Arc::clone(&sess.media_dropped),
+                            ))
                         });
 
-                        if let Some(client_tx) = forward {
+                        if let Some((client_tx, client_media_tx, media_dropped)) = forward {
                             if matches!(msg, SignalMessage::SessionAccept { .. }) {
                                 if let Some(mut ag) = state.agents.get_mut(my_dev_id) {
                                     ag.pairing_blind = false;
@@ -494,12 +510,16 @@ pub async fn handle_agent_ws(socket: WebSocket, state: Arc<AppState>, remote_ip:
                                         || channel == kestrel_proto::ChannelId::Audio as u8
                             );
                             let send_closed = if is_lossy_media {
-                                matches!(
-                                    client_tx.try_send(OutgoingWs::signal(msg)),
-                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
-                                )
+                                match client_media_tx.try_send(OutgoingWs::signal(msg)) {
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => true,
+                                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                        media_dropped.fetch_add(1, Ordering::Relaxed);
+                                        false
+                                    }
+                                    Ok(()) => false,
+                                }
                             } else {
-                                // Reliable channels (Files, Clipboard, Input, Control, Shell, Chat, Plugin)
+                                // Reliable channels (Files, Clipboard, Input, Control, Shell, Chat, Cursor, Plugin)
                                 // MUST propagate backpressure instead of silently dropping chunks/keyups!
                                 let res = tokio::time::timeout(
                                     std::time::Duration::from_secs(5),
@@ -633,16 +653,32 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
     let client_conn_id = NEXT_CLIENT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::channel::<OutgoingWs>(WS_QUEUE_CAPACITY);
+    let (media_tx, mut media_rx) = mpsc::channel::<OutgoingWs>(WS_MEDIA_QUEUE_CAPACITY);
 
     let mut writer = tokio::spawn(async move {
         let mut batch = Vec::with_capacity(8);
-        while let Some(first) = rx.recv().await {
+        loop {
             batch.clear();
+            // Always prioritize reliable control/input/cursor/file/shell frames over lossy media!
+            let first = tokio::select! {
+                biased;
+                msg = rx.recv() => match msg {
+                    Some(m) => m,
+                    None => break,
+                },
+                media = media_rx.recv() => match media {
+                    Some(m) => m,
+                    None => break,
+                },
+            };
             batch.push(first);
             while batch.len() < 8 {
-                match rx.try_recv() {
-                    Ok(next) => batch.push(next),
-                    Err(_) => break,
+                if let Ok(next) = rx.try_recv() {
+                    batch.push(next);
+                } else if let Ok(next) = media_rx.try_recv() {
+                    batch.push(next);
+                } else {
+                    break;
                 }
             }
             let mut write_failed = false;
@@ -963,7 +999,9 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                             client_conn_id,
                             agent_tx: agent_tx.clone(),
                             client_tx: tx.clone(),
+                            client_media_tx: media_tx.clone(),
                             frames_relayed: Arc::new(AtomicU64::new(0)),
+                            media_dropped: Arc::new(AtomicU64::new(0)),
                         };
                         match state.sessions.entry(session_id.clone()) {
                             Entry::Occupied(_) => {
@@ -1102,6 +1140,24 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
                         }
                     }
 
+                    SignalMessage::RtcOffer { ref session_id, .. }
+                    | SignalMessage::RtcAnswer { ref session_id, .. }
+                    | SignalMessage::RtcIceCandidate { ref session_id, .. } => {
+                        let sid = session_id.clone();
+                        if owned_sessions.contains(&sid) {
+                            let target_tx = state.sessions.get(&sid).and_then(|sess| {
+                                if sess.client_conn_id == client_conn_id {
+                                    Some(sess.agent_tx.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(agent_tx) = target_tx {
+                                let _ = agent_tx.try_send(OutgoingWs::signal(msg));
+                            }
+                        }
+                    }
+
                     SignalMessage::Ping { nonce } => {
                         let _ = tx.try_send(OutgoingWs::signal(SignalMessage::Pong { nonce }));
                     }
@@ -1125,6 +1181,7 @@ pub async fn handle_client_ws(socket: WebSocket, state: Arc<AppState>, auth: Cli
     }
 
     drop(tx);
+    drop(media_tx);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(250), &mut writer).await;
     writer.abort();
 }

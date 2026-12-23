@@ -17,6 +17,7 @@ import { api } from '../lib/api';
 import { buildAgentWsUrl, copyText } from '../lib/clipboard';
 import { AuthSessionView, BrandingConfig, UserRole, WebhookConfig } from '../lib/types';
 import { TeamAndBrandingSection } from './settings/TeamAndBrandingSection';
+import { SecurityPlatformSection } from './settings/SecurityPlatformSection';
 
 export const IDLE_LOCK_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 0, label: 'Never' },
@@ -650,11 +651,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       </section>
 
       {role === 'admin' && (
-        <TeamAndBrandingSection
-          currentUsername={username}
-          onBrandingUpdated={onBrandingUpdated}
-          onToast={onToast}
-        />
+        <>
+          <TeamAndBrandingSection
+            currentUsername={username}
+            onBrandingUpdated={onBrandingUpdated}
+            onToast={onToast}
+          />
+          <SecurityPlatformSection isAdmin />
+        </>
       )}
     </div>
   );

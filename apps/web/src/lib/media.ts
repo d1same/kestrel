@@ -151,6 +151,10 @@ export class WebCodecsH264Player {
     }
   }
 
+  get queueSize(): number {
+    return this.decoder?.decodeQueueSize ?? 0;
+  }
+
   close(): void {
     try {
       this.decoder?.close();
@@ -161,6 +165,26 @@ export class WebCodecsH264Player {
     this.configured = false;
     this.configuredCodec = '';
   }
+}
+
+const IMA_INDEX_TABLE = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+const IMA_STEP_TABLE = [
+  7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73,
+  80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494,
+  544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499,
+  2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+  11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+function decodeImaNibble(nibble: number, state: { pred: number; idx: number }): number {
+  const step = IMA_STEP_TABLE[state.idx];
+  let diff = step >> 3;
+  if (nibble & 4) diff += step;
+  if (nibble & 2) diff += step >> 1;
+  if (nibble & 1) diff += step >> 2;
+  state.pred = Math.max(-32768, Math.min(32767, nibble & 8 ? state.pred - diff : state.pred + diff));
+  state.idx = Math.max(0, Math.min(88, state.idx + IMA_INDEX_TABLE[nibble & 0x0f]));
+  return state.pred / 32768;
 }
 
 export class LowLatencyAudioPlayer {
@@ -190,28 +214,52 @@ export class LowLatencyAudioPlayer {
     this.activeSources.clear();
   }
 
-  playPcm16(pcmBytes: Uint8Array, sampleRate: number, channels: number): void {
+  playPcm16(pcmBytes: Uint8Array, sampleRate: number, channels: number, format = 0): void {
     if (!this.ctx || this.ctx.state !== 'running') return;
     // Cap per-frame audio payload (<= 256 KiB and <= 2s duration) to prevent main-thread stall / OOM
     if (pcmBytes.byteLength === 0 || pcmBytes.byteLength > 256 * 1024) return;
-    const chCount = Math.max(1, Math.min(2, channels));
-    const sampleCount = Math.floor(pcmBytes.byteLength / (2 * chCount));
-    if (sampleCount <= 0) return;
-
     const sr = Math.max(8000, Math.min(192000, Math.round(sampleRate || 48000)));
-    if (sampleCount / sr > 2.0) return;
     let buffer: AudioBuffer;
-    try {
-      buffer = this.ctx.createBuffer(chCount, sampleCount, sr);
-    } catch {
-      return;
-    }
-    const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
-    for (let ch = 0; ch < chCount; ch++) {
-      const out = buffer.getChannelData(ch);
-      for (let i = 0; i < sampleCount; i++) {
-        const s16 = view.getInt16((i * chCount + ch) * 2, true);
-        out[i] = s16 / 32768;
+
+    if (format === 1) {
+      // Kestrel 4:1 Stereo IMA-ADPCM: 6-byte header + 1 byte per subsequent stereo frame
+      if (pcmBytes.byteLength < 6) return;
+      const sampleCount = 1 + (pcmBytes.byteLength - 6);
+      if (sampleCount / sr > 2.0) return;
+      try {
+        buffer = this.ctx.createBuffer(2, sampleCount, sr);
+      } catch {
+        return;
+      }
+      const dv = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
+      const stL = { pred: dv.getInt16(0, true), idx: Math.max(0, Math.min(88, pcmBytes[2])) };
+      const stR = { pred: dv.getInt16(3, true), idx: Math.max(0, Math.min(88, pcmBytes[5])) };
+      const outL = buffer.getChannelData(0);
+      const outR = buffer.getChannelData(1);
+      outL[0] = stL.pred / 32768;
+      outR[0] = stR.pred / 32768;
+      for (let i = 6; i < pcmBytes.byteLength; i++) {
+        const b = pcmBytes[i];
+        const f = i - 5;
+        outL[f] = decodeImaNibble(b & 0x0f, stL);
+        outR[f] = decodeImaNibble((b >> 4) & 0x0f, stR);
+      }
+    } else {
+      const chCount = Math.max(1, Math.min(2, channels));
+      const sampleCount = Math.floor(pcmBytes.byteLength / (2 * chCount));
+      if (sampleCount <= 0 || sampleCount / sr > 2.0) return;
+      try {
+        buffer = this.ctx.createBuffer(chCount, sampleCount, sr);
+      } catch {
+        return;
+      }
+      const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
+      for (let ch = 0; ch < chCount; ch++) {
+        const out = buffer.getChannelData(ch);
+        for (let i = 0; i < sampleCount; i++) {
+          const s16 = view.getInt16((i * chCount + ch) * 2, true);
+          out[i] = s16 / 32768;
+        }
       }
     }
 

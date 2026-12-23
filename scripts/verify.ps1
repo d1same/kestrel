@@ -21,10 +21,12 @@ try {
     cargo test --workspace
     if ($LASTEXITCODE -ne 0) { Fail "cargo test failed (exit $LASTEXITCODE)" }
 
-    Step 3 "Web Frontend Production Build (apps/web)"
+    Step 3 "Web Frontend Unit Tests & Production Build (apps/web)"
     Push-Location apps\web
     try {
-        npm run build
+        node --experimental-strip-types --test tests\crypto.test.ts
+        if ($LASTEXITCODE -ne 0) { Fail "apps/web crypto unit tests failed (exit $LASTEXITCODE)" }
+        & npm.cmd run build
         if ($LASTEXITCODE -ne 0) { Fail "apps/web npm run build failed (exit $LASTEXITCODE)" }
     } finally {
         Pop-Location
@@ -105,7 +107,7 @@ fn main() {
     Write-Host "PASS: PowerShell installer AST clean (0 errors)" -ForegroundColor Green
 
     Step 6 "Binary Build & Agent CLI Smoke Checks"
-    cargo build -p kestrel-server -p kestrel-agent -p kestrel-quicksupport
+    cargo build -p kestrel-server -p kestrel-agent -p kestrel-quicksupport -p kestrel-mcp
     if ($LASTEXITCODE -ne 0) { Fail "cargo build failed (exit $LASTEXITCODE)" }
     .\target\debug\kestrel-agent.exe --check-permissions
     if ($LASTEXITCODE -ne 0) { Fail "kestrel-agent --check-permissions failed (exit $LASTEXITCODE)" }
@@ -214,7 +216,45 @@ fn main() {
             }
         }
         if (-not $drainedOk) { Fail "Offline queued job did not auto-execute cleanly after agent reconnect" }
-        Write-Host "PASS: Live RMM E2E verified (RBAC, Branding, Alerts, Cron, Offline Queue auto-drain, Software=$($sw.items.Count), Logs, Disk=$($dh.encryption_status), Export CSV)" -ForegroundColor Green
+
+        # 6. Tamper-Evident Audit Hash Chain + Scoped API Tokens + MCP Human-in-the-Loop Approval Execution
+        $chain = Invoke-RestMethod -Uri "$base/api/audit/verify" -Headers $adminHdr
+        if (-not $chain.valid -or $chain.chained_entries -lt 1) { Fail "Audit hash chain verification failed" }
+
+        $tokResp = Invoke-RestMethod -Uri "$base/api/tokens" -Method Post -Headers $adminHdr -ContentType "application/json" -Body (@{ name = "Verify MCP Bot"; role = "technician"; allowed_groups = @("Lab"); scopes = @("read", "mcp"); expires_in_days = 7 } | ConvertTo-Json)
+        if (-not $tokResp.token.StartsWith("ksl_tok_")) { Fail "Scoped API token missing ksl_tok_ prefix" }
+        $botHdr = @{ Authorization = "Bearer $($tokResp.token)" }
+        $botDevs = Invoke-RestMethod -Uri "$base/api/devices" -Headers $botHdr
+        if ($botDevs.Count -lt 1) { Fail "Scoped API token could not list allowed Lab devices" }
+
+        $apr = Invoke-RestMethod -Uri "$base/api/approvals" -Method Post -Headers $botHdr -ContentType "application/json" -Body (@{ action = "run_script"; device_id = $devId; payload_json = (@{ shell = "auto"; script = "echo kestrel_mcp_approval_ok"; timeout_secs = 30 } | ConvertTo-Json -Compress); reason = "Verify MCP human approval flow" } | ConvertTo-Json)
+        if ($apr.status -ne "pending") { Fail "Expected approval status='pending', got '$($apr.status)'" }
+        $decided = Invoke-RestMethod -Uri "$base/api/approvals/$($apr.id)/decide" -Method Post -Headers $adminHdr -ContentType "application/json" -Body (@{ approve = $true } | ConvertTo-Json)
+        if ($decided.status -ne "executed" -or ($decided.result.payload.stdout -notmatch "kestrel_mcp_approval_ok")) {
+            Fail "Approved MCP script did not execute cleanly on live agent"
+        }
+        Invoke-RestMethod -Uri "$base/api/tokens/$($tokResp.record.id)" -Method Delete -Headers $adminHdr | Out-Null
+        $tokRevoked = $false
+        try {
+            Invoke-RestMethod -Uri "$base/api/devices" -Headers $botHdr | Out-Null
+        } catch {
+            if ($_.Exception.Response.StatusCode.value__ -eq 401) { $tokRevoked = $true }
+        }
+        if (-not $tokRevoked) { Fail "Revoked API token was still accepted" }
+
+        # 7. Real Live E2EE Remote Session Handshake + E2EE Ping/Pong RTT + StreamStatus + Binary Input
+        $env:KESTREL_VERIFY_BASE = $base
+        $env:KESTREL_VERIFY_TOKEN = $setup.token
+        $env:KESTREL_VERIFY_DEVICE_ID = $devId
+        $env:KESTREL_VERIFY_DEVICE_PUB = $devs[0].public_key_b64
+        $liveSessOut = node --experimental-strip-types apps\web\tests\live-session-e2e.ts 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host $liveSessOut -ForegroundColor Red
+            Fail "Live E2EE remote session E2E probe failed (exit $LASTEXITCODE)"
+        }
+        Write-Host "PASS: $liveSessOut" -ForegroundColor Green
+
+        Write-Host "PASS: Live RMM + Security E2E verified (RBAC, Branding, Alerts, Cron, Offline Queue, Audit Chain=$($chain.chained_entries), Scoped API Tokens, MCP Human Approval=$($apr.id), Software=$($sw.items.Count), Logs, Disk=$($dh.encryption_status), Export CSV)" -ForegroundColor Green
     } finally {
         if ($agent -and !$agent.HasExited) { Stop-Process -Id $agent.Id -Force }
         if ($srv -and !$srv.HasExited) { Stop-Process -Id $srv.Id -Force }

@@ -51,6 +51,7 @@ static BOUNDS_CACHE: OnceLock<Mutex<Option<BoundsCacheEntry>>> = OnceLock::new()
 /// Free the cached Win32 DIBSection bitmap when no remote streaming session is active,
 /// returning idle agent memory immediately to ~20-35 MB.
 pub fn release_gdi_scratch() {
+    crate::dxgi_capture::release_dxgi();
     #[cfg(windows)]
     {
         if let Some(lock) = CAPTURE_LOCK.get() {
@@ -441,6 +442,75 @@ fn capture_windows_gdi_reuse(
     let h = orig_h as i32;
     if w <= 0 || h <= 0 {
         anyhow::bail!("invalid monitor dimensions {}x{}", w, h);
+    }
+
+    // Prefer native Windows DXGI Desktop Duplication GPU capture (0-CPU idle wait, zero GDI BitBlt).
+    // Automatically falls back to Win32 GDI BitBlt on Winlogon/UAC or virtual all-monitors desktop.
+    if keep_scratch {
+        match crate::dxgi_capture::try_capture_dxgi((x, y, orig_w, orig_h), skip_if_unchanged) {
+            crate::dxgi_capture::DxgiFrameResult::Unchanged => {
+                return Ok(CaptureOutcome::Unchanged {
+                    reuse_buf: reuse_rgb,
+                });
+            }
+            crate::dxgi_capture::DxgiFrameResult::Captured { bgra, width, height }
+                if width == orig_w && height == orig_h && !is_bgra_all_black(&bgra) =>
+            {
+                let bgra_hash = fast_frame_hash(&bgra);
+                if skip_if_unchanged && prev_bgra_hash == Some(bgra_hash) {
+                    return Ok(CaptureOutcome::Unchanged {
+                        reuse_buf: reuse_rgb,
+                    });
+                }
+                let tw = target_w as usize;
+                let th = target_h as usize;
+                let ow = orig_w as usize;
+                let oh = orig_h as usize;
+                reuse_rgb.resize(tw * th * 3, 0);
+                if tw == ow && th == oh {
+                    let (dst_chunks, _) = reuse_rgb.as_chunks_mut::<3>();
+                    let (src_chunks, _) = bgra.as_chunks::<4>();
+                    for (dst, src) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                    }
+                } else {
+                    let x_step = (ow << 16) / tw;
+                    let y_step = (oh << 16) / th;
+                    let mut sy_fp = 0usize;
+                    for ty in 0..th {
+                        let sy = (sy_fp >> 16).min(oh - 1);
+                        let src_row = &bgra[sy * ow * 4..(sy + 1) * ow * 4];
+                        let dst_row = &mut reuse_rgb[ty * tw * 3..(ty + 1) * tw * 3];
+                        let mut sx_fp = 0usize;
+                        for tx in 0..tw {
+                            let sx = ((sx_fp >> 16).min(ow - 1)) * 4;
+                            let di = tx * 3;
+                            dst_row[di] = src_row[sx + 2];
+                            dst_row[di + 1] = src_row[sx + 1];
+                            dst_row[di + 2] = src_row[sx];
+                            sx_fp += x_step;
+                        }
+                        sy_fp += y_step;
+                    }
+                }
+                let hash = fast_frame_hash(&reuse_rgb);
+                let rgb = RgbImage::from_raw(target_w, target_h, reuse_rgb)
+                    .context("construct RgbImage from DXGI staging texture")?;
+                return Ok(CaptureOutcome::Frame {
+                    frame: RawCapturedImage {
+                        rgb,
+                        width: target_w,
+                        height: target_h,
+                        hash,
+                        is_headless_fallback: false,
+                    },
+                    bgra_hash,
+                });
+            }
+            _ => {}
+        }
     }
 
     // Input desktop sync is already handled once per frame in `capture_monitor_internal`.

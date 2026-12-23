@@ -52,7 +52,11 @@ import {
   Minus,
   ArrowLeftRight,
 } from 'lucide-react';
-import { E2eeRemoteSession } from '../lib/session';
+import { E2eeRemoteSession, E2eeTelemetryStats } from '../lib/session';
+import {
+  SessionTelemetryOverlay,
+  StreamCapabilityStatus,
+} from './SessionTelemetryOverlay';
 import { api } from '../lib/api';
 import {
   isLocalComputer,
@@ -237,7 +241,46 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [quality, setQuality] = useState<QualityKey>(savedDevicePrefs.quality ?? 'smooth');
   const [fps, setFps] = useState<number>(0);
   const [bitrateKbps, setBitrateKbps] = useState<number>(0);
-  const [latencyMs, setLatencyMs] = useState<number>(device.latency_ms ?? 12);
+  const [latencyMs, setLatencyMs] = useState<number | null>(device.latency_ms ?? null);
+  const [e2eeTelemetry, setE2eeTelemetry] = useState<E2eeTelemetryStats | null>(null);
+  const [streamStatus, setStreamStatus] = useState<StreamCapabilityStatus | null>(null);
+  const [showTelemetry, setShowTelemetry] = useState<boolean>(false);
+  const [remoteCursorCss, setRemoteCursorCss] = useState<string>('default');
+  const [pointerLocked, setPointerLocked] = useState<boolean>(false);
+  const lastFrameIdRef = useRef<number>(0);
+  const fpsRef = useRef<number>(0);
+  fpsRef.current = fps;
+  const latencyMsRef = useRef<number>(0);
+
+  // Sync Pointer Lock state, Ctrl+Shift+I telemetry overlay hotkey, and periodic ABR ViewerFeedback
+  useEffect(() => {
+    const onLockChange = () => {
+      setPointerLocked(document.pointerLockElement === canvasRef.current);
+    };
+    const onKeyToggle = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyI') {
+        e.preventDefault();
+        setShowTelemetry((v) => !v);
+      }
+    };
+    document.addEventListener('pointerlockchange', onLockChange);
+    window.addEventListener('keydown', onKeyToggle);
+    const abrTimer = window.setInterval(() => {
+      const s = sessionRef.current;
+      if (!s || status !== 'connected') return;
+      s.sendViewerFeedback(
+        lastFrameIdRef.current,
+        h264PlayerRef.current?.queueSize ?? 0,
+        fpsRef.current,
+        latencyMsRef.current
+      );
+    }, 1200);
+    return () => {
+      document.removeEventListener('pointerlockchange', onLockChange);
+      window.removeEventListener('keydown', onKeyToggle);
+      clearInterval(abrTimer);
+    };
+  }, [status]);
   const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
   const [frameSize, setFrameSize] = useState<{ w: number; h: number }>({ w: 1920, h: 1080 });
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
@@ -799,10 +842,57 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const activeCodecRef = useRef<string>('4:4:4');
   const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const decodingRef = useRef<boolean>(false);
+  const frameWorkerRef = useRef<Worker | null>(null);
+  const frameWorkerSeqRef = useRef<number>(0);
+  const frameWorkerPendingRef = useRef<Map<number, (bmp: ImageBitmap | null) => void>>(new Map());
   const pendingImageFrameRef = useRef<{ bytes: Uint8Array<ArrayBuffer>; mime: string } | null>(
     null
   );
   const paintChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    if (typeof Worker === 'undefined') return;
+    let w: Worker | null = null;
+    try {
+      w = new Worker(new URL('../workers/frameDecoder.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      w.onmessage = (ev: MessageEvent<{ id: number; bitmap: ImageBitmap | null }>) => {
+        const cb = frameWorkerPendingRef.current.get(ev.data.id);
+        if (cb) {
+          frameWorkerPendingRef.current.delete(ev.data.id);
+          cb(ev.data.bitmap);
+        } else {
+          ev.data.bitmap?.close();
+        }
+      };
+      frameWorkerRef.current = w;
+    } catch {
+      frameWorkerRef.current = null;
+    }
+    return () => {
+      for (const cb of frameWorkerPendingRef.current.values()) cb(null);
+      frameWorkerPendingRef.current.clear();
+      w?.terminate();
+      frameWorkerRef.current = null;
+    };
+  }, []);
+
+  const decodeBitmapOffThread = (bytes: Uint8Array<ArrayBuffer>, mime: string): Promise<ImageBitmap> => {
+    const w = frameWorkerRef.current;
+    if (w) {
+      return new Promise<ImageBitmap>((resolve, reject) => {
+        const id = ++frameWorkerSeqRef.current;
+        const copy = bytes.slice().buffer;
+        frameWorkerPendingRef.current.set(id, (bmp) => {
+          if (bmp) resolve(bmp);
+          else reject(new Error('worker decode failed'));
+        });
+        w.postMessage({ id, bytes: copy, mime }, [copy]);
+      });
+    }
+    return createImageBitmap(new Blob([bytes], { type: mime }));
+  };
   const frameEpochRef = useRef<number>(0);
   const pendingMouseRef = useRef<{ x: number; y: number } | null>(null);
   const lastMouseSendRef = useRef<number>(0);
@@ -1348,12 +1438,20 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         },
         onLatency: (ms) => {
           if (cancelled) return;
+          latencyMsRef.current = ms;
           setLatencyMs(ms);
           const nextHist = [...latencyHistoryRef.current.slice(-29), ms];
           latencyHistoryRef.current = nextHist;
-          // Avoid re-rendering the entire session view every 3s unless the Info sparkline is visible
-          if (infoTabVisibleRef.current) {
+          // Avoid re-rendering the entire session view unless Info sparkline or Telemetry HUD is visible
+          if (infoTabVisibleRef.current || showTelemetry) {
             setLatencyHistory(nextHist);
+          }
+        },
+        onTelemetry: (stats) => {
+          if (cancelled) return;
+          setE2eeTelemetry(stats);
+          if (stats.videoBackend) {
+            setActiveCodecLabel(stats.videoBackend);
           }
         },
         onPayload: (_channel, payload) => {
@@ -1700,8 +1798,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     decodingRef.current = true;
     const myEpoch = frameEpochRef.current;
 
-    const blob = new Blob([next.bytes], { type: next.mime });
-    const bmpPromise = createImageBitmap(blob);
+    const bmpPromise = decodeBitmapOffThread(next.bytes, next.mime);
     paintChainRef.current = paintChainRef.current
       .then(async () => {
         const bmp = await bmpPromise;
@@ -1742,6 +1839,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     switch (payload.kind) {
       case 'video_frame': {
         frameCounterRef.current += 1;
+        lastFrameIdRef.current = payload.frame_id;
         if (
           frameSizeRef.current.w !== payload.width ||
           frameSizeRef.current.h !== payload.height
@@ -1794,8 +1892,49 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         audioPlayerRef.current?.playPcm16(
           payload.pcm_bytes,
           payload.sample_rate,
-          payload.channels
+          payload.channels,
+          payload.format ?? 0
         );
+        break;
+      }
+      case 'stream_status': {
+        setStreamStatus({
+          videoBackend: payload.video_backend,
+          audioBackend: payload.audio_backend,
+          hwH264Available: payload.hw_h264_available,
+          audioAvailable: payload.audio_available,
+          note: payload.note,
+        });
+        break;
+      }
+      case 'cursor_update': {
+        if (!payload.visible) {
+          setRemoteCursorCss('none');
+        } else if (payload.css_kind === 'custom' && payload.rgba_png_b64) {
+          setRemoteCursorCss(
+            `url(data:image/png;base64,${payload.rgba_png_b64}) ${payload.hotspot_x} ${payload.hotspot_y}, default`
+          );
+        } else {
+          const allowedCss = new Set([
+            'default',
+            'text',
+            'pointer',
+            'wait',
+            'progress',
+            'crosshair',
+            'ew-resize',
+            'ns-resize',
+            'nwse-resize',
+            'nesw-resize',
+            'move',
+            'not-allowed',
+            'help',
+            'grab',
+            'grabbing',
+            'none',
+          ]);
+          setRemoteCursorCss(allowedCss.has(payload.css_kind) ? payload.css_kind : 'default');
+        }
         break;
       }
       case 'file_list_resp': {
@@ -2202,13 +2341,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     const sess = sessionRef.current;
     if (!sess) return;
 
+    // Pointer Lock Relative Mouse Mode (3D viewports, CAD, games) -> compact binary MouseDelta
+    if (document.pointerLockElement === canvasRef.current) {
+      if (e.movementX !== 0 || e.movementY !== 0) {
+        sess.sendBinaryMouseDelta(e.movementX, e.movementY);
+      }
+      return;
+    }
+
     // Coalesce high-frequency browser pointer events to ~83 Hz (12ms) with WebSocket backpressure guard
     const now = performance.now();
     const elapsed = now - lastMouseSendRef.current;
     if (elapsed >= 12 && sess.bufferedAmount < 64_000) {
       clearPendingMouseMove();
       lastMouseSendRef.current = now;
-      sess.sendPayload(ChannelId.Input, { kind: 'mouse_move', x, y });
+      sess.sendBinaryMouseMove(x, y);
     } else {
       pendingMouseRef.current = { x, y };
       if (mouseTimerRef.current === null) {
@@ -2219,7 +2366,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           const s = sessionRef.current;
           if (pt && s && s.bufferedAmount < 64_000) {
             lastMouseSendRef.current = performance.now();
-            s.sendPayload(ChannelId.Input, { kind: 'mouse_move', x: pt.x, y: pt.y });
+            s.sendBinaryMouseMove(pt.x, pt.y);
           }
         }, Math.max(4, 12 - elapsed));
       }
@@ -3798,8 +3945,15 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             />
             <span className="max-w-[92px] sm:max-w-[160px] truncate">{device.name}</span>
             {status === 'connected' && (
-              <span className="hidden md:inline text-[10px] font-mono tabular-nums text-[#7b8597]">
-                {latencyMs}ms
+              <span
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowTelemetry((v) => !v);
+                }}
+                className="hidden md:inline text-[10px] font-mono tabular-nums text-[#7b8597] hover:text-cyan-300 cursor-pointer"
+                title="Click for live E2EE pipeline telemetry (Ctrl+Shift+I)"
+              >
+                {latencyMs !== null ? `${latencyMs}ms` : '—'}
               </span>
             )}
             <ChevronDown
@@ -3867,6 +4021,42 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               <Crosshair className="w-3.5 h-3.5" />
             </button>
           )}
+          {!isTouchDevice && status === 'connected' && !viewOnly && (
+            <button
+              onClick={() => {
+                if (document.pointerLockElement === canvasRef.current) {
+                  document.exitPointerLock?.();
+                } else {
+                  canvasRef.current?.requestPointerLock?.();
+                }
+              }}
+              className={`h-7 w-7 rounded-md inline-flex items-center justify-center shrink-0 transition ${
+                pointerLocked
+                  ? 'bg-cyan-500/25 text-cyan-300'
+                  : 'k-hud-btn text-[#8f98a8] hover:text-white'
+              }`}
+              title={
+                pointerLocked
+                  ? 'Relative Pointer Lock Active (Esc to release)'
+                  : 'Lock Pointer (Relative Mouse for 3D / CAD / Games)'
+              }
+              aria-label="Toggle Pointer Lock"
+            >
+              <MousePointer2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            onClick={() => setShowTelemetry((v) => !v)}
+            className={`h-7 w-7 rounded-md inline-flex items-center justify-center shrink-0 transition ${
+              showTelemetry
+                ? 'bg-cyan-500/20 text-cyan-300'
+                : 'k-hud-btn text-[#8f98a8] hover:text-white'
+            }`}
+            title="Live E2EE Pipeline Telemetry (Ctrl+Shift+I)"
+            aria-label="Toggle Telemetry Overlay"
+          >
+            <Activity className="w-3.5 h-3.5" />
+          </button>
 
           <div className="h-4 w-px bg-white/[0.09] mx-1 shrink-0 hidden sm:block" />
 
@@ -4074,7 +4264,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               </div>
               <div>
                 <div className="text-[9px] uppercase tracking-wider text-[var(--k-text-subtle)]">Ping</div>
-                <div className="text-[var(--k-text)] font-semibold text-[11px]">{latencyMs}ms</div>
+                <div className="text-[var(--k-text)] font-semibold text-[11px]">
+                  {latencyMs !== null ? `${latencyMs}ms` : '—'}
+                </div>
               </div>
               <div>
                 <div className="text-[9px] uppercase tracking-wider text-[var(--k-text-subtle)]">Rate</div>
@@ -4879,14 +5071,29 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               onTouchCancel={handleCanvasTouchEnd}
               onKeyDown={(e) => handleCanvasKey(e, true)}
               onKeyUp={(e) => handleCanvasKey(e, false)}
-              style={{ width: `${displayDims.w}px`, height: `${displayDims.h}px` }}
+              style={{
+                width: `${displayDims.w}px`,
+                height: `${displayDims.h}px`,
+                cursor: laserMode ? 'crosshair' : remoteCursorCss,
+              }}
               className={`block border-0 rounded-none focus:outline-none touch-none ${
-                laserMode ? 'cursor-crosshair' : ''
-              } ${
                 status === 'connected' || (hasConnectedOnceRef.current && status !== 'error')
                   ? 'block'
                   : 'hidden'
               }`}
+            />
+            <SessionTelemetryOverlay
+              open={showTelemetry}
+              onClose={() => setShowTelemetry(false)}
+              telemetry={e2eeTelemetry}
+              streamStatus={streamStatus}
+              fps={fps}
+              bitrateKbps={bitrateKbps}
+              latencyHistory={latencyHistory}
+              resolution={frameSize}
+              preferH264={QUALITY_PRESETS[quality].prefer_hw_h264}
+              audioEnabled={audioEnabled}
+              pointerLocked={pointerLocked}
             />
             {/* High-Contrast Software Pointer Overlay for Mobile / Tablet / Foldable Touch Control */}
             {showSoftwareCursor && !laserMode && status === 'connected' && (

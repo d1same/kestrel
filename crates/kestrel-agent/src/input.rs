@@ -24,6 +24,7 @@ fn try_create_enigo() -> Option<Enigo> {
 #[derive(Debug)]
 enum InputCommand {
     MouseMove { monitor_idx: u32, nx: f32, ny: f32 },
+    MouseDelta { dx: i32, dy: i32 },
     MouseButton { monitor_idx: u32, button: MouseBtn, pressed: bool, nx: f32, ny: f32 },
     MouseWheel { dx: i32, dy: i32 },
     KeyEvent {
@@ -231,6 +232,11 @@ impl InputController {
         let _ = self.tx.send(InputCommand::MouseMove { monitor_idx, nx, ny });
     }
 
+    /// Relative mouse delta for Pointer Lock (3D apps, CAD, games).
+    pub fn mouse_delta(&self, dx: i32, dy: i32) {
+        let _ = self.tx.send(InputCommand::MouseDelta { dx, dy });
+    }
+
     pub fn mouse_button(&self, monitor_idx: u32, button: MouseBtn, pressed: bool, nx: f32, ny: f32) {
         let _ = self.tx.send(InputCommand::MouseButton {
             monitor_idx,
@@ -385,6 +391,21 @@ fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
                     }
                 }
                 move_abs(e, monitor_idx, nx, ny);
+            }
+            InputCommand::MouseDelta { mut dx, mut dy } => {
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        InputCommand::MouseDelta { dx: x2, dy: y2 } => {
+                            dx = dx.saturating_add(x2);
+                            dy = dy.saturating_add(y2);
+                        }
+                        other => {
+                            deferred = Some(other);
+                            break;
+                        }
+                    }
+                }
+                move_rel(e, dx, dy);
             }
             InputCommand::MouseButton {
                 monitor_idx,
@@ -623,6 +644,42 @@ fn move_abs(enigo: &mut Enigo, monitor_idx: u32, nx: f32, ny: f32) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn move_rel(enigo: &mut Enigo, dx: i32, dy: i32) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    let dx = dx.clamp(-2000, 2000);
+    let dy = dy.clamp(-2000, 2000);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = enigo;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+        };
+        unsafe {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enigo.move_mouse(dx, dy, Coordinate::Rel);
     }
 }
 
@@ -1809,6 +1866,40 @@ mod macos_input {
             }
         }
 
+        fn move_rel(&mut self, dx: i32, dy: i32) {
+            if dx == 0 && dy == 0 {
+                return;
+            }
+            let dx = dx.clamp(-2000, 2000) as f64;
+            let dy = dy.clamp(-2000, 2000) as f64;
+            self.last_x += dx;
+            self.last_y += dy;
+            let pt = CGPoint {
+                x: self.last_x,
+                y: self.last_y,
+            };
+            let (ev_type, btn) = if self.pressed_buttons & 1 != 0 {
+                (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+            } else if self.pressed_buttons & 2 != 0 {
+                (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+            } else if self.pressed_buttons & 4 != 0 {
+                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+            } else {
+                (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+            };
+            let src = self.ensure_source();
+            unsafe {
+                let ev = CGEventCreateMouseEvent(src, ev_type, pt, btn);
+                if !ev.is_null() {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx.round() as i64);
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy.round() as i64);
+                    CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev.cast());
+                }
+            }
+        }
+
         fn mouse_button(
             &mut self,
             monitor_idx: u32,
@@ -1881,6 +1972,40 @@ mod macos_input {
             }
         }
 
+        fn move_rel(&mut self, dx: i32, dy: i32) {
+            if dx == 0 && dy == 0 {
+                return;
+            }
+            let dx = dx.clamp(-2000, 2000) as f64;
+            let dy = dy.clamp(-2000, 2000) as f64;
+            self.last_x += dx;
+            self.last_y += dy;
+            let pt = CGPoint {
+                x: self.last_x,
+                y: self.last_y,
+            };
+            let (ev_type, btn) = if self.pressed_buttons & 1 != 0 {
+                (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+            } else if self.pressed_buttons & 2 != 0 {
+                (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+            } else if self.pressed_buttons & 4 != 0 {
+                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+            } else {
+                (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+            };
+            let src = self.ensure_source();
+            unsafe {
+                let ev = CGEventCreateMouseEvent(src, ev_type, pt, btn);
+                if !ev.is_null() {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx.round() as i64);
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy.round() as i64);
+                    CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev.cast());
+                }
+            }
+        }
+
         fn scroll(&mut self, dx: i32, dy: i32) {
             let v = -dy.clamp(-10, 10);
             let h = -dx.clamp(-10, 10);
@@ -1898,6 +2023,40 @@ mod macos_input {
                     0,
                 );
                 if !ev.is_null() {
+                    CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev.cast());
+                }
+            }
+        }
+
+        fn move_rel(&mut self, dx: i32, dy: i32) {
+            if dx == 0 && dy == 0 {
+                return;
+            }
+            let dx = dx.clamp(-2000, 2000) as f64;
+            let dy = dy.clamp(-2000, 2000) as f64;
+            self.last_x += dx;
+            self.last_y += dy;
+            let pt = CGPoint {
+                x: self.last_x,
+                y: self.last_y,
+            };
+            let (ev_type, btn) = if self.pressed_buttons & 1 != 0 {
+                (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+            } else if self.pressed_buttons & 2 != 0 {
+                (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+            } else if self.pressed_buttons & 4 != 0 {
+                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+            } else {
+                (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+            };
+            let src = self.ensure_source();
+            unsafe {
+                let ev = CGEventCreateMouseEvent(src, ev_type, pt, btn);
+                if !ev.is_null() {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx.round() as i64);
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy.round() as i64);
                     CGEventSetFlags(ev, self.flags | FLAG_NON_COALESCED);
                     CGEventPost(K_CG_HID_EVENT_TAP, ev);
                     CFRelease(ev.cast());
@@ -2323,6 +2482,21 @@ mod macos_input {
                         }
                     }
                     state.move_abs(monitor_idx, nx, ny);
+                }
+                InputCommand::MouseDelta { mut dx, mut dy } => {
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            InputCommand::MouseDelta { dx: x2, dy: y2 } => {
+                                dx = dx.saturating_add(x2);
+                                dy = dy.saturating_add(y2);
+                            }
+                            other => {
+                                deferred = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    state.move_rel(dx, dy);
                 }
                 InputCommand::MouseButton {
                     monitor_idx,

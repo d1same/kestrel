@@ -23,6 +23,9 @@ impl OutgoingWs {
 pub type WsSender = mpsc::Sender<OutgoingWs>;
 
 pub const WS_QUEUE_CAPACITY: usize = 256;
+/// Small bounded low-latency media lane per client so Wi-Fi/mobile congestion never queues
+/// 4-6 seconds of stale video in the relay!
+pub const WS_MEDIA_QUEUE_CAPACITY: usize = 6;
 
 #[derive(Clone)]
 pub struct ConnectedAgent {
@@ -55,7 +58,9 @@ pub struct ActiveSession {
     pub client_conn_id: u64,
     pub agent_tx: WsSender,
     pub client_tx: WsSender,
+    pub client_media_tx: WsSender,
     pub frames_relayed: Arc<std::sync::atomic::AtomicU64>,
+    pub media_dropped: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -121,6 +126,7 @@ pub struct StoredDeviceMeta {
     pub auto_curtain: bool,
     pub auto_block_input: bool,
     pub auto_lock_on_disconnect: bool,
+    pub rollout_channel: String,
 }
 
 pub fn is_private_lan_ip(raw: &str) -> bool {
@@ -192,6 +198,11 @@ impl AppState {
                         auto_curtain: meta.auto_curtain,
                         auto_block_input: meta.auto_block_input,
                         auto_lock_on_disconnect: meta.auto_lock_on_disconnect,
+                        rollout_channel: if meta.rollout_channel.is_empty() {
+                            "stable".into()
+                        } else {
+                            meta.rollout_channel
+                        },
                     },
                 );
             }
@@ -230,6 +241,11 @@ impl AppState {
                     auto_curtain: meta.auto_curtain,
                     auto_block_input: meta.auto_block_input,
                     auto_lock_on_disconnect: meta.auto_lock_on_disconnect,
+                    rollout_channel: if meta.rollout_channel.is_empty() {
+                        "stable".into()
+                    } else {
+                        meta.rollout_channel
+                    },
                 },
             );
         }
@@ -293,6 +309,11 @@ impl AppState {
                             .get("auto_lock_on_disconnect")
                             .and_then(|b| b.as_bool())
                             .unwrap_or(false);
+                        let rollout_channel = v
+                            .get("rollout_channel")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("stable")
+                            .to_string();
                         map.insert(
                             dev_id.to_string(),
                             StoredDeviceMeta {
@@ -303,6 +324,7 @@ impl AppState {
                                 auto_curtain,
                                 auto_block_input,
                                 auto_lock_on_disconnect,
+                                rollout_channel,
                             },
                         );
                     }
@@ -382,6 +404,8 @@ impl AppState {
             .send(OutgoingWs::signal(SignalMessage::RmmRequest {
                 request_id: req_id.clone(),
                 op,
+                operator_pub_b64: None,
+                operator_sig_b64: None,
             }))
             .await
             .is_err()

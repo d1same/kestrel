@@ -87,6 +87,7 @@ pub enum ChannelId {
     Telemetry = 0x07,
     Annotation = 0x08,
     Chat = 0x09,
+    Cursor = 0x0A,
     Plugin = 0x80,
 }
 
@@ -103,6 +104,7 @@ impl ChannelId {
             0x07 => Some(Self::Telemetry),
             0x08 => Some(Self::Annotation),
             0x09 => Some(Self::Chat),
+            0x0A => Some(Self::Cursor),
             0x80 => Some(Self::Plugin),
             _ => None,
         }
@@ -189,6 +191,12 @@ pub struct DeviceSummary {
     pub auto_block_input: bool,
     #[serde(default)]
     pub auto_lock_on_disconnect: bool,
+    #[serde(default = "default_rollout_channel")]
+    pub rollout_channel: String,
+}
+
+fn default_rollout_channel() -> String {
+    "stable".into()
 }
 
 /// Messages sent over the signaling WebSocket between Agent <-> Server <-> Controller.
@@ -268,9 +276,15 @@ pub enum SignalMessage {
         action: String,
     },
     /// Authenticated out-of-band Fleet RMM request (Patch Management, Services, Saved Scripts).
+    /// Supports optional operator Ed25519 zero-trust signatures (`operator_pub_b64`, `operator_sig_b64`)
+    /// so hardened agents reject unsigned server commands even if the relay server is compromised.
     RmmRequest {
         request_id: String,
         op: RmmOp,
+        #[serde(default)]
+        operator_pub_b64: Option<String>,
+        #[serde(default)]
+        operator_sig_b64: Option<String>,
     },
     /// Result of a Fleet RMM request sent back by a Permanent Host Agent.
     RmmResponse {
@@ -279,12 +293,25 @@ pub enum SignalMessage {
         payload_json: String,
         error: Option<String>,
     },
-    /// Live ping/pong for latency display.
+    /// Live ping/pong for relay latency display.
     Ping {
         nonce: u64,
     },
     Pong {
         nonce: u64,
+    },
+    /// Optional WebRTC / P2P signaling relayed opaquely between active session peers.
+    RtcOffer {
+        session_id: String,
+        sdp: String,
+    },
+    RtcAnswer {
+        session_id: String,
+        sdp: String,
+    },
+    RtcIceCandidate {
+        session_id: String,
+        candidate: String,
     },
     Error {
         message: String,
@@ -323,6 +350,64 @@ pub enum E2eePayload {
     },
     SpecialAction {
         action: SpecialActionKind,
+    },
+    /// End-to-end controller <-> host ping/pong measuring true host RTT & pipeline timings.
+    E2eePing {
+        nonce: u64,
+        client_ts_ms: u64,
+    },
+    E2eePong {
+        nonce: u64,
+        client_ts_ms: u64,
+        capture_ms: u16,
+        encode_ms: u16,
+        bitrate_kbps: u32,
+        video_backend: String,
+        audio_backend: String,
+        fps_actual: u8,
+    },
+    /// Viewer telemetry feedback driving live Adaptive Bitrate (ABR) & FPS control on the host.
+    ViewerFeedback {
+        last_frame_id: u64,
+        decode_queue_depth: u16,
+        fps_received: u8,
+        rtt_ms: u16,
+        dropped_frames: u32,
+    },
+    /// Active video/audio backend capability report from host to viewer.
+    StreamStatus {
+        video_backend: String,
+        audio_backend: String,
+        hw_h264_available: bool,
+        audio_available: bool,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Zero-exposure E2EE Quick-Support pairing verification (never exposed to relay).
+    PairingVerify {
+        proof_hex: String,
+    },
+    PairingVerified {
+        ok: bool,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Separate hardware cursor shape & visibility updates for zero-lag local cursor rendering.
+    CursorUpdate {
+        cursor_id: u64,
+        css_kind: String,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        width: u16,
+        height: u16,
+        #[serde(default)]
+        rgba_png_b64: Option<String>,
+        visible: bool,
+    },
+    /// Relative mouse delta for Pointer Lock (3D viewports, CAD, games).
+    MouseDelta {
+        dx: i32,
+        dy: i32,
     },
 
     // --- Video Frame (Encoded JPEG/WebP/Tile or H.264 chunk) ---
@@ -518,7 +603,7 @@ pub struct ClipboardFileEntry {
     pub size: u64,
 }
 
-/// Audit log record stored in SQLite.
+/// Audit log record stored in SQLite (with tamper-evident SHA-256 hash chain).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditLogEntry {
     pub id: i64,
@@ -528,6 +613,10 @@ pub struct AuditLogEntry {
     pub device_id: Option<String>,
     pub remote_ip: Option<String>,
     pub details: String,
+    #[serde(default)]
+    pub prev_hash: Option<String>,
+    #[serde(default)]
+    pub entry_hash: Option<String>,
 }
 
 /// Out-of-band Fleet RMM operations executed by Permanent Host Agents.

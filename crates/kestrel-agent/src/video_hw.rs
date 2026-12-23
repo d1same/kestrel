@@ -11,10 +11,22 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static VERIFIED_ENCODERS: OnceLock<Vec<HwEncoderKind>> = OnceLock::new();
 
-/// Resolve `ffmpeg` strictly from trusted system/admin directories so a bare `Command::new("ffmpeg")`
-/// can never be hijacked by an untrusted `ffmpeg.exe` planted in Downloads, `%TEMP%`, or a
-/// user-writable System PATH directory under Windows LocalSystem.
+/// Resolve `ffmpeg` strictly from trusted system/admin directories or alongside our own signed
+/// `kestrel-agent` executable so a bundled/installer `ffmpeg` always works while untrusted user
+/// Downloads/`%TEMP%` binaries are still blocked.
 pub(crate) fn resolve_trusted_ffmpeg() -> Option<std::path::PathBuf> {
+    // 0. Always check sibling `ffmpeg(.exe)` next to our own running executable first (bundled installs)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            #[cfg(windows)]
+            let sibling = dir.join("ffmpeg.exe");
+            #[cfg(not(windows))]
+            let sibling = dir.join("ffmpeg");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
     #[cfg(windows)]
     {
         let mut trusted_roots: Vec<std::path::PathBuf> = Vec::new();
@@ -229,6 +241,17 @@ pub fn detect_hw_encoder() -> Option<HwEncoderKind> {
     detect_hw_encoders().into_iter().next()
 }
 
+/// Human-readable status of H.264 hardware encoding capability for UI diagnostics.
+pub fn video_hw_status() -> (String, bool) {
+    if let Some(kind) = detect_hw_encoder() {
+        (kind.label().into(), true)
+    } else if resolve_trusted_ffmpeg().is_none() {
+        ("Dirty-Tile Delta (ffmpeg not bundled)".into(), false)
+    } else {
+        ("Dirty-Tile Delta (no H.264 encoder)".into(), false)
+    }
+}
+
 pub struct EncodedH264Unit {
     pub bytes: Vec<u8>,
     pub is_keyframe: bool,
@@ -284,6 +307,7 @@ impl H264UnitQueue {
 pub struct H264StreamEncoder {
     pub width: u32,
     pub height: u32,
+    pub bitrate_kbps: u32,
     pub kind: HwEncoderKind,
     child: Child,
     stdin: ChildStdin,
@@ -297,8 +321,9 @@ impl H264StreamEncoder {
         let h = (height & !1).max(32);
         let fps_s = fps.clamp(10, 60).to_string();
         let size_s = format!("{}x{}", w, h);
-        let br_s = format!("{}k", bitrate_kbps.clamp(1500, 45_000));
-        let max_s = format!("{}k", (bitrate_kbps * 3 / 2).clamp(2500, 60_000));
+        let clamped_br = bitrate_kbps.clamp(1500, 45_000);
+        let br_s = format!("{}k", clamped_br);
+        let max_s = format!("{}k", (clamped_br * 3 / 2).clamp(2500, 60_000));
 
         let mut cmd = hidden_ffmpeg_command().context("trusted ffmpeg binary not found")?;
         cmd.args(["-hide_banner", "-loglevel", "error"]);
@@ -398,8 +423,15 @@ impl H264StreamEncoder {
             HwEncoderKind::Vaapi => {}
         }
 
-        // Universal bitstream filter: guarantees SPS/PPS are prepended to EVERY keyframe for WebCodecs
-        cmd.args(["-bsf:v", "dump_extra=freq=keyframe", "-f", "h264", "pipe:1"])
+        // Universal bitstream filter: insert AUD + prepend SPS/PPS on every keyframe so our
+        // Annex-B splitter flushes each frame immediately without waiting for the next frame!
+        cmd.args([
+            "-bsf:v",
+            "h264_metadata=aud=insert,dump_extra=freq=keyframe",
+            "-f",
+            "h264",
+            "pipe:1",
+        ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -482,6 +514,7 @@ impl H264StreamEncoder {
         Ok(Self {
             width: w,
             height: h,
+            bitrate_kbps: clamped_br,
             kind,
             child,
             stdin,

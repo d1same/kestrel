@@ -55,6 +55,7 @@ export const ChannelId = {
   Telemetry: 0x07,
   Annotation: 0x08,
   Chat: 0x09,
+  Cursor: 0x0a,
   Plugin: 0x80,
 } as const;
 
@@ -103,6 +104,7 @@ export interface DeviceSummary {
   auto_curtain?: boolean;
   auto_block_input?: boolean;
   auto_lock_on_disconnect?: boolean;
+  rollout_channel?: 'stable' | 'canary' | 'pinned' | string;
 }
 
 export interface PendingPatch {
@@ -424,6 +426,49 @@ export interface SupportLinkRecord {
   used_count: number;
 }
 
+export interface AuditChainReport {
+  valid: boolean;
+  total_entries: number;
+  chained_entries: number;
+  first_broken_id?: number | null;
+  head_hash?: string | null;
+}
+
+export interface ApiTokenRecord {
+  id: string;
+  name: string;
+  role: UserRole;
+  allowed_groups: string[];
+  scopes: string[];
+  created_by: string;
+  created_at: string;
+  expires_at?: string | null;
+  last_used_at?: string | null;
+}
+
+export interface ApprovalRequestRecord {
+  id: string;
+  requester: string;
+  action: string;
+  device_id: string;
+  device_name: string;
+  payload_json: string;
+  reason: string;
+  status: 'pending' | 'executed' | 'rejected' | 'failed' | string;
+  created_at: string;
+  decided_by?: string | null;
+  decided_at?: string | null;
+  result_json?: string | null;
+}
+
+export interface OidcConfig {
+  enabled: boolean;
+  issuer_url: string;
+  client_id: string;
+  auto_provision_role: string;
+  passkeys_enabled: boolean;
+}
+
 export interface AuditLogEntry {
   id: number;
   timestamp: string;
@@ -432,6 +477,8 @@ export interface AuditLogEntry {
   device_id?: string | null;
   remote_ip?: string | null;
   details: string;
+  prev_hash?: string | null;
+  entry_hash?: string | null;
 }
 
 export interface FileEntry {
@@ -511,10 +558,53 @@ export type E2eePayload =
   | { kind: 'privacy_curtain'; enabled: boolean }
   | { kind: 'block_remote_input'; enabled: boolean }
   | { kind: 'special_action'; action: 'ctrl_alt_del' | 'lock_screen' | 'win_key' | 'alt_tab' | 'task_manager' }
+  | { kind: 'e2ee_ping'; nonce: number; client_ts_ms: number }
+  | {
+      kind: 'e2ee_pong';
+      nonce: number;
+      client_ts_ms: number;
+      capture_ms: number;
+      encode_ms: number;
+      bitrate_kbps: number;
+      video_backend: string;
+      audio_backend: string;
+      fps_actual: number;
+    }
+  | {
+      kind: 'viewer_feedback';
+      last_frame_id: number;
+      decode_queue_depth: number;
+      fps_received: number;
+      rtt_ms: number;
+      dropped_frames: number;
+    }
+  | {
+      kind: 'stream_status';
+      video_backend: string;
+      audio_backend: string;
+      hw_h264_available: boolean;
+      audio_available: boolean;
+      note?: string | null;
+    }
+  | { kind: 'pairing_verify'; proof_hex: string }
+  | { kind: 'pairing_verified'; ok: boolean; reason?: string | null }
+  | {
+      kind: 'cursor_update';
+      cursor_id: number;
+      css_kind: string;
+      hotspot_x: number;
+      hotspot_y: number;
+      width: number;
+      height: number;
+      rgba_png_b64?: string | null;
+      visible: boolean;
+    }
+  | { kind: 'mouse_delta'; dx: number; dy: number }
   | {
       kind: 'audio_pcm';
       sample_rate: number;
       channels: number;
+      format?: number; // 0 = s16le PCM, 1 = IMA-ADPCM 4:1
       pcm_bytes: Uint8Array<ArrayBuffer>;
     }
   | {
