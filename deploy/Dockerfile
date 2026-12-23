@@ -18,8 +18,8 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
       && rustup target add aarch64-unknown-linux-gnu; \
     fi
 COPY Cargo.toml ./Cargo.toml.orig
-# Trim workspace members to server-only crates so Docker build skips desktop GUI/capture deps
-RUN awk '!/kestrel-agent/ && !/kestrel-quicksupport/ && !/kestrel-desktop/ && !/^image =/' Cargo.toml.orig > Cargo.toml && rm Cargo.toml.orig
+# Trim workspace members to server-only crates so Docker build skips desktop/CLI/capture deps
+RUN awk '!/kestrel-agent/ && !/kestrel-quicksupport/ && !/kestrel-desktop/ && !/kestrel-mcp/ && !/^image =/' Cargo.toml.orig > Cargo.toml && rm Cargo.toml.orig
 COPY crates/kestrel-proto ./crates/kestrel-proto
 COPY crates/kestrel-crypto ./crates/kestrel-crypto
 COPY crates/kestrel-server ./crates/kestrel-server
