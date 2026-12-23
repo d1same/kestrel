@@ -310,7 +310,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [canvasFileDragActive, setCanvasFileDragActive] = useState<boolean>(false);
   const [savingPrivacyDefault, setSavingPrivacyDefault] = useState<boolean>(false);
   const [hudCollapsed, setHudCollapsed] = useState<boolean>(false);
-  const [hudMenu, setHudMenu] = useState<'none' | 'display' | 'more'>('none');
+  const [hudMenu, setHudMenu] = useState<'none' | 'display' | 'keys' | 'more'>('none');
   const [dismissPermBanner, setDismissPermBanner] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -1908,12 +1908,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         break;
       }
       case 'cursor_update': {
-        if (!payload.visible) {
-          setRemoteCursorCss('none');
-        } else if (payload.css_kind === 'custom' && payload.rgba_png_b64) {
-          setRemoteCursorCss(
-            `url(data:image/png;base64,${payload.rgba_png_b64}) ${payload.hotspot_x} ${payload.hotspot_y}, default`
-          );
+        if (!payload.visible || payload.css_kind === 'none') {
+          // Never hide the viewer's local cursor on headless/no-mouse Windows desktops or
+          // lock screens because GPU/DXGI capture does not composite hardware cursors.
+          setRemoteCursorCss('default');
+        } else if (
+          payload.css_kind === 'custom' &&
+          payload.rgba_png_b64 &&
+          payload.width > 0 &&
+          payload.width <= 32 &&
+          payload.height > 0 &&
+          payload.height <= 32
+        ) {
+          const hx = Math.max(0, Math.min(payload.width - 1, payload.hotspot_x));
+          const hy = Math.max(0, Math.min(payload.height - 1, payload.hotspot_y));
+          setRemoteCursorCss(`url(data:image/png;base64,${payload.rgba_png_b64}) ${hx} ${hy}, default`);
         } else {
           const allowedCss = new Set([
             'default',
@@ -1931,7 +1940,6 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             'help',
             'grab',
             'grabbing',
-            'none',
           ]);
           setRemoteCursorCss(allowedCss.has(payload.css_kind) ? payload.css_kind : 'default');
         }
@@ -3760,6 +3768,58 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
   };
 
+  const sendSpecialAction = (
+    action: 'ctrl_alt_del' | 'lock_screen' | 'win_key' | 'alt_tab' | 'task_manager',
+    label: string
+  ) => {
+    if (viewOnly || !grantedCaps.input_control) return;
+    sessionRef.current?.sendPayload(ChannelId.Control, {
+      kind: 'special_action',
+      action,
+    });
+    setHudMenu('none');
+    flashFeedback(`Sent ${label}`);
+    canvasRef.current?.focus();
+  };
+
+  const sendShortcutCombo = (
+    code: string,
+    key: string,
+    mods: { ctrl?: boolean; alt?: boolean; shift?: boolean; meta?: boolean },
+    label: string
+  ) => {
+    if (viewOnly || !grantedCaps.input_control) return;
+    const ctrl = Boolean(mods.ctrl);
+    const alt = Boolean(mods.alt);
+    const shift = Boolean(mods.shift);
+    const meta = Boolean(mods.meta);
+    sessionRef.current?.sendPayload(ChannelId.Input, {
+      kind: 'key_event',
+      code,
+      key,
+      pressed: true,
+      ctrl,
+      alt,
+      shift,
+      meta,
+    });
+    window.setTimeout(() => {
+      sessionRef.current?.sendPayload(ChannelId.Input, {
+        kind: 'key_event',
+        code,
+        key,
+        pressed: false,
+        ctrl,
+        alt,
+        shift,
+        meta,
+      });
+    }, 45);
+    setHudMenu('none');
+    flashFeedback(`Sent ${label}`);
+    canvasRef.current?.focus();
+  };
+
   const sendMobileQuickKey = (code: string, key: string) => {
     if (viewOnly || !grantedCaps.input_control) return;
     const mods = stickyMods;
@@ -4099,6 +4159,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           >
             {audioEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
           </button>
+
+          {/* OS Shortcuts Popover Trigger (Ctrl+Alt+Del, Alt+Tab, Win, Task Manager, etc.) */}
+          {!viewOnly && grantedCaps.input_control && (
+            <button
+              onClick={() => setHudMenu((m) => (m === 'keys' ? 'none' : 'keys'))}
+              className={`h-7 px-2 rounded-md inline-flex items-center gap-1.5 text-[11px] font-medium shrink-0 transition ${
+                hudMenu === 'keys' ? 'k-hud-btn-active' : 'k-hud-btn'
+              }`}
+              title="Send OS Shortcuts (Ctrl+Alt+Del, Alt+Tab, Win, Task Manager…)"
+              aria-label="Send keyboard shortcuts"
+            >
+              <Keyboard className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Keys</span>
+            </button>
+          )}
 
           {/* Controls & Security Dropdown (Privacy, Capture, Shortcuts) */}
           <button
@@ -4624,7 +4699,207 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </div>
         )}
 
-        {/* Popover 2: Privacy, Capture & Session Controls */}
+        {/* Popover 2: OS Shortcuts & Hotkeys (Ctrl+Alt+Del, Alt+Tab, Win, etc.) */}
+        {hudMenu === 'keys' && !viewOnly && grantedCaps.input_control && (() => {
+          const isRemoteMac = device.os === 'macos';
+          return (
+            <div className="pointer-events-auto mt-1.5 w-72 max-w-[calc(100vw-16px)] max-h-[calc(100dvh-64px)] overflow-y-auto p-2 rounded-lg k-hud-popover space-y-2 text-xs">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--k-text-subtle)]">
+                  {isRemoteMac ? 'macOS Shortcuts' : 'System Shortcuts'}
+                </span>
+                <span className="text-[10px] text-[var(--k-text-subtle)]">1-click send</span>
+              </div>
+
+              {/* Hero Action: Ctrl+Alt+Del / Force Quit */}
+              <button
+                type="button"
+                onClick={() =>
+                  sendSpecialAction(
+                    'ctrl_alt_del',
+                    isRemoteMac ? 'Force Quit (⌘⌥Esc)' : 'Ctrl+Alt+Del'
+                  )
+                }
+                className="w-full px-2.5 py-2 rounded-md bg-[var(--k-accent-soft)] hover:bg-[var(--k-accent)]/25 border border-[var(--k-accent-border)] text-[var(--k-text)] flex items-center justify-between transition group"
+              >
+                <span className="inline-flex items-center gap-2 font-semibold text-xs">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[var(--k-accent)]" />
+                  {isRemoteMac ? 'Force Quit Apps' : 'Ctrl + Alt + Del'}
+                </span>
+                <kbd className="px-1.5 py-0.5 rounded bg-black/35 border border-white/10 text-[10px] font-mono text-[var(--k-accent)]">
+                  {isRemoteMac ? '⌘⌥Esc' : 'SAS'}
+                </kbd>
+              </button>
+
+              {/* Essential OS Combos Grid */}
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    sendSpecialAction('win_key', isRemoteMac ? 'Spotlight (⌘Space)' : 'Start / Win')
+                  }
+                  className="px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between gap-1 text-[11px]"
+                >
+                  <span className="truncate">{isRemoteMac ? 'Spotlight' : 'Start Menu'}</span>
+                  <kbd className="text-[9px] font-mono text-[var(--k-text-subtle)] shrink-0">
+                    {isRemoteMac ? '⌘␣' : 'Win'}
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    sendSpecialAction('alt_tab', isRemoteMac ? 'Switch App (⌘Tab)' : 'Alt+Tab')
+                  }
+                  className="px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between gap-1 text-[11px]"
+                >
+                  <span className="truncate">Switch App</span>
+                  <kbd className="text-[9px] font-mono text-[var(--k-text-subtle)] shrink-0">
+                    {isRemoteMac ? '⌘Tab' : 'Alt+Tab'}
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    sendSpecialAction(
+                      'task_manager',
+                      isRemoteMac ? 'Force Quit (⌘⌥Esc)' : 'Task Manager'
+                    )
+                  }
+                  className="px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between gap-1 text-[11px]"
+                >
+                  <span className="truncate">{isRemoteMac ? 'Force Quit' : 'Task Mgr'}</span>
+                  <kbd className="text-[9px] font-mono text-[var(--k-text-subtle)] shrink-0">
+                    {isRemoteMac ? '⌘⌥⎋' : '⌃⇧⎋'}
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => sendSpecialAction('lock_screen', 'Lock Screen')}
+                  className="px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between gap-1 text-[11px]"
+                >
+                  <span className="truncate">Lock PC</span>
+                  <kbd className="text-[9px] font-mono text-[var(--k-text-subtle)] shrink-0">
+                    {isRemoteMac ? '⌃⌘Q' : 'Win+L'}
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    isRemoteMac
+                      ? sendShortcutCombo('KeyQ', 'q', { meta: true }, 'Quit App (⌘Q)')
+                      : sendShortcutCombo('F4', 'F4', { alt: true }, 'Close Window (Alt+F4)')
+                  }
+                  className="px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between gap-1 text-[11px]"
+                >
+                  <span className="truncate">{isRemoteMac ? 'Quit App' : 'Close App'}</span>
+                  <kbd className="text-[9px] font-mono text-[var(--k-text-subtle)] shrink-0">
+                    {isRemoteMac ? '⌘Q' : 'Alt+F4'}
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    isRemoteMac
+                      ? sendShortcutCombo('F3', 'F3', { meta: true }, 'Show Desktop (⌘F3)')
+                      : sendShortcutCombo('KeyD', 'd', { meta: true }, 'Show Desktop (Win+D)')
+                  }
+                  className="px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between gap-1 text-[11px]"
+                >
+                  <span className="truncate">Desktop</span>
+                  <kbd className="text-[9px] font-mono text-[var(--k-text-subtle)] shrink-0">
+                    {isRemoteMac ? '⌘F3' : 'Win+D'}
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    isRemoteMac
+                      ? sendShortcutCombo('ArrowUp', 'ArrowUp', { ctrl: true }, 'Mission Control')
+                      : sendShortcutCombo('KeyR', 'r', { meta: true }, 'Run Dialog (Win+R)')
+                  }
+                  className="px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between gap-1 text-[11px]"
+                >
+                  <span className="truncate">{isRemoteMac ? 'Mission Ctrl' : 'Run Dialog'}</span>
+                  <kbd className="text-[9px] font-mono text-[var(--k-text-subtle)] shrink-0">
+                    {isRemoteMac ? '⌃↑' : 'Win+R'}
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    isRemoteMac
+                      ? sendShortcutCombo('Digit4', '4', { meta: true, shift: true }, 'Screenshot (⌘⇧4)')
+                      : sendShortcutCombo('PrintScreen', 'PrintScreen', {}, 'Print Screen')
+                  }
+                  className="px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between gap-1 text-[11px]"
+                >
+                  <span className="truncate">Screenshot</span>
+                  <kbd className="text-[9px] font-mono text-[var(--k-text-subtle)] shrink-0">
+                    {isRemoteMac ? '⌘⇧4' : 'PrtSc'}
+                  </kbd>
+                </button>
+              </div>
+
+              {/* Single-key quick chips for browser-intercepted keys */}
+              <div className="pt-1.5 border-t border-[var(--k-border)] flex items-center gap-1">
+                {(
+                  [
+                    ['Escape', 'Escape', 'Esc'],
+                    ['Tab', 'Tab', 'Tab'],
+                    ['F5', 'F5', 'F5'],
+                    ['F11', 'F11', 'F11'],
+                    ['Delete', 'Delete', 'Del'],
+                  ] as const
+                ).map(([code, key, label]) => (
+                  <button
+                    key={code}
+                    type="button"
+                    onClick={() => sendShortcutCombo(code, key, {}, label)}
+                    className="flex-1 py-1 rounded bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.07] text-[10px] font-mono text-[var(--k-text-muted)] hover:text-white transition"
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Fullscreen OS Key Pass-Through Switch */}
+              <div className="pt-1.5 border-t border-[var(--k-border)]">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={grabSystemKeys}
+                  onClick={toggleGrabSystemKeys}
+                  className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between text-[11px]"
+                  title="Send Alt+Tab & Win keys directly to the remote PC while in Fullscreen"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Command
+                      className={`w-3.5 h-3.5 ${
+                        grabSystemKeys ? 'text-[var(--k-accent)]' : 'text-[var(--k-text-muted)]'
+                      }`}
+                    />
+                    Grab System Keys
+                  </span>
+                  <span
+                    className="k-switch k-switch-sm"
+                    data-checked={grabSystemKeys ? 'true' : 'false'}
+                  >
+                    <span className="k-switch-thumb" />
+                  </span>
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Popover 3: Privacy, Capture & Session Controls */}
         {hudMenu === 'more' && (
           <div className="pointer-events-auto mt-1.5 w-64 max-w-[calc(100vw-16px)] max-h-[calc(100dvh-64px)] overflow-y-auto p-1.5 rounded-lg k-hud-popover space-y-0.5 text-xs">
             <div className="px-2 pt-1 pb-0.5 text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--k-text-subtle)]">
@@ -5074,7 +5349,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               style={{
                 width: `${displayDims.w}px`,
                 height: `${displayDims.h}px`,
-                cursor: laserMode ? 'crosshair' : remoteCursorCss,
+                cursor: pointerLocked
+                  ? 'none'
+                  : laserMode
+                    ? 'crosshair'
+                    : remoteCursorCss || 'default',
               }}
               className={`block border-0 rounded-none focus:outline-none touch-none ${
                 status === 'connected' || (hasConnectedOnceRef.current && status !== 'error')

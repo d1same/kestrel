@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="Kestrel Console"
-VERSION="${KESTREL_VERSION:-0.5.0}"
+VERSION="${KESTREL_VERSION:-0.5.1}"
 OUT_DIR="${1:-dist-installers}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT

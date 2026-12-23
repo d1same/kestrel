@@ -272,6 +272,22 @@ fn write_public_device_id_hint(identity_file: &std::path::Path, device_id: &str)
     #[cfg(not(unix))]
     {
         let _ = std::fs::write(&hint_path, format!("{}\n", device_id));
+        // Allow local interactive users read-only access to the non-secret device-id.txt hint
+        // so standard-user Desktop Console reliably blocks accidental self-connections!
+        #[cfg(windows)]
+        {
+            let lower = hint_path.to_string_lossy().to_ascii_lowercase();
+            if lower.contains("\\programdata\\kestrel") {
+                let _ = run_windows_icacls(
+                    &hint_path,
+                    &[
+                        "*S-1-5-18:F",
+                        "*S-1-5-32-544:F",
+                        "*S-1-5-4:R",
+                    ],
+                );
+            }
+        }
     }
 }
 
@@ -711,6 +727,12 @@ pub async fn run_agent(
         updater::spawn_auto_updater(control.clone());
     }
 
+    // Spawn a tiny loopback-only (127.0.0.1:47821) read-only identity beacon so ANY local web
+    // browser or Kestrel Desktop Console automatically identifies "This PC" and blocks self-login!
+    if config.access_mode == AccessMode::Permanent {
+        spawn_local_identity_beacon(identity.device_id(), config.device_name.clone());
+    }
+
     let mut backoff_secs = 1u64;
     loop {
         if *disconnect_rx.borrow() {
@@ -793,6 +815,57 @@ pub async fn run_agent(
         backoff_secs = (backoff_secs * 2).min(15);
     }
     Ok(())
+}
+
+/// Loopback-only (`127.0.0.1:47821`) read-only identity beacon returning ONLY the public
+/// non-secret `device_id` and `name`. Unreachable from LAN/WAN; enables browsers and Desktop
+/// Console on this same PC to reliably block accidental self-connections.
+fn spawn_local_identity_beacon(device_id: String, device_name: String) {
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:47821").await else {
+            return;
+        };
+        let body = serde_json::json!({
+            "device_id": device_id,
+            "name": device_name,
+        })
+        .to_string();
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = body.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 1024];
+                let n = tokio::time::timeout(
+                    Duration::from_millis(400),
+                    sock.read(&mut req_buf),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&req_buf[..n]);
+                let resp = if head.starts_with("OPTIONS ") {
+                    "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if head.starts_with("GET /kestrel-local-id") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
 }
 
 async fn run_connection_once(

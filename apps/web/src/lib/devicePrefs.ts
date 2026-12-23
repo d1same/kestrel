@@ -63,6 +63,49 @@ export function setManualLocalDeviceId(deviceId: string | null): void {
   }
 }
 
+let probedLocalHost: { deviceId: string | null; name: string | null } = {
+  deviceId: null,
+  name: null,
+};
+
+/**
+ * Probe the loopback-only local Kestrel Host Agent identity beacon (`127.0.0.1:47821`)
+ * so even regular web browsers (Chrome/Edge/Safari/Firefox) automatically recognize "This PC"
+ * and block accidental remote-desktop self-connections.
+ */
+export async function probeLocalAgentIdentity(): Promise<{
+  deviceId: string | null;
+  name: string | null;
+}> {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') {
+    return probedLocalHost;
+  }
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), 1400);
+  try {
+    const res = await fetch('http://127.0.0.1:47821/kestrel-local-id', {
+      method: 'GET',
+      mode: 'cors',
+      cache: 'no-store',
+      signal: ctrl.signal,
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { device_id?: string; name?: string };
+      if (data?.device_id && typeof data.device_id === 'string') {
+        probedLocalHost.deviceId = data.device_id.trim();
+      }
+      if (data?.name && typeof data.name === 'string') {
+        probedLocalHost.name = normalizeHostLabel(data.name);
+      }
+    }
+  } catch {
+    // No local agent running or private-network probe blocked; fall back cleanly to injected/manual ID
+  } finally {
+    window.clearTimeout(timer);
+  }
+  return { ...probedLocalHost };
+}
+
 export function isLocalComputer(
   device: { device_id: string; name: string },
   manualLocalDeviceId?: string | null
@@ -72,12 +115,15 @@ export function isLocalComputer(
   if (manualId && device.device_id === manualId) {
     return true;
   }
+  if (probedLocalHost.deviceId && device.device_id === probedLocalHost.deviceId) {
+    return true;
+  }
   const injected = getInjectedLocalHost();
   if (injected.deviceIds.includes(device.device_id)) {
     return true;
   }
   const normName = normalizeHostLabel(device.name);
-  if (normName && injected.hostnames.includes(normName)) {
+  if (normName && (injected.hostnames.includes(normName) || probedLocalHost.name === normName)) {
     return true;
   }
   return false;

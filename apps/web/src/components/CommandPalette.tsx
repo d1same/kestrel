@@ -18,6 +18,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { DeviceSummary } from '../lib/types';
+import { isLocalComputer } from '../lib/devicePrefs';
 
 export interface CommandPaletteItem {
   id: string;
@@ -73,15 +74,17 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     const list: CommandPaletteItem[] = [];
     for (const d of devices) {
       if (d.online) {
-        list.push({
-          id: `connect:${d.device_id}`,
-          group: 'Devices',
-          label: `Connect to ${d.name}`,
-          subtitle: `${d.os} · ${d.connection_path}${d.group ? ` · ${d.group}` : ''}`,
-          badge: 'Desktop',
-          icon: <Monitor className="w-4 h-4 text-emerald-400" />,
-          action: () => onConnectDevice(d),
-        });
+        if (!isLocalComputer(d)) {
+          list.push({
+            id: `connect:${d.device_id}`,
+            group: 'Devices',
+            label: `Connect to ${d.name}`,
+            subtitle: `${d.os} · ${d.connection_path}${d.group ? ` · ${d.group}` : ''}`,
+            badge: 'Desktop',
+            icon: <Monitor className="w-4 h-4 text-emerald-400" />,
+            action: () => onConnectDevice(d),
+          });
+        }
         list.push({
           id: `term:${d.device_id}`,
           group: 'Devices',

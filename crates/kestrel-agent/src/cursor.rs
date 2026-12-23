@@ -101,15 +101,17 @@ mod win_cursor {
             self.last_visible = visible;
 
             if !visible || handle == 0 {
+                // Never hide the viewer's local cursor on headless/no-mouse Windows desktops or
+                // lock screens (DXGI capture does not bake hardware cursors into video frames).
                 return Some(CursorSnapshot {
                     cursor_id: 0,
-                    css_kind: "none".into(),
+                    css_kind: "default".into(),
                     hotspot_x: 0,
                     hotspot_y: 0,
                     width: 0,
                     height: 0,
                     rgba_png_b64: None,
-                    visible: false,
+                    visible: true,
                 });
             }
 
@@ -244,17 +246,40 @@ mod win_cursor {
             return None;
         }
 
+        // Chromium/WebView2 can reject CSS url() cursors larger than 32x32 on HiDPI displays.
+        // Downscale oversized custom cursors cleanly to 32x32 while scaling hotspot proportionally.
+        let (final_rgba, final_w, final_h, hx, hy) = if w > 32 || h > 32 {
+            let img = image::RgbaImage::from_raw(w, h, rgba)?;
+            let resized = image::imageops::resize(
+                &img,
+                32,
+                32,
+                image::imageops::FilterType::Triangle,
+            );
+            let sx = ((ii.xHotspot as u32) * 32 / w.max(1)).min(31) as u16;
+            let sy = ((ii.yHotspot as u32) * 32 / h.max(1)).min(31) as u16;
+            (resized.into_raw(), 32u32, 32u32, sx, sy)
+        } else {
+            (
+                rgba,
+                w,
+                h,
+                (ii.xHotspot as u16).min(w.saturating_sub(1) as u16),
+                (ii.yHotspot as u16).min(h.saturating_sub(1) as u16),
+            )
+        };
+
         let mut png = Vec::with_capacity(1024);
         let enc = PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub);
-        enc.write_image(&rgba, w, h, ColorType::Rgba8.into()).ok()?;
+        enc.write_image(&final_rgba, final_w, final_h, ColorType::Rgba8.into()).ok()?;
 
         Some(CursorSnapshot {
             cursor_id: hcursor as usize as u64,
             css_kind: "custom".into(),
-            hotspot_x: (ii.xHotspot as u16).min(w.saturating_sub(1) as u16),
-            hotspot_y: (ii.yHotspot as u16).min(h.saturating_sub(1) as u16),
-            width: w as u16,
-            height: h as u16,
+            hotspot_x: hx,
+            hotspot_y: hy,
+            width: final_w as u16,
+            height: final_h as u16,
             rgba_png_b64: Some(B64.encode(&png)),
             visible: true,
         })

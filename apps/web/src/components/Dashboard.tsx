@@ -53,6 +53,7 @@ import {
   GlobalPrivacyDefaults,
   isLocalComputer,
   loadGlobalPrivacyDefaults,
+  probeLocalAgentIdentity,
   saveGlobalPrivacyDefaults,
   setManualLocalDeviceId,
 } from '../lib/devicePrefs';
@@ -338,7 +339,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [manualLocalDeviceId, setManualLocalDeviceIdState] = useState<string | null>(() =>
     getManualLocalDeviceId()
   );
-  const isThisPc = (d: DeviceSummary) => isLocalComputer(d, manualLocalDeviceId);
+  const [probedLocalId, setProbedLocalId] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    void probeLocalAgentIdentity().then((res) => {
+      if (active && res.deviceId) {
+        setProbedLocalId(res.deviceId);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+  const isThisPc = (d: DeviceSummary) =>
+    Boolean(probedLocalId && d.device_id === probedLocalId) ||
+    isLocalComputer(d, manualLocalDeviceId);
   const [globalPrivacy, setGlobalPrivacy] = useState<GlobalPrivacyDefaults>(() =>
     loadGlobalPrivacyDefaults()
   );

@@ -125,7 +125,7 @@ jobs:
         with:
           name: kestrel-linux-x64
           path: |
-            dist-installers/kestrel-agent_0.5.0_amd64.deb
+            dist-installers/kestrel-agent_0.5.1_amd64.deb
             dist-installers/kestrel-agent-linux
             dist-installers/kestrel-desktop-linux
 
