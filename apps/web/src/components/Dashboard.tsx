@@ -1048,7 +1048,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     }`}
                   >
                     {active && (
-                      <span className="hidden md:block absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-[var(--k-accent)]" />
+                      <>
+                        <span className="hidden md:block absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-[var(--k-accent)]" />
+                        <span className="md:hidden absolute left-2.5 right-2.5 bottom-0 h-[2px] rounded-t bg-[var(--k-accent)]" />
+                      </>
                     )}
                     <Icon
                       className={`w-4 h-4 shrink-0 ${
@@ -1247,7 +1250,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
         )}
 
-        <main className="px-4 py-4 md:px-6 md:py-5 xl:px-8 flex-1 w-full">
+        <main
+          className="px-4 py-4 md:px-6 md:py-5 xl:px-8 flex-1 w-full"
+          style={{ paddingBottom: 'calc(1.5rem + env(safe-area-inset-bottom, 0px))' }}
+        >
           {nav === 'devices' && (
             <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">

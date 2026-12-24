@@ -25,6 +25,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -268,12 +270,30 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(webView)
 
+        // Android 15 (targetSdk 35) enforces edge-to-edge by default; apply systemBars + IME
+        // window insets directly so the status/nav bars never clip the HUD and soft keyboard
+        // always resizes the live remote desktop cleanly.
+        ViewCompat.setOnApplyWindowInsetsListener(webView) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack()
-                } else {
-                    finish()
+                webView.evaluateJavascript(
+                    "(function(){try{return typeof window.__KESTREL_ANDROID_BACK__==='function'&&window.__KESTREL_ANDROID_BACK__()===true;}catch(_){return false;}})()"
+                ) { result ->
+                    if (result == "true") return@evaluateJavascript
+                    runOnUiThread {
+                        if (webView.canGoBack()) {
+                            webView.goBack()
+                        } else {
+                            finish()
+                        }
+                    }
                 }
             }
         })

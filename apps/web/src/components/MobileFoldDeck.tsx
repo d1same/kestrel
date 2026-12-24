@@ -322,15 +322,16 @@ export const MobileFoldDeck: React.FC<MobileFoldDeckProps> = ({
     <div
       className={`bg-[var(--k-rail)] border-t ${
         resizing ? 'border-[var(--k-accent)]' : 'border-[var(--k-border)]'
-      } flex flex-col z-30 shrink-0 select-none px-2.5 pb-2.5 pt-0 gap-2`}
+      } flex flex-col z-30 shrink-0 select-none px-2.5 pt-0 gap-2`}
       style={
         !keyboardOpen
           ? {
               height: `${heightPct.toFixed(1)}dvh`,
               minHeight: fnDrawerOpen ? '255px' : '195px',
               maxHeight: '64dvh',
+              paddingBottom: 'calc(0.625rem + env(safe-area-inset-bottom, 0px))',
             }
-          : undefined
+          : { paddingBottom: 'calc(0.625rem + env(safe-area-inset-bottom, 0px))' }
       }
     >
       {/* Top Drag-to-Resize Handle */}

@@ -1,12 +1,12 @@
 {
   "name": "kestrel-web",
   "private": true,
-  "version": "0.5.1",
+  "version": "0.5.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "test": "node --experimental-strip-types --test tests/crypto.test.ts",
+    "test": "node --experimental-strip-types --test tests/crypto.test.ts tests/live-ime.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

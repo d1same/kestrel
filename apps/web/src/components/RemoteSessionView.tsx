@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import type { Terminal as XTerm } from '@xterm/xterm';
 import type { FitAddon } from '@xterm/addon-fit';
 import {
@@ -500,13 +501,25 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isTouchDevice]);
 
-  // Track Android / iOS soft keyboard via visualViewport so the typing bar & remote screen
-  // always lift cleanly ABOVE the on-screen keyboard with zero overlap.
+  // Track Android / iOS soft keyboard via visualViewport so the live accessory bar & remote screen
+  // always lift cleanly ABOVE the on-screen keyboard with zero overlap, and sync when OS dismisses keyboard.
+  const softKbWasVisibleRef = useRef(false);
   useEffect(() => {
+    if (!keyboardOpen) {
+      softKbWasVisibleRef.current = false;
+    }
     if (typeof window === 'undefined' || !window.visualViewport) return;
     const vv = window.visualViewport;
     const syncViewport = () => {
       const shrink = window.innerHeight - vv.height;
+      if (shrink > 100) {
+        softKbWasVisibleRef.current = true;
+      } else if (keyboardOpen && softKbWasVisibleRef.current && shrink < 60) {
+        softKbWasVisibleRef.current = false;
+        setKeyboardOpen(false);
+        setKbViewportStyle(null);
+        return;
+      }
       if (shrink > 90 || keyboardOpen) {
         setKbViewportStyle({
           height: Math.max(220, Math.round(vv.height)),
@@ -524,6 +537,40 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       vv.removeEventListener('scroll', syncViewport);
     };
   }, [keyboardOpen]);
+
+  // Register native Android Back gesture handler so Back gracefully closes overlays or returns to Devices
+  useEffect(() => {
+    const win = window as unknown as { __KESTREL_ANDROID_BACK__?: () => boolean };
+    const handler = () => {
+      if (keyboardOpen) {
+        mobileKbInputRef.current?.blur();
+        setKeyboardOpen(false);
+        return true;
+      }
+      if (hudMenu !== 'none') {
+        setHudMenu('none');
+        return true;
+      }
+      if (drawerOpen && !backgroundOnly) {
+        setDrawerOpen(false);
+        return true;
+      }
+      if (mobilePadOpen || foldMode) {
+        setFoldMode(false);
+        setMobilePadOpen(false);
+        return true;
+      }
+      handleDisconnect();
+      return true;
+    };
+    win.__KESTREL_ANDROID_BACK__ = handler;
+    return () => {
+      if (win.__KESTREL_ANDROID_BACK__ === handler) {
+        delete win.__KESTREL_ANDROID_BACK__;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keyboardOpen, hudMenu, drawerOpen, backgroundOnly, mobilePadOpen, foldMode]);
 
   // Auto-focus remote desktop canvas upon connect / post-reboot reconnect so typing
   // (e.g. macOS LoginWindow or Windows logon password) works immediately without an extra click.
@@ -3553,12 +3600,22 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       if (touchInputMode === 'mouse') {
         if (now - g.lastTapTime < 310) {
           g.isDoubleTapDrag = true;
+          try {
+            navigator.vibrate?.(10);
+          } catch {
+            // ignore
+          }
           sendVirtualDragState(true);
         } else {
           g.isDoubleTapDrag = false;
           g.longPressTimer = window.setTimeout(() => {
             if (canvasTouchRef.current.moved < 10 && canvasTouchRef.current.count === 1) {
               canvasTouchRef.current.longPressFired = true;
+              try {
+                navigator.vibrate?.(12);
+              } catch {
+                // ignore
+              }
               sendVirtualClick('right');
             }
           }, 460);
@@ -3572,6 +3629,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         g.longPressTimer = window.setTimeout(() => {
           if (canvasTouchRef.current.moved < 10 && canvasTouchRef.current.count === 1) {
             canvasTouchRef.current.longPressFired = true;
+            try {
+              navigator.vibrate?.(12);
+            } catch {
+              // ignore
+            }
             sendVirtualClick('right', directPos);
           }
         }, 460);
@@ -3732,6 +3794,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           sendVirtualClick('left');
         }
         g.lastTapTime = now;
+        if (keyboardOpen) {
+          mobileKbInputRef.current?.focus({ preventScroll: true });
+        }
       } else if (g.count >= 2 && elapsed < 280 && g.moved < 18) {
         sendVirtualClick('right');
         g.lastTapTime = 0;
@@ -3761,10 +3826,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       mobileKbInputRef.current?.blur();
       setKeyboardOpen(false);
     } else {
-      setKeyboardOpen(true);
-      window.requestAnimationFrame(() => {
-        mobileKbInputRef.current?.focus();
+      // Mount synchronously inside the tap gesture so iOS Safari & Android WebView open the soft keyboard on first tap
+      flushSync(() => {
+        setKeyboardOpen(true);
       });
+      mobileKbInputRef.current?.focus({ preventScroll: true });
     }
   };
 
@@ -3982,8 +4048,11 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </button>
         </div>
       ) : (
-      <div className="absolute top-2 left-1/2 -translate-x-1/2 z-40 w-full max-w-[calc(100vw-16px)] flex flex-col items-center pointer-events-none">
-        <div className="pointer-events-auto max-w-full overflow-x-auto flex items-center gap-0.5 px-1.5 h-9 rounded-lg k-hud-bar">
+      <div
+        className="absolute left-1/2 -translate-x-1/2 z-40 w-full max-w-[calc(100vw-16px)] flex flex-col items-center pointer-events-none"
+        style={{ top: 'calc(0.5rem + env(safe-area-inset-top, 0px))' }}
+      >
+        <div className="pointer-events-auto max-w-full overflow-x-auto k-no-scrollbar flex items-center gap-0.5 px-1.5 h-9 rounded-lg k-hud-bar">
           {/* Device Trigger -> Opens Display, Quality & Live Stats Popover */}
           <button
             onClick={() => setHudMenu((m) => (m === 'display' ? 'none' : 'display'))}
@@ -4107,7 +4176,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           )}
           <button
             onClick={() => setShowTelemetry((v) => !v)}
-            className={`h-7 w-7 rounded-md inline-flex items-center justify-center shrink-0 transition ${
+            className={`hidden sm:inline-flex h-7 w-7 rounded-md items-center justify-center shrink-0 transition ${
               showTelemetry
                 ? 'bg-cyan-500/20 text-cyan-300'
                 : 'k-hud-btn text-[#8f98a8] hover:text-white'
@@ -4168,10 +4237,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                 hudMenu === 'keys' ? 'k-hud-btn-active' : 'k-hud-btn'
               }`}
               title="Send OS Shortcuts (Ctrl+Alt+Del, Alt+Tab, Win, Task Manager…)"
-              aria-label="Send keyboard shortcuts"
+              aria-label="Send OS shortcuts"
             >
-              <Keyboard className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Keys</span>
+              <Command className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Shortcuts</span>
             </button>
           )}
 
@@ -4198,8 +4267,8 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             </button>
           )}
 
-          {/* Pointer Mode & Keyboard Quick Buttons (shown in top HUD when dock is hidden) */}
-          {isTouchDevice && !mobilePadOpen && !foldMode && (
+          {/* Pointer Mode & Keyboard Quick Buttons (shown in top HUD ONLY when lower thumb bar is hidden/collapsed) */}
+          {isTouchDevice && !mobilePadOpen && !foldMode && (!showMobileLowerBar || lowerBarCollapsed) && (
             <>
               <button
                 onClick={() => updateTouchInputMode(touchInputMode === 'mouse' ? 'touch' : 'mouse')}
@@ -6048,7 +6117,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
         </div>
       )}
 
-      {/* Mobile Keyboard Bar: Visible live text field + sticky modifiers + arrows docked flush ABOVE soft keyboard */}
+      {/* Box-Free Live Mobile Keyboard Accessory Strip (docked flush ABOVE soft keyboard) */}
       {keyboardOpen && !backgroundOnly && (
         <MobileKeyboardBar
           inputRef={mobileKbInputRef}
@@ -6056,6 +6125,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           onToggleStickyMod={toggleStickyMod}
           onSendQuickKey={sendMobileQuickKey}
           onSendText={sendMobileText}
+          onSendCtrlAltDel={() => sendSpecialAction('ctrl_alt_del', 'Ctrl+Alt+Del')}
           onPushClipboard={handlePushClipboard}
           onClose={() => {
             mobileKbInputRef.current?.blur();

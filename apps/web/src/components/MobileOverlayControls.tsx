@@ -8,7 +8,6 @@ import {
   Laptop,
   RotateCcw,
   Clipboard,
-  CornerDownLeft,
   ArrowUp,
   ArrowDown,
   ArrowLeft,
@@ -16,8 +15,20 @@ import {
   ScrollText,
   X,
   GripHorizontal,
+  ShieldCheck,
 } from 'lucide-react';
 import { StickyModifiers } from './MobileFoldDeck';
+import { IME_SENTINEL, computeLiveImeDiff, stripSentinel } from '../lib/liveIme';
+
+function tapHaptic(ms = 8) {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(ms);
+    }
+  } catch {
+    // ignore
+  }
+}
 
 interface RightEdgeScrollWheelProps {
   onScroll: (dx: number, dy: number) => void;
@@ -273,7 +284,10 @@ export const MobileLowerBar: React.FC<MobileLowerBarProps> = ({
 }) => {
   if (collapsed) {
     return (
-      <div className="absolute bottom-2.5 right-2.5 z-30">
+      <div
+        className="absolute right-2.5 z-30"
+        style={{ bottom: 'calc(0.625rem + env(safe-area-inset-bottom, 0px))' }}
+      >
         <button
           type="button"
           onClick={onToggleCollapse}
@@ -289,7 +303,10 @@ export const MobileLowerBar: React.FC<MobileLowerBarProps> = ({
   }
 
   return (
-    <div className="bg-[var(--k-rail)] border-t border-[var(--k-border)] px-2 py-2 flex items-center justify-between gap-1 z-30 shrink-0 select-none">
+    <div
+      className="bg-[var(--k-rail)] border-t border-[var(--k-border)] px-2 pt-2 flex items-center justify-between gap-1 z-30 shrink-0 select-none"
+      style={{ paddingBottom: 'calc(0.5rem + env(safe-area-inset-bottom, 0px))' }}
+    >
       <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
         <button
           type="button"
@@ -385,14 +402,18 @@ interface MobileKeyboardBarProps {
   onToggleStickyMod: (mod: keyof StickyModifiers) => void;
   onSendQuickKey: (code: string, key: string) => void;
   onSendText: (text: string, pressEnter?: boolean) => void;
+  onSendCtrlAltDel?: () => void;
   onPushClipboard: () => void;
   onClose: () => void;
 }
 
 /**
- * Visible text input + modifier bar docked cleanly right ABOVE the soft keyboard.
- * Supports Gboard/Samsung swipe-typing & autocorrect (waits for IME composition to commit)
- * plus instant Backspace/Enter/Arrow/Sticky Modifier keys.
+ * Box-free live mobile keyboard engine + ultra-compact single-row modifier strip.
+ *
+ * Uses an invisible sentinel-backed IME input (`font-size: 16px` to prevent iOS Safari zoom)
+ * so every keystroke, Backspace, swipe-typed word, Gboard/iOS autocorrect replacement,
+ * voice dictation, and password-manager autofill streams LIVE directly to the remote PC
+ * without blocking the remote screen with a text box.
  */
 export const MobileKeyboardBar: React.FC<MobileKeyboardBarProps> = ({
   inputRef,
@@ -400,205 +421,329 @@ export const MobileKeyboardBar: React.FC<MobileKeyboardBarProps> = ({
   onToggleStickyMod,
   onSendQuickKey,
   onSendText,
+  onSendCtrlAltDel,
   onPushClipboard,
   onClose,
 }) => {
-  const [draft, setDraft] = useState('');
+  const logicalRef = useRef('');
   const composingRef = useRef(false);
+  const lastKeyDownBackspaceRef = useRef(0);
 
-  const flushDraft = (pressEnter: boolean) => {
-    const text = draft;
-    if (text.length > 0) {
-      onSendText(text, pressEnter);
-      setDraft('');
-    } else if (pressEnter) {
-      onSendQuickKey('Enter', 'Enter');
+  const resetToSentinel = (el: HTMLInputElement | null) => {
+    if (!el) return;
+    el.value = IME_SENTINEL;
+    logicalRef.current = '';
+    try {
+      el.setSelectionRange(IME_SENTINEL.length, IME_SENTINEL.length);
+    } catch {
+      // ignore selection errors on hidden/unfocused inputs
+    }
+  };
+
+  const keepFocus = () => {
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      if (!composingRef.current && el.value.length === 0) {
+        resetToSentinel(el);
+      }
+    });
+  };
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    resetToSentinel(el);
+    el.focus({ preventScroll: true });
+  }, [inputRef]);
+
+  const applyLiveDiff = (el: HTMLInputElement, isComposing: boolean) => {
+    const raw = el.value;
+    const hasStickyMod = stickyMods.ctrl || stickyMods.alt || stickyMods.meta;
+
+    if (hasStickyMod) {
+      const cleaned = stripSentinel(raw);
+      if (cleaned.length > 0) {
+        onSendText(cleaned, false);
+        if (!isComposing) resetToSentinel(el);
+        return;
+      }
+    }
+
+    const diff = computeLiveImeDiff(logicalRef.current, raw, isComposing);
+
+    if (diff.backspaces > 0) {
+      const dedupSingle =
+        diff.backspaces === 1 && performance.now() - lastKeyDownBackspaceRef.current < 40;
+      const count = dedupSingle ? 0 : diff.backspaces;
+      for (let i = 0; i < count; i++) {
+        onSendQuickKey('Backspace', 'Backspace');
+      }
+    }
+
+    if (diff.insertText.length > 0) {
+      onSendText(diff.insertText, false);
+    }
+
+    logicalRef.current = diff.nextLogical;
+    if (diff.shouldResetBuffer) {
+      resetToSentinel(el);
     }
   };
 
   return (
-    <div className="bg-[var(--k-rail)] border-t border-[var(--k-border-strong)] px-2.5 py-2 space-y-1.5 z-40 shrink-0 select-none shadow-[0_-8px_24px_rgba(0,0,0,0.6)]">
-      {/* Row 1: Sticky Modifiers + Navigation Arrows + Quick Keys */}
-      <div className="flex items-center gap-1 overflow-x-auto text-[11px] pb-0.5">
-        {(
-          [
-            { id: 'ctrl', label: 'Ctrl' },
-            { id: 'alt', label: 'Alt' },
-            { id: 'shift', label: 'Shift' },
-            { id: 'meta', label: 'Win' },
-          ] as const
-        ).map((m) => (
-          <button
-            key={m.id}
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => onToggleStickyMod(m.id)}
-            className={`px-2 py-1 rounded-md border font-semibold shrink-0 transition ${
-              stickyMods[m.id]
-                ? 'bg-[var(--k-accent-soft)] border-[var(--k-accent-border)] text-[var(--k-accent)]'
-                : 'k-btn-secondary'
-            }`}
-          >
-            {m.label}
-          </button>
-        ))}
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onSendQuickKey('Escape', 'Escape')}
-          className="px-2 py-1 rounded-md k-btn-secondary shrink-0"
-        >
-          Esc
-        </button>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onSendQuickKey('Tab', 'Tab')}
-          className="px-2 py-1 rounded-md k-btn-secondary shrink-0"
-        >
-          Tab
-        </button>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onSendQuickKey('ArrowLeft', 'ArrowLeft')}
-          className="p-1.5 rounded-md k-btn-secondary shrink-0"
-          aria-label="Left arrow"
-        >
-          <ArrowLeft className="w-3 h-3" />
-        </button>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onSendQuickKey('ArrowUp', 'ArrowUp')}
-          className="p-1.5 rounded-md k-btn-secondary shrink-0"
-          aria-label="Up arrow"
-        >
-          <ArrowUp className="w-3 h-3" />
-        </button>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onSendQuickKey('ArrowDown', 'ArrowDown')}
-          className="p-1.5 rounded-md k-btn-secondary shrink-0"
-          aria-label="Down arrow"
-        >
-          <ArrowDown className="w-3 h-3" />
-        </button>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onSendQuickKey('ArrowRight', 'ArrowRight')}
-          className="p-1.5 rounded-md k-btn-secondary shrink-0"
-          aria-label="Right arrow"
-        >
-          <ArrowRight className="w-3 h-3" />
-        </button>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onSendQuickKey('Delete', 'Delete')}
-          className="px-2 py-1 rounded-md k-btn-secondary shrink-0"
-        >
-          Del
-        </button>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onPushClipboard}
-          className="px-2 py-1 rounded-md k-btn-secondary inline-flex items-center gap-1 shrink-0"
-        >
-          <Clipboard className="w-3 h-3 text-[var(--k-accent)]" />
-          Paste
-        </button>
-      </div>
-
-      {/* Row 2: Visible Text Field Right Above Soft Keyboard */}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          flushDraft(true);
+    <div
+      className="relative bg-[var(--k-rail)]/96 backdrop-blur-md border-t border-[var(--k-border-strong)] px-2 pt-1.5 z-40 shrink-0 select-none shadow-[0_-6px_20px_rgba(0,0,0,0.55)]"
+      style={{ paddingBottom: 'calc(0.375rem + env(safe-area-inset-bottom, 0px))' }}
+    >
+      {/* Invisible Live IME Capture Input (16px prevents iOS Safari zoom; sentinel enables live Backspace, swipe, autocorrect & autofill) */}
+      <input
+        ref={inputRef}
+        type="text"
+        defaultValue={IME_SENTINEL}
+        inputMode="text"
+        enterKeyHint="enter"
+        autoComplete="on"
+        autoCapitalize="none"
+        autoCorrect="on"
+        spellCheck={true}
+        aria-label="Live remote keyboard input"
+        onCompositionStart={() => {
+          composingRef.current = true;
         }}
-        className="flex items-center gap-1.5"
-      >
-        <input
-          ref={inputRef}
-          type="text"
-          value={draft}
-          autoComplete="off"
-          autoCapitalize="none"
-          spellCheck={false}
-          placeholder="Type or swipe to remote PC…"
-          onCompositionStart={() => {
-            composingRef.current = true;
-          }}
-          onCompositionEnd={(e) => {
-            composingRef.current = false;
-            const committed = e.currentTarget.value;
-            if (committed.length > 0 && committed.endsWith(' ')) {
-              onSendText(committed, false);
-              setDraft('');
+        onCompositionEnd={(e) => {
+          composingRef.current = false;
+          applyLiveDiff(e.currentTarget, false);
+        }}
+        onChange={(e) => {
+          applyLiveDiff(e.currentTarget, composingRef.current);
+        }}
+        onPaste={(e) => {
+          const text = e.clipboardData?.getData('text');
+          if (text) {
+            e.preventDefault();
+            onSendText(text, false);
+            if (!composingRef.current) resetToSentinel(e.currentTarget);
+          }
+        }}
+        onKeyDown={(e) => {
+          const el = e.currentTarget;
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            if (!composingRef.current) {
+              applyLiveDiff(el, false);
+              resetToSentinel(el);
             }
-          }}
-          onChange={(e) => {
-            const val = e.target.value;
-            // If user holds a sticky modifier (e.g. Ctrl+C) or types a single non-composing char without IME, send immediately
-            const hasMod = stickyMods.ctrl || stickyMods.alt || stickyMods.meta;
-            if (hasMod && val.length > 0 && !composingRef.current) {
-              onSendText(val, false);
-              setDraft('');
-              return;
-            }
-            setDraft(val);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Backspace' && draft.length === 0) {
+            onSendQuickKey('Enter', 'Enter');
+          } else if (e.key === 'Backspace') {
+            if (!composingRef.current && el.value.length <= IME_SENTINEL.length) {
               e.preventDefault();
+              lastKeyDownBackspaceRef.current = performance.now();
               onSendQuickKey('Backspace', 'Backspace');
-            } else if (e.key === 'Tab') {
-              e.preventDefault();
-              if (draft.length > 0) {
-                onSendText(draft, false);
-                setDraft('');
-              }
-              onSendQuickKey('Tab', 'Tab');
-            } else if (e.key === 'Escape') {
-              e.preventDefault();
-              onSendQuickKey('Escape', 'Escape');
+              resetToSentinel(el);
             }
-          }}
-          className="flex-1 min-w-0 px-3 py-1.5 rounded-md k-input text-sm select-text"
-        />
-        {draft.length > 0 && (
+          } else if (e.key === 'Tab') {
+            e.preventDefault();
+            if (!composingRef.current) resetToSentinel(el);
+            onSendQuickKey('Tab', 'Tab');
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            onSendQuickKey('Escape', 'Escape');
+          } else if (
+            e.key === 'ArrowLeft' ||
+            e.key === 'ArrowRight' ||
+            e.key === 'ArrowUp' ||
+            e.key === 'ArrowDown' ||
+            e.key === 'Delete' ||
+            e.key === 'Home' ||
+            e.key === 'End'
+          ) {
+            e.preventDefault();
+            onSendQuickKey(e.code || e.key, e.key);
+          }
+        }}
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          width: '1px',
+          height: '1px',
+          opacity: 0.001,
+          fontSize: '16px',
+          caretColor: 'transparent',
+          pointerEvents: 'none',
+        }}
+      />
+
+      {/* Sleek Single-Row Live Keyboard Accessory Strip */}
+      <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1 overflow-x-auto k-no-scrollbar flex-1 min-w-0 text-[11px] py-0.5">
+          <span
+            className="inline-flex items-center gap-1 px-1.5 py-1 rounded bg-emerald-500/12 border border-emerald-500/25 text-[10px] font-medium text-emerald-400 shrink-0"
+            title="Live typing active — every keystroke, delete & autofill streams directly to remote PC"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            Live
+          </span>
+
+          {(
+            [
+              { id: 'ctrl', label: 'Ctrl' },
+              { id: 'alt', label: 'Alt' },
+              { id: 'shift', label: 'Shift' },
+              { id: 'meta', label: 'Win' },
+            ] as const
+          ).map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                tapHaptic(8);
+                onToggleStickyMod(m.id);
+                keepFocus();
+              }}
+              className={`px-2 py-1.5 rounded-md border font-semibold shrink-0 transition ${
+                stickyMods[m.id]
+                  ? 'bg-[var(--k-accent-soft)] border-[var(--k-accent-border)] text-[var(--k-accent)]'
+                  : 'k-btn-secondary'
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => flushDraft(false)}
-            className="px-2.5 py-1.5 rounded-md k-btn-secondary text-xs font-medium shrink-0"
-            title="Type text without pressing Enter"
+            onClick={() => {
+              tapHaptic(6);
+              onSendQuickKey('Escape', 'Escape');
+              keepFocus();
+            }}
+            className="px-2 py-1.5 rounded-md k-btn-secondary shrink-0"
           >
-            Type
+            Esc
           </button>
-        )}
-        <button
-          type="submit"
-          onMouseDown={(e) => e.preventDefault()}
-          className="px-2.5 py-1.5 rounded-md k-btn-primary text-xs font-medium inline-flex items-center gap-1 shrink-0"
-          title="Send text + Enter"
-        >
-          <CornerDownLeft className="w-3.5 h-3.5" />
-          <span className="hidden xs:inline">Enter</span>
-        </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              tapHaptic(6);
+              onSendQuickKey('Tab', 'Tab');
+              keepFocus();
+            }}
+            className="px-2 py-1.5 rounded-md k-btn-secondary shrink-0"
+          >
+            Tab
+          </button>
+
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              onSendQuickKey('ArrowLeft', 'ArrowLeft');
+              keepFocus();
+            }}
+            className="p-1.5 rounded-md k-btn-secondary shrink-0"
+            aria-label="Left arrow"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              onSendQuickKey('ArrowUp', 'ArrowUp');
+              keepFocus();
+            }}
+            className="p-1.5 rounded-md k-btn-secondary shrink-0"
+            aria-label="Up arrow"
+          >
+            <ArrowUp className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              onSendQuickKey('ArrowDown', 'ArrowDown');
+              keepFocus();
+            }}
+            className="p-1.5 rounded-md k-btn-secondary shrink-0"
+            aria-label="Down arrow"
+          >
+            <ArrowDown className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              onSendQuickKey('ArrowRight', 'ArrowRight');
+              keepFocus();
+            }}
+            className="p-1.5 rounded-md k-btn-secondary shrink-0"
+            aria-label="Right arrow"
+          >
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              onSendQuickKey('Delete', 'Delete');
+              keepFocus();
+            }}
+            className="px-2 py-1.5 rounded-md k-btn-secondary shrink-0"
+          >
+            Del
+          </button>
+
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              tapHaptic(8);
+              onPushClipboard();
+              keepFocus();
+            }}
+            className="px-2 py-1.5 rounded-md k-btn-secondary inline-flex items-center gap-1 shrink-0"
+            title="Push local phone clipboard to remote PC"
+          >
+            <Clipboard className="w-3 h-3 text-[var(--k-accent)]" />
+            Paste
+          </button>
+
+          {onSendCtrlAltDel && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                tapHaptic(12);
+                onSendCtrlAltDel();
+                keepFocus();
+              }}
+              className="px-2 py-1.5 rounded-md bg-[var(--k-accent-soft)] border border-[var(--k-accent-border)] text-[var(--k-accent)] font-semibold inline-flex items-center gap-1 shrink-0"
+              title="Send Ctrl+Alt+Del"
+            >
+              <ShieldCheck className="w-3 h-3" />
+              CAD
+            </button>
+          )}
+        </div>
+
+        {/* Pinned Dismiss Keyboard Button (always 1 tap away) */}
         <button
           type="button"
           onClick={onClose}
-          className="p-1.5 rounded-md k-btn-secondary shrink-0"
-          title="Close Keyboard"
+          className="p-1.5 rounded-md k-btn-secondary text-[var(--k-text-muted)] hover:text-white shrink-0"
+          title="Hide Keyboard"
           aria-label="Close mobile keyboard"
         >
           <X className="w-4 h-4" />
         </button>
-      </form>
+      </div>
     </div>
   );
 };
