@@ -3068,9 +3068,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
         onToggleTheme={onToggleTheme}
       />
 
-      {/* Multi-Tab Live Session Bar (switch between Fleet + multiple live remote PCs in 0ms!) */}
-      {openSessions.length > 0 && (
-        <div className="fixed bottom-3 right-3 z-[75] flex items-center gap-1 px-1.5 py-1 rounded-xl bg-[#0b0e14]/92 backdrop-blur-md border border-white/12 shadow-2xl max-w-[calc(100vw-24px)] overflow-x-auto">
+      {/* Multi-Tab Live Session Bar — shown ONLY on the Fleet Dashboard so it never covers the remote taskbar/clock */}
+      {activeSessionKey === null && openSessions.length > 0 && (
+        <div
+          className="fixed right-3 z-[75] flex items-center gap-1 px-1.5 py-1 rounded-xl bg-[#0b0e14]/92 backdrop-blur-md border border-white/12 shadow-2xl max-w-[calc(100vw-24px)] overflow-x-auto k-no-scrollbar"
+          style={{ bottom: 'calc(0.75rem + env(safe-area-inset-bottom, 0px))' }}
+        >
           <button
             type="button"
             onClick={() => setActiveSessionKey(null)}
@@ -3143,6 +3146,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 pairingCode={sess.pairingCode}
                 backgroundOnly={sess.backgroundOnly}
                 defaultCapabilities={policies?.default_capabilities}
+                onReturnToFleet={() => setActiveSessionKey(null)}
                 onSwitchToDesktop={() =>
                   setOpenSessions((prev) =>
                     prev.map((s) => {

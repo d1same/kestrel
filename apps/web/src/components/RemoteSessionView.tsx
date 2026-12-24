@@ -117,6 +117,7 @@ interface RemoteSessionViewProps {
   pairingCode?: string;
   backgroundOnly?: boolean;
   defaultCapabilities?: Capabilities;
+  onReturnToFleet?: () => void;
   onSwitchToDesktop?: () => void;
   onSwitchDevice?: (device: DeviceSummary) => void;
   onDeviceMetaUpdated?: (deviceId: string, patch: Partial<DeviceSummary>) => void;
@@ -191,6 +192,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   pairingCode,
   backgroundOnly = false,
   defaultCapabilities,
+  onReturnToFleet,
   onSwitchToDesktop,
   onSwitchDevice,
   onDeviceMetaUpdated,
@@ -4763,6 +4765,25 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                     );
                   })}
                 </div>
+              </div>
+            )}
+            {onReturnToFleet && (
+              <div className="pt-2 border-t border-[var(--k-border)]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHudMenu('none');
+                    onReturnToFleet();
+                  }}
+                  className="w-full px-2 py-1.5 rounded-md k-hud-row flex items-center justify-between text-[11px]"
+                  title="Return to Fleet Dashboard while keeping this remote session connected in the background"
+                >
+                  <span className="inline-flex items-center gap-1.5 text-[var(--k-text)]">
+                    <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--k-accent)]" />
+                    Back to Fleet
+                  </span>
+                  <span className="text-[10px] text-emerald-400 font-medium">Keep Live</span>
+                </button>
               </div>
             )}
           </div>
