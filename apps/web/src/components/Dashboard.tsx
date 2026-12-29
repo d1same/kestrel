@@ -3141,6 +3141,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 device={sess.device}
                 username={username}
                 allDevices={devices}
+                isActive={isVisible}
                 initialTab={sess.initialTab}
                 initialMonitor={sess.initialMonitor}
                 pairingCode={sess.pairingCode}
@@ -3148,20 +3149,24 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 defaultCapabilities={policies?.default_capabilities}
                 onReturnToFleet={() => setActiveSessionKey(null)}
                 onSwitchToDesktop={() =>
-                  setOpenSessions((prev) =>
-                    prev.map((s) => {
-                      if (s.key !== sess.key) return s;
-                      if (isThisPc(s.device)) {
-                        showToast(
-                          `Blocked: ${s.device.name} is this computer — remote desktop is disabled to prevent mirror loops.`
-                        );
-                        return s;
-                      }
-                      const nextKey = `${s.device.device_id}-desktop`;
-                      setActiveSessionKey(nextKey);
-                      return { ...s, key: nextKey, backgroundOnly: false };
-                    })
-                  )
+                  setOpenSessions((prev) => {
+                    const target = prev.find((s) => s.key === sess.key);
+                    if (!target) return prev;
+                    if (isThisPc(target.device)) {
+                      showToast(
+                        `Blocked: ${target.device.name} is this computer — remote desktop is disabled to prevent mirror loops.`
+                      );
+                      return prev;
+                    }
+                    const nextKey = `${target.device.device_id}-desktop`;
+                    setActiveSessionKey(nextKey);
+                    if (prev.some((s) => s.key === nextKey)) {
+                      return prev.filter((s) => s.key !== sess.key);
+                    }
+                    return prev.map((s) =>
+                      s.key === sess.key ? { ...s, key: nextKey, backgroundOnly: false } : s
+                    );
+                  })
                 }
                 onSwitchDevice={(nextDevice) => {
                   if (isThisPc(nextDevice)) {
@@ -3171,12 +3176,26 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     return;
                   }
                   if (nextDevice.pairing_code_active) {
+                    closeSessionTab(sess.key);
                     setActiveSessionKey(null);
                     setPairingInput('');
                     setPairingPrompt({ device: nextDevice });
-                  } else {
-                    setActiveSession({ device: nextDevice });
+                    return;
                   }
+                  const nextKey = `${nextDevice.device_id}-desktop`;
+                  setOpenSessions((prev) => {
+                    if (prev.some((s) => s.key === nextKey)) {
+                      // Target computer is already live in another tab — focus it without closing either session.
+                      return prev;
+                    }
+                    // Replace current session so the old RemoteSessionView unmounts cleanly (never left hidden with a closed socket).
+                    return prev.map((s) =>
+                      s.key === sess.key
+                        ? { key: nextKey, device: nextDevice, backgroundOnly: false }
+                        : s
+                    );
+                  });
+                  setActiveSessionKey(nextKey);
                 }}
                 onDeviceMetaUpdated={(deviceId, patch) => {
                   setDevices((prev) =>

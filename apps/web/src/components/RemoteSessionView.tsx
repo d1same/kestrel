@@ -112,6 +112,7 @@ interface RemoteSessionViewProps {
   device: DeviceSummary;
   username: string;
   allDevices?: DeviceSummary[];
+  isActive?: boolean;
   initialTab?: 'info' | 'files' | 'terminal' | 'tools' | 'chat';
   initialMonitor?: number;
   pairingCode?: string;
@@ -187,6 +188,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   device,
   username,
   allDevices = [],
+  isActive = true,
   initialTab,
   initialMonitor,
   pairingCode,
@@ -261,6 +263,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       setPointerLocked(document.pointerLockElement === canvasRef.current);
     };
     const onKeyToggle = (e: KeyboardEvent) => {
+      if (!isActive) return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyI') {
         e.preventDefault();
         setShowTelemetry((v) => !v);
@@ -283,7 +286,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       window.removeEventListener('keydown', onKeyToggle);
       clearInterval(abrTimer);
     };
-  }, [status]);
+  }, [status, isActive]);
   const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
   const [frameSize, setFrameSize] = useState<{ w: number; h: number }>({ w: 1920, h: 1080 });
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
@@ -540,8 +543,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     };
   }, [keyboardOpen]);
 
-  // Register native Android Back gesture handler so Back gracefully closes overlays or returns to Devices
+  // Register native Android Back gesture handler ONLY while this session tab is active/visible
   useEffect(() => {
+    if (!isActive) return;
     const win = window as unknown as { __KESTREL_ANDROID_BACK__?: () => boolean };
     const handler = () => {
       if (keyboardOpen) {
@@ -572,7 +576,35 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [keyboardOpen, hudMenu, drawerOpen, backgroundOnly, mobilePadOpen, foldMode]);
+  }, [isActive, keyboardOpen, hudMenu, drawerOpen, backgroundOnly, mobilePadOpen, foldMode]);
+
+  // Wake up canvas layout, focus, keyframe & reconnect cleanly whenever switching back to a kept-alive tab
+  useEffect(() => {
+    if (!isActive) return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = viewportRef.current;
+      if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+        setViewportSize({
+          w: Math.max(240, el.clientWidth),
+          h: Math.max(180, el.clientHeight),
+        });
+      }
+      if (!isTouchDevice && !backgroundOnly) {
+        canvasRef.current?.focus({ preventScroll: true });
+      }
+    });
+    if (status === 'connected' && sessionRef.current) {
+      sessionRef.current.requestKeyframe();
+    } else if (!manualExitRef.current && (status === 'reconnecting' || status === 'error')) {
+      clearReconnectTimers();
+      reconnectAttemptRef.current = 0;
+      setReconnectAttempt(0);
+      setReconnectInSec(0);
+      setReconnectNonce((n) => n + 1);
+    }
+    return () => window.cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActive]);
 
   // Auto-focus remote desktop canvas upon connect / post-reboot reconnect so typing
   // (e.g. macOS LoginWindow or Windows logon password) works immediately without an extra click.
@@ -1252,6 +1284,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       setCanvasFileDragActive(false);
       setDragActive(false);
     };
+    if (!isActive) {
+      return;
+    }
     const watchActive = clipboardSync && grantedCaps.clipboard && status === 'connected';
     setNativeClipboardWatch(watchActive);
     window.addEventListener('keydown', onGlobalKey);
@@ -1278,7 +1313,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       window.removeEventListener('blur', onWindowDragReset);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [monitors.length, quality, backgroundOnly, grantedCaps.clipboard, status, clipboardSync]);
+  }, [isActive, monitors.length, quality, backgroundOnly, grantedCaps.clipboard, status, clipboardSync]);
 
   // Stop speech recognition, MediaRecorder, terminal & mouse throttle timer cleanly on unmount
   useEffect(() => {
@@ -4016,9 +4051,6 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             {onSwitchToDesktop && !isLocalComputer(device) && (
               <button
                 onClick={() => {
-                  manualExitRef.current = true;
-                  clearReconnectTimers();
-                  sessionRef.current?.close('switch_to_desktop');
                   onSwitchToDesktop();
                 }}
                 className="h-8 px-3 rounded-md k-btn-primary text-xs font-medium inline-flex items-center gap-1.5"
@@ -4735,9 +4767,6 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                         onClick={() => {
                           if (selfHost) return;
                           setHudMenu('none');
-                          manualExitRef.current = true;
-                          clearReconnectTimers();
-                          sessionRef.current?.close('switch_device');
                           onSwitchDevice(d);
                         }}
                         className={`w-full px-2 py-1.5 rounded-md flex items-center justify-between text-[11px] transition ${
