@@ -38,11 +38,13 @@ sha2 = "0.10"
 argon2 = "0.5"
 
 [profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
+# Avoid aggressive size-packing (`opt-level = "s"`, full LTO, `strip = true`) on unsigned
+# Windows PE binaries, which frequently trips Windows Defender cloud ML false positives (code 225).
+opt-level = 2
+lto = "thin"
+codegen-units = 16
 panic = "abort"
-strip = true
+strip = "none"
 
 # Full SIMD auto-vectorization on pixel capture/encode and E2EE crypto hot loops
 # while keeping UI/HTTP/server binaries ultra-compact.

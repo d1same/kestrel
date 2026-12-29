@@ -61,8 +61,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Uninstall\{{9F4E2
 Filename: "{app}\kestrel-agent.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
 ; Per-user non-admin fallback
 Filename: "{app}\kestrel-agent.exe"; Parameters: "--background"; Flags: nowait runhidden; Check: not IsAdminInstallMode
-; Launch Kestrel Console viewer app
-Filename: "{app}\KestrelConsole.exe"; Description: "Launch Kestrel Console"; Flags: nowait postinstall skipifsilent
+; Launch Kestrel Console viewer app as the logged-in user (never elevated as Admin)
+Filename: "{app}\KestrelConsole.exe"; Description: "Launch Kestrel Console"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{app}\kestrel-agent.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallKestrelService"
