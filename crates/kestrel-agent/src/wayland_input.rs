@@ -188,9 +188,7 @@ pub struct WaylandInput {
 
 impl WaylandInput {
     pub fn connect() -> Option<Self> {
-        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return None;
-        }
+        std::env::var_os("WAYLAND_DISPLAY")?;
         let conn = Connection::connect_to_env().ok()?;
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();

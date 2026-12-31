@@ -201,26 +201,24 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for CaptureSt
     ) {
         match event {
             zwlr_screencopy_frame_v1::Event::Buffer {
-                format,
+                format: WEnum::Value(fmt),
                 width,
                 height,
                 stride,
             } => {
-                if let WEnum::Value(fmt) = format {
-                    if matches!(
-                        fmt,
-                        wl_shm::Format::Argb8888
-                            | wl_shm::Format::Xrgb8888
-                            | wl_shm::Format::Abgr8888
-                            | wl_shm::Format::Xbgr8888
-                    ) {
-                        state.pending_desc = Some(FrameBufferDesc {
-                            format: fmt,
-                            width,
-                            height,
-                            stride,
-                        });
-                    }
+                if matches!(
+                    fmt,
+                    wl_shm::Format::Argb8888
+                        | wl_shm::Format::Xrgb8888
+                        | wl_shm::Format::Abgr8888
+                        | wl_shm::Format::Xbgr8888
+                ) {
+                    state.pending_desc = Some(FrameBufferDesc {
+                        format: fmt,
+                        width,
+                        height,
+                        stride,
+                    });
                 }
             }
             zwlr_screencopy_frame_v1::Event::BufferDone => {
@@ -335,9 +333,7 @@ struct WlrScreencopySession {
 
 impl WlrScreencopySession {
     fn connect() -> Option<Self> {
-        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return None;
-        }
+        std::env::var_os("WAYLAND_DISPLAY")?;
         let conn = Connection::connect_to_env().ok()?;
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
@@ -461,7 +457,7 @@ impl WlrScreencopySession {
 enum SessionSlot {
     Uninit,
     Unsupported,
-    Ready(WlrScreencopySession),
+    Ready(Box<WlrScreencopySession>),
 }
 
 static SESSION: OnceLock<Mutex<SessionSlot>> = OnceLock::new();
@@ -473,7 +469,7 @@ pub fn try_capture_rgba(monitor_idx: u32) -> Option<RgbaImage> {
     let mut guard = lock.lock().ok()?;
     if matches!(*guard, SessionSlot::Uninit) {
         match WlrScreencopySession::connect() {
-            Some(sess) => *guard = SessionSlot::Ready(sess),
+            Some(sess) => *guard = SessionSlot::Ready(Box::new(sess)),
             None => {
                 *guard = SessionSlot::Unsupported;
                 return None;
