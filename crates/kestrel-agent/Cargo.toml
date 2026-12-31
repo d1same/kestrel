@@ -41,7 +41,9 @@ portable-pty = "0.8"
 libc = "0.2"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-enigo = "0.3"
+# Use pure-Rust X11 (x11rb) + native Wayland (wlroots/Hyprland virtual input) on Linux so
+# kestrel-agent never depends on Ubuntu's libxdo.so.3 (which breaks Arch/Omarchy libxdo.so.4).
+enigo = { version = "0.3", default-features = false, features = ["x11rb", "wayland"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

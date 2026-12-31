@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${KESTREL_VERSION:-0.5.2}"
+VERSION="${KESTREL_VERSION:-0.5.3}"
 ARCH="${DEB_ARCH:-amd64}"
 OUT_DIR="${1:-dist-installers}"
 STAGE="$(mktemp -d)"
@@ -20,7 +20,7 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: ${ARCH}
-Depends: libc6, libxcb1, libxcb-randr0, libxcb-shm0, libxcb-xfixes0, libx11-6, libxrandr2, libxtst6, libxdo3
+Depends: libc6, libxcb1, libxcb-randr0, libxcb-shm0, libxcb-xfixes0, libxkbcommon0
 Recommends: libpipewire-0.3-0, x11-xserver-utils
 Maintainer: Kestrel Open Source <https://github.com/d1same/kestrel>
 Description: Ultra-lightweight zero-port E2EE Kestrel remote host agent

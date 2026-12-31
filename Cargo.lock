@@ -1802,7 +1802,13 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
+ "tempfile",
+ "wayland-client",
+ "wayland-protocols-misc",
+ "wayland-protocols-plasma",
+ "wayland-protocols-wlr",
  "windows 0.58.0",
+ "x11rb",
  "xkbcommon",
  "xkeysym",
 ]
@@ -3173,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-agent"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3207,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-crypto"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3225,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-desktop"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3251,7 +3257,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-mcp"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3263,14 +3269,14 @@ dependencies = [
 
 [[package]]
 name = "kestrel-proto"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "kestrel-quicksupport"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3285,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-server"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "argon2",
