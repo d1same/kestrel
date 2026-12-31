@@ -115,13 +115,20 @@ pub(crate) fn ensure_linux_display_env() {
         return;
     }
 
-    // 1. Discover own-UID Wayland socket in XDG_RUNTIME_DIR
+    // 1. Discover own-UID Wayland socket in XDG_RUNTIME_DIR (wayland-0 .. wayland-4; Hyprland/Omarchy often uses wayland-1)
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            let sock = std::path::Path::new(&runtime_dir).join("wayland-0");
-            if let Ok(m) = std::fs::symlink_metadata(&sock) {
-                if !m.file_type().is_symlink() && m.file_type().is_socket() && m.uid() == my_uid {
-                    std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+            for idx in 0..=4 {
+                let name = format!("wayland-{}", idx);
+                let sock = std::path::Path::new(&runtime_dir).join(&name);
+                if let Ok(m) = std::fs::symlink_metadata(&sock) {
+                    if !m.file_type().is_symlink()
+                        && m.file_type().is_socket()
+                        && m.uid() == my_uid
+                    {
+                        std::env::set_var("WAYLAND_DISPLAY", &name);
+                        break;
+                    }
                 }
             }
         }
@@ -197,10 +204,14 @@ pub fn prepare_display_for_remote_session() {
     #[cfg(target_os = "linux")]
     {
         ensure_linux_display_env();
-        spawn_reaped("xset", &["dpms", "force", "on"]);
-        spawn_reaped("xset", &["s", "reset"]);
-        if crate::headless_display::ensure_usable_display_resolution(false) {
-            invalidate_bounds_cache();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            spawn_reaped("hyprctl", &["dispatch", "dpms", "on"]);
+        } else {
+            spawn_reaped("xset", &["dpms", "force", "on"]);
+            spawn_reaped("xset", &["s", "reset"]);
+            if crate::headless_display::ensure_usable_display_resolution(false) {
+                invalidate_bounds_cache();
+            }
         }
     }
 }
@@ -841,50 +852,62 @@ fn capture_monitor_internal(
     #[cfg(not(windows))]
     let _ = keep_scratch;
 
-    let monitors = sorted_monitors();
-    if monitors.is_empty() {
-        let frame = generate_headless_status_frame(max_width.unwrap_or(1280).min(1280), 720);
-        let hash = frame.hash;
-        return Ok(CaptureOutcome::Frame {
-            frame,
-            bgra_hash: hash,
-        });
-    }
+    #[cfg(target_os = "linux")]
+    let wayland_rgba = {
+        ensure_linux_display_env();
+        crate::wayland_capture::try_capture_rgba(monitor_idx)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let wayland_rgba: Option<image::RgbaImage> = None;
 
-    let rgba_res = if monitor_idx == ALL_MONITORS_ID && monitors.len() > 1 {
-        let (vx, vy, vw, vh) = virtual_desktop_bounds();
-        let mut combined = image::RgbaImage::from_pixel(vw, vh, image::Rgba([6, 8, 13, 255]));
-        for m in &monitors {
-            if let Ok(img) = m.capture_image() {
-                let ox = (m.x().unwrap_or(0) - vx).max(0) as i64;
-                let oy = (m.y().unwrap_or(0) - vy).max(0) as i64;
-                let mw = m.width().unwrap_or(img.width()).max(1);
-                let mh = m.height().unwrap_or(img.height()).max(1);
-                // On macOS Retina displays, `capture_image()` returns 2x physical pixels while
-                // `Monitor::x/y/width/height` are logical points — scale to logical bounds so
-                // displays never clip or overlap adjacent monitors.
-                if img.width() != mw || img.height() != mh {
-                    let fitted = image::imageops::resize(
-                        &img,
-                        mw,
-                        mh,
-                        image::imageops::FilterType::Triangle,
-                    );
-                    image::imageops::overlay(&mut combined, &fitted, ox, oy);
-                } else {
-                    image::imageops::overlay(&mut combined, &img, ox, oy);
+    let rgba_res = if let Some(img) = wayland_rgba {
+        Ok(img)
+    } else {
+        let monitors = sorted_monitors();
+        if monitors.is_empty() {
+            let frame = generate_headless_status_frame(max_width.unwrap_or(1280).min(1280), 720);
+            let hash = frame.hash;
+            return Ok(CaptureOutcome::Frame {
+                frame,
+                bgra_hash: hash,
+            });
+        }
+
+        if monitor_idx == ALL_MONITORS_ID && monitors.len() > 1 {
+            let (vx, vy, vw, vh) = virtual_desktop_bounds();
+            let mut combined = image::RgbaImage::from_pixel(vw, vh, image::Rgba([6, 8, 13, 255]));
+            for m in &monitors {
+                if let Ok(img) = m.capture_image() {
+                    let ox = (m.x().unwrap_or(0) - vx).max(0) as i64;
+                    let oy = (m.y().unwrap_or(0) - vy).max(0) as i64;
+                    let mw = m.width().unwrap_or(img.width()).max(1);
+                    let mh = m.height().unwrap_or(img.height()).max(1);
+                    // On macOS Retina displays, `capture_image()` returns 2x physical pixels while
+                    // `Monitor::x/y/width/height` are logical points — scale to logical bounds so
+                    // displays never clip or overlap adjacent monitors.
+                    if img.width() != mw || img.height() != mh {
+                        let fitted = image::imageops::resize(
+                            &img,
+                            mw,
+                            mh,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        image::imageops::overlay(&mut combined, &fitted, ox, oy);
+                    } else {
+                        image::imageops::overlay(&mut combined, &img, ox, oy);
+                    }
                 }
             }
+            Ok(combined)
+        } else {
+            let monitor = monitors
+                .get(monitor_idx as usize)
+                .or_else(|| monitors.first())
+                .unwrap();
+            monitor
+                .capture_image()
+                .map_err(|xcap_err| anyhow::anyhow!("capture screen: {}", xcap_err))
         }
-        Ok(combined)
-    } else {
-        let monitor = monitors
-            .get(monitor_idx as usize)
-            .or_else(|| monitors.first())
-            .unwrap();
-        monitor
-            .capture_image()
-            .map_err(|xcap_err| anyhow::anyhow!("capture screen: {}", xcap_err))
     };
 
     let rgba = match rgba_res {

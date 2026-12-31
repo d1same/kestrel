@@ -15,6 +15,10 @@ pub mod shell;
 pub mod tray;
 pub mod updater;
 pub mod video_hw;
+#[cfg(target_os = "linux")]
+pub mod wayland_capture;
+#[cfg(target_os = "linux")]
+pub mod wayland_input;
 pub mod win_service;
 
 use anyhow::Result;

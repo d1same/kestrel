@@ -299,6 +299,18 @@ impl InputController {
 #[cfg(not(target_os = "macos"))]
 fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
     crate::win_service::sync_thread_to_input_desktop();
+    #[cfg(target_os = "linux")]
+    let mut wl_input = {
+        crate::capture::ensure_linux_display_env();
+        crate::wayland_input::WaylandInput::connect()
+    };
+    #[cfg(target_os = "linux")]
+    let mut enigo = if wl_input.is_some() {
+        None
+    } else {
+        try_create_enigo()
+    };
+    #[cfg(not(target_os = "linux"))]
     let mut enigo = try_create_enigo();
     let mut last_init_retry = Instant::now();
     let mut last_desk_sync = Instant::now();
@@ -325,11 +337,76 @@ fn run_enigo_loop(mut rx: mpsc::UnboundedReceiver<InputCommand>) {
             crate::win_service::sync_thread_to_input_desktop();
             last_desk_sync = Instant::now();
         }
+        #[cfg(target_os = "linux")]
+        if wl_input.is_none() && enigo.is_none() && last_init_retry.elapsed() >= Duration::from_secs(5) {
+            last_init_retry = Instant::now();
+            crate::capture::ensure_linux_display_env();
+            wl_input = crate::wayland_input::WaylandInput::connect();
+            if wl_input.is_none() {
+                enigo = try_create_enigo();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         if enigo.is_none() && last_init_retry.elapsed() >= Duration::from_secs(5) {
             last_init_retry = Instant::now();
-            #[cfg(target_os = "linux")]
-            crate::capture::ensure_linux_display_env();
             enigo = try_create_enigo();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut wl) = wl_input {
+            match first {
+                InputCommand::MouseMove { mut nx, mut ny, .. } => {
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            InputCommand::MouseMove { nx: x2, ny: y2, .. } => {
+                                nx = x2;
+                                ny = y2;
+                            }
+                            other => {
+                                deferred = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    wl.move_abs(nx, ny);
+                }
+                InputCommand::MouseDelta { mut dx, mut dy } => {
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            InputCommand::MouseDelta { dx: x2, dy: y2 } => {
+                                dx = dx.saturating_add(x2);
+                                dy = dy.saturating_add(y2);
+                            }
+                            other => {
+                                deferred = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    wl.move_rel(dx, dy);
+                }
+                InputCommand::MouseButton {
+                    button,
+                    pressed,
+                    nx,
+                    ny,
+                    ..
+                } => wl.button(button, pressed, nx, ny),
+                InputCommand::MouseWheel { dx, dy } => wl.scroll(dx, dy),
+                InputCommand::KeyEvent {
+                    code,
+                    key,
+                    pressed,
+                    ctrl,
+                    alt,
+                    shift,
+                    meta,
+                } => wl.key_event(&code, &key, pressed, ctrl, alt, shift, meta),
+                InputCommand::TextInput { text } => wl.text_input(&text),
+                InputCommand::SpecialAction { action } => wl.special_action(action),
+                InputCommand::ReleaseAllModifiers => wl.release_all(),
+                InputCommand::WaitClipboardBarrier(_) => {}
+            }
+            continue;
         }
         #[cfg(target_os = "windows")]
         if let InputCommand::KeyEvent {
